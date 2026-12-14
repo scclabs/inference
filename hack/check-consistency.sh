@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 1. Verify every webhook path and failurePolicy in config/webhook/manifests.yaml
 #    matches charts/infersvc/templates/webhook.yaml.
-WEBHOOK_PATHS=$(grep -E "^\s+path:\s+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
+WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
 for p in $WEBHOOK_PATHS; do
   if ! grep -q "$p" charts/infersvc/templates/webhook.yaml; then
     echo "ERROR: webhook path $p is missing from charts/infersvc/templates/webhook.yaml" >&2
@@ -24,7 +24,7 @@ fi
 
 # 2. Verify every API group and resource in config/rbac/role.yaml appears in the
 #    fully-enabled Helm ClusterRole template.
-RBAC_GROUPS=$(grep -E "^\s+- " config/rbac/role.yaml | grep -E "\.io|\.dev|\.sh" | awk '{print $2}' | tr -d '"' | sort -u)
+RBAC_GROUPS=$(grep -E "^[[:space:]]+- " config/rbac/role.yaml | grep -E "\.io|\.dev|\.sh" | awk '{print $2}' | tr -d '"' | sort -u)
 for g in $RBAC_GROUPS; do
   if ! grep -q "$g" charts/infersvc/templates/rbac.yaml; then
     echo "ERROR: RBAC apiGroup $g is missing from charts/infersvc/templates/rbac.yaml" >&2
@@ -45,12 +45,16 @@ if command -v helm >/dev/null 2>&1; then
     --set features.hardwareFaultHealing.enabled=true \
     -s templates/rbac.yaml)
   ROLE_RESOURCES=$(awk '
-    /^\s+resources:/ { in_res=1; next }
-    /^\s+(verbs|apiGroups):/ || /^-/ { in_res=0 }
-    in_res && /^\s+- / { gsub(/"/, "", $2); print $2 }
+    /^[[:space:]]+resources:/ { in_res=1; next }
+    /^[[:space:]]+(verbs|apiGroups):/ || /^-/ { in_res=0 }
+    in_res && /^[[:space:]]+- / { gsub(/"/, "", $2); print $2 }
   ' config/rbac/role.yaml | sort -u)
+  if [ -z "$ROLE_RESOURCES" ]; then
+    echo "ERROR: failed to parse any RBAC resources from config/rbac/role.yaml" >&2
+    exit 1
+  fi
   for res in $ROLE_RESOURCES; do
-    if ! echo "$RENDERED_RBAC" | grep -q "\"$res\""; then
+    if ! grep -Eq "(\"$res\"|^[[:space:]]+-[[:space:]]+${res}$)" <<<"$RENDERED_RBAC"; then
       echo "ERROR: RBAC resource $res from config/rbac/role.yaml is missing from rendered Helm ClusterRole" >&2
       exit 1
     fi
