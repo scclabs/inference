@@ -49,9 +49,9 @@ func RenderNetworkPolicy(svc *v1.InferenceService) *networkingv1.NetworkPolicy {
 	}
 	cfg := svc.Spec.NetworkPolicy
 	tcp := corev1.ProtocolTCP
-	servingPort := intstr.FromInt32(DefaultServingPort)
+	servingPort := intstr.FromInt32(EffectiveServingPort(svc))
 
-	// Rule 1: same-namespace peers (EPP, gateway in same ns, and intra-group LWS pods).
+	// Rule 1: same-namespace peers (EPP, gateway, PD router, and intra-group LWS pods).
 	internalPorts := []networkingv1.NetworkPolicyPort{
 		{Protocol: &tcp, Port: &servingPort},
 	}
@@ -80,8 +80,8 @@ func RenderNetworkPolicy(svc *v1.InferenceService) *networkingv1.NetworkPolicy {
 		Ports: internalPorts,
 	}}
 
-	// Rule 2: external allowed namespaces (explicit list + gateway namespace + monitoring namespace).
-	allowedNS := make([]string, 0, len(cfg.AllowedIngressNamespaces)+2)
+	// Rule 2: external allowed namespaces (explicit list + monitoring namespace).
+	allowedNS := make([]string, 0, len(cfg.AllowedIngressNamespaces)+1)
 	addNS := func(ns string) {
 		ns = strings.TrimSpace(ns)
 		if ns == "" || ns == svc.Namespace || slices.Contains(allowedNS, ns) {
@@ -91,9 +91,6 @@ func RenderNetworkPolicy(svc *v1.InferenceService) *networkingv1.NetworkPolicy {
 	}
 	for _, ns := range cfg.AllowedIngressNamespaces {
 		addNS(ns)
-	}
-	if svc.Spec.Routing != nil && svc.Spec.Routing.GatewayRef != nil {
-		addNS(svc.Spec.Routing.GatewayRef.Namespace)
 	}
 	addNS(cfg.MonitoringNamespace)
 

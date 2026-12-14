@@ -47,10 +47,10 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 	}
 
 	Describe("predicate", func() {
-		p := billingPodPredicate()
+		p := workloadPodPredicate()
 
-		It("admits billing-role Pods on create and delete", func() {
-			for _, role := range []string{"serving", "canary", "prefill", "decode"} {
+		It("admits workload-role Pods on create and delete", func() {
+			for _, role := range []string{"serving", "canary", "prefill", "decode", "pd-router"} {
 				pod := podWith("svc", role, corev1.PodPending)
 				Expect(p.Create(event.CreateEvent{Object: pod})).To(BeTrue(), "create %s", role)
 				Expect(p.Delete(event.DeleteEvent{Object: pod})).To(BeTrue(), "delete %s", role)
@@ -129,7 +129,7 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 				Expect(matched.Transform).NotTo(BeNil())
 			}
 
-			// Heavy Pod Spec and ContainerStatuses are stripped while Phase and Labels stay.
+			// Heavy Pod Spec containers are stripped while Phase, NodeName, ContainerStatuses, and Labels stay.
 			podCfg, ok := findByType(&corev1.Pod{})
 			Expect(ok).To(BeTrue())
 			pod := makeHeavyPod(1)
@@ -139,7 +139,6 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 			Expect(stripped.Spec.Containers).To(BeEmpty())
 			Expect(stripped.ManagedFields).To(BeEmpty())
 			Expect(stripped.Status.Phase).To(Equal(corev1.PodRunning))
-			Expect(stripped.Status.ContainerStatuses).To(BeEmpty())
 			Expect(stripped.Labels).To(HaveKeyWithValue(v1.LabelService, "svc-1"))
 		})
 

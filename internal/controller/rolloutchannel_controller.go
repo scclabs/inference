@@ -20,9 +20,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -48,7 +52,8 @@ const (
 	rolloutProtocolNIXL        = "nixl-rdma"
 )
 
-// RolloutChannelReconciler coordinates RL actor-to-inference rollout weight barriers.
+// RolloutChannelReconciler coordinates RL actor-to-inference rollout weight barriers
+// across all Ready Pod endpoints of an RLRollout InferenceService.
 type RolloutChannelReconciler struct {
 	client.Client
 	APIReader               client.Reader
@@ -70,95 +75,55 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	origStatus := ch.Status.DeepCopy()
 	ch.Status.ObservedGeneration = ch.Generation
 
-	if ch.Spec.Transport.DrainTimeoutSeconds < 0 {
-		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidTransport",
-			"spec.transport.drainTimeoutSeconds must be non-negative")
-	}
-	if p := ch.Spec.Transport.Protocol; p != "" && p != rolloutProtocolNCCL && p != rolloutProtocolNIXL {
-		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidTransport",
-			fmt.Sprintf("Unsupported rollout transport protocol %q", p))
+	if msg := validateRolloutChannelTransport(&ch); msg != "" {
+		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidTransport", msg)
 	}
 
 	trainNS := defaultNamespace(ch.Spec.TrainTaskRef.Namespace, ch.Namespace)
-	if trainNS != ch.Namespace {
-		trainGroup := ch.Spec.TrainTaskAPIGroup
-		if trainGroup == "" {
-			trainGroup = trainJobAPIGroup
-		}
-		trainKind := ch.Spec.TrainTaskKind
-		if trainKind == "" {
-			trainKind = "TrainTask"
-		}
-		allowed, err := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
-			"RolloutChannel", trainGroup, trainKind, trainNS, ch.Spec.TrainTaskRef.Name)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !allowed {
-			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, crossNamespaceDeniedReason,
-				fmt.Sprintf("Cross-namespace TrainTaskRef %s/%s is not authorized by target policy",
-					trainNS, ch.Spec.TrainTaskRef.Name))
-		}
+	svcNS, targetSvc, faultReason, faultMsg, err := r.resolveAndAuthorizeRolloutTargets(ctx, &ch, trainNS)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-
-	svcNS := defaultNamespace(ch.Spec.RolloutServiceRef.Namespace, ch.Namespace)
-	var targetSvc v1.InferenceService
-	if err := r.Get(ctx, types.NamespacedName{Namespace: svcNS, Name: ch.Spec.RolloutServiceRef.Name}, &targetSvc); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-		if svcNS != ch.Namespace {
-			allowed, authErr := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
-				"RolloutChannel", v1.GroupVersion.Group, "InferenceService", svcNS, ch.Spec.RolloutServiceRef.Name)
-			if authErr != nil {
-				return ctrl.Result{}, authErr
-			}
-			if !allowed {
-				return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, crossNamespaceDeniedReason,
-					fmt.Sprintf("Cross-namespace RolloutServiceRef %s/%s is not authorized by target policy",
-						svcNS, ch.Spec.RolloutServiceRef.Name))
-			}
-		}
-		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "TargetNotFound",
-			fmt.Sprintf("Rollout InferenceService %s/%s not found", svcNS, ch.Spec.RolloutServiceRef.Name))
-	}
-
-	if svcNS != ch.Namespace {
-		allowed, err := authorizeCrossNamespace(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
-			"RolloutChannel", &targetSvc, v1.GroupVersion.Group, "InferenceService", svcNS, targetSvc.Name)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !allowed {
-			return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, crossNamespaceDeniedReason,
-				fmt.Sprintf("Cross-namespace RolloutServiceRef %s/%s is not authorized by target policy",
-					svcNS, targetSvc.Name))
-		}
-	}
-
-	if targetSvc.Spec.PoolMode != v1.PoolModeRLRollout {
-		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, "InvalidPoolMode",
-			"Target InferenceService poolMode must be RLRollout")
+	if faultReason != "" {
+		return ctrl.Result{}, r.faultChannel(ctx, &ch, origStatus, faultReason, faultMsg)
 	}
 
 	protocol := ch.Spec.Transport.Protocol
 	if protocol == "" {
 		protocol = rolloutProtocolNCCL
 	}
+	sleepLevel := ch.Spec.Transport.SleepLevel
+	if sleepLevel == 0 {
+		sleepLevel = 1
+	}
+
+	endpoints, err := r.resolveRolloutEndpoints(ctx, svcNS, &targetSvc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if ch.Spec.TargetPolicyVersion != "" && ch.Spec.TargetPolicyVersion != ch.Status.ActivePolicyVersion {
-		res, done, err := r.advanceRolloutSync(ctx, &ch, origStatus, svcNS, protocol)
+		res, done, err := r.advanceRolloutSync(ctx, &ch, origStatus, svcNS, protocol, sleepLevel, endpoints)
 		if err != nil || !done {
 			return res, err
 		}
 	}
 
-	payload, _ := json.Marshal(map[string]any{
+	channelDoc := map[string]any{
 		"trainTask":     v1.ObjectRef{Namespace: trainNS, Name: ch.Spec.TrainTaskRef.Name},
 		"rolloutPool":   v1.ObjectRef{Namespace: svcNS, Name: ch.Spec.RolloutServiceRef.Name},
 		"protocol":      protocol,
+		"sleepLevel":    sleepLevel,
 		"policyVersion": ch.Status.ActivePolicyVersion,
-	})
+		"endpoints":     endpoints,
+	}
+	if ch.Spec.CheckpointPath != "" {
+		channelDoc["checkpointPath"] = ch.Spec.CheckpointPath
+	}
+	if ch.Spec.Transport.Rendezvous != nil {
+		channelDoc["rendezvous"] = ch.Spec.Transport.Rendezvous
+	}
+	payload, _ := json.Marshal(channelDoc)
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ch.Name + "-rollout",
@@ -183,11 +148,145 @@ func (r *RolloutChannelReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return ctrl.Result{}, nil
 }
 
+func validateRolloutChannelTransport(ch *v1.RolloutChannel) string {
+	if ch.Spec.Transport.DrainTimeoutSeconds < 0 {
+		return "spec.transport.drainTimeoutSeconds must be non-negative"
+	}
+	if p := ch.Spec.Transport.Protocol; p != "" && p != rolloutProtocolNCCL && p != rolloutProtocolNIXL {
+		return fmt.Sprintf("Unsupported rollout transport protocol %q", p)
+	}
+	if lvl := ch.Spec.Transport.SleepLevel; lvl != 0 && lvl != 1 && lvl != 2 {
+		return fmt.Sprintf("spec.transport.sleepLevel must be 1 or 2, got %d", lvl)
+	}
+	if rdzv := ch.Spec.Transport.Rendezvous; rdzv != nil && rdzv.MasterPort != 0 && (rdzv.MasterPort < 1 || rdzv.MasterPort > 65535) {
+		return fmt.Sprintf("spec.transport.rendezvous.masterPort %d must be in [1, 65535]", rdzv.MasterPort)
+	}
+	return ""
+}
+
+func (r *RolloutChannelReconciler) resolveAndAuthorizeRolloutTargets(
+	ctx context.Context,
+	ch *v1.RolloutChannel,
+	trainNS string,
+) (svcNS string, targetSvc v1.InferenceService, faultReason, faultMsg string, err error) {
+	if trainNS != ch.Namespace {
+		trainGroup := ch.Spec.TrainTaskAPIGroup
+		if trainGroup == "" {
+			trainGroup = trainJobAPIGroup
+		}
+		trainKind := ch.Spec.TrainTaskKind
+		if trainKind == "" {
+			trainKind = "TrainTask"
+		}
+		allowed, authErr := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
+			kindRolloutChannel, trainGroup, trainKind, trainNS, ch.Spec.TrainTaskRef.Name)
+		if authErr != nil {
+			return "", targetSvc, "", "", authErr
+		}
+		if !allowed {
+			return "", targetSvc, crossNamespaceDeniedReason,
+				fmt.Sprintf("Cross-namespace TrainTaskRef %s/%s is not authorized by target policy",
+					trainNS, ch.Spec.TrainTaskRef.Name), nil
+		}
+	}
+
+	svcNS = defaultNamespace(ch.Spec.RolloutServiceRef.Namespace, ch.Namespace)
+	if getErr := r.Get(ctx, types.NamespacedName{Namespace: svcNS, Name: ch.Spec.RolloutServiceRef.Name}, &targetSvc); getErr != nil {
+		if !apierrors.IsNotFound(getErr) {
+			return "", targetSvc, "", "", getErr
+		}
+		if svcNS != ch.Namespace {
+			allowed, authErr := checkReferenceGrants(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
+				kindRolloutChannel, v1.GroupVersion.Group, "InferenceService", svcNS, ch.Spec.RolloutServiceRef.Name)
+			if authErr != nil {
+				return "", targetSvc, "", "", authErr
+			}
+			if !allowed {
+				return "", targetSvc, crossNamespaceDeniedReason,
+					fmt.Sprintf("Cross-namespace RolloutServiceRef %s/%s is not authorized by target policy",
+						svcNS, ch.Spec.RolloutServiceRef.Name), nil
+			}
+		}
+		return "", targetSvc, "TargetNotFound",
+			fmt.Sprintf("Rollout InferenceService %s/%s not found", svcNS, ch.Spec.RolloutServiceRef.Name), nil
+	}
+
+	if svcNS != ch.Namespace {
+		allowed, authErr := authorizeCrossNamespace(ctx, r.reader(), ch.Namespace, v1.GroupVersion.Group,
+			kindRolloutChannel, &targetSvc, v1.GroupVersion.Group, "InferenceService", svcNS, targetSvc.Name)
+		if authErr != nil {
+			return "", targetSvc, "", "", authErr
+		}
+		if !allowed {
+			return "", targetSvc, crossNamespaceDeniedReason,
+				fmt.Sprintf("Cross-namespace RolloutServiceRef %s/%s is not authorized by target policy",
+					svcNS, targetSvc.Name), nil
+		}
+	}
+	if targetSvc.Spec.PoolMode != v1.PoolModeRLRollout {
+		return "", targetSvc, "InvalidPoolMode", "Target InferenceService poolMode must be RLRollout", nil
+	}
+	return svcNS, targetSvc, "", "", nil
+}
+
+// resolveRolloutEndpoints collects all Ready Pod HTTP endpoints for targetSvc from
+// EndpointSlices so multi-replica rollout pools receive per-Pod barrier broadcasts.
+// Falls back to the ClusterIP Service address when no EndpointSlice addresses exist.
+func (r *RolloutChannelReconciler) resolveRolloutEndpoints(
+	ctx context.Context,
+	svcNS string,
+	targetSvc *v1.InferenceService,
+) ([]string, error) {
+	port := inferpack.EffectiveServingPort(targetSvc)
+	var slicesList discoveryv1.EndpointSliceList
+	if err := r.reader().List(ctx, &slicesList,
+		client.InNamespace(svcNS),
+		client.MatchingLabels{discoveryv1.LabelServiceName: targetSvc.Name},
+	); err != nil && !isCRDNotInstalled(err) {
+		return nil, fmt.Errorf("list EndpointSlices for %s/%s: %w", svcNS, targetSvc.Name, err)
+	}
+
+	seen := map[string]struct{}{}
+	var out []string
+	for i := range slicesList.Items {
+		es := &slicesList.Items[i]
+		epPort := port
+		for _, p := range es.Ports {
+			if p.Port != nil && (p.Name == nil || *p.Name == "http") {
+				epPort = *p.Port
+				break
+			}
+		}
+		for _, ep := range es.Endpoints {
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			for _, addr := range ep.Addresses {
+				if addr == "" {
+					continue
+				}
+				u := "http://" + net.JoinHostPort(addr, strconv.Itoa(int(epPort)))
+				if _, dup := seen[u]; !dup {
+					seen[u] = struct{}{}
+					out = append(out, u)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	if len(out) == 0 {
+		out = []string{fmt.Sprintf("http://%s.%s.svc:%d", targetSvc.Name, svcNS, port)}
+	}
+	return out, nil
+}
+
 func (r *RolloutChannelReconciler) advanceRolloutSync(
 	ctx context.Context,
 	ch *v1.RolloutChannel,
 	origStatus *v1.RolloutChannelStatus,
 	svcNS, protocol string,
+	sleepLevel int32,
+	endpoints []string,
 ) (ctrl.Result, bool, error) {
 	coord := r.Coordinator
 	if coord == nil {
@@ -200,9 +299,12 @@ func (r *RolloutChannelReconciler) advanceRolloutSync(
 	syncReq := rollout.SyncRequest{
 		Namespace:                svcNS,
 		RolloutServiceName:       ch.Spec.RolloutServiceRef.Name,
-		EngineEndpoint:           fmt.Sprintf("http://%s.%s.svc:%d", ch.Spec.RolloutServiceRef.Name, svcNS, inferpack.DefaultServingPort),
+		EngineEndpoints:          endpoints,
 		Protocol:                 protocol,
+		SleepLevel:               sleepLevel,
 		TargetPolicyVersion:      ch.Spec.TargetPolicyVersion,
+		CheckpointPath:           ch.Spec.CheckpointPath,
+		Rendezvous:               ch.Spec.Transport.Rendezvous,
 		DrainTimeout:             time.Duration(ch.Spec.Transport.DrainTimeoutSeconds) * time.Second,
 		AbortInFlightOnTimeout:   ch.Spec.Transport.AbortInFlightOnTimeout,
 		FlushEPPAndEngineKVCache: flushKV,
@@ -213,12 +315,12 @@ func (r *RolloutChannelReconciler) advanceRolloutSync(
 		switch ch.Status.Phase {
 		case "", v1.RolloutChannelIdle, v1.RolloutChannelServing, v1.RolloutChannelFaulted:
 			ch.Status.Phase = v1.RolloutChannelDraining
-			ch.Status.Message = "Draining in-flight requests"
+			ch.Status.Message = fmt.Sprintf("Draining %d rollout endpoint(s) (sleepLevel=%d)", len(endpoints), sleepLevel)
 			if err := coord.Drain(ctx, syncReq); err != nil {
 				return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "DrainFailed", err.Error())
 			}
 			ch.Status.Phase = v1.RolloutChannelSyncingWeights
-			ch.Status.Message = "Syncing weights to rollout pool"
+			ch.Status.Message = fmt.Sprintf("Syncing weights to %d rollout endpoint(s)", len(endpoints))
 			if !equality.Semantic.DeepEqual(origStatus, &ch.Status) {
 				if err := r.Status().Update(ctx, ch); err != nil {
 					return ctrl.Result{}, false, err
@@ -230,7 +332,7 @@ func (r *RolloutChannelReconciler) advanceRolloutSync(
 				return ctrl.Result{}, false, r.faultChannel(ctx, ch, origStatus, "WeightSyncFailed", err.Error())
 			}
 			ch.Status.Phase = v1.RolloutChannelFlushingCache
-			ch.Status.Message = "Flushing engine and EPP KV cache"
+			ch.Status.Message = fmt.Sprintf("Flushing KV cache and waking %d rollout endpoint(s)", len(endpoints))
 			if !equality.Semantic.DeepEqual(origStatus, &ch.Status) {
 				if err := r.Status().Update(ctx, ch); err != nil {
 					return ctrl.Result{}, false, err
@@ -254,10 +356,11 @@ func (r *RolloutChannelReconciler) advanceRolloutSync(
 		}
 	}
 	ch.Status.ActivePolicyVersion = ch.Spec.TargetPolicyVersion
+	ch.Status.SyncedEndpoints = int32(len(endpoints))
 	ch.Status.TotalSyncCount++
 	ch.Status.LastSyncDurationMilliseconds = time.Since(started).Milliseconds()
 	recordEvent(r.Recorder, ch, corev1.EventTypeNormal, "PolicySynced", "SyncWeights",
-		fmt.Sprintf("Synchronized rollout policy version %s", ch.Status.ActivePolicyVersion))
+		fmt.Sprintf("Synchronized rollout policy version %s across %d endpoint(s)", ch.Status.ActivePolicyVersion, len(endpoints)))
 	return ctrl.Result{}, true, nil
 }
 

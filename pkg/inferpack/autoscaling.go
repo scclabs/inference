@@ -23,9 +23,6 @@ import (
 	"strings"
 	"time"
 
-	autoscalingv2 "k8s.io/api/autoscaling/v2"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -78,8 +75,6 @@ func NextCronTransition(spec *v1.AutoscalingSpec, now time.Time) (time.Duration,
 	}
 	utcNow := now.UTC()
 	nextHour := utcNow.Truncate(time.Hour).Add(time.Hour)
-	// Scan up to 7 days of hourly boundaries to find the earliest boundary that
-	// matches any schedule's start or end hour on an active weekday.
 	for i := range 24 * 7 {
 		candidate := nextHour.Add(time.Duration(i) * time.Hour)
 		h := int32(candidate.Hour())
@@ -158,7 +153,7 @@ func RenderScaledObjectWithOptions(
 }
 
 // RenderDisaggregatedScaledObjects renders independent KEDA ScaledObjects for
-// Disaggregated prefill and decode pools when each pool declares its own autoscaling.
+// prefill and decode pools when each pool configures its own autoscaling.
 func RenderDisaggregatedScaledObjects(
 	svc *v1.InferenceService,
 	defaultPromAddr string,
@@ -170,62 +165,80 @@ func RenderDisaggregatedScaledObjects(
 	}
 	var out []*unstructured.Unstructured
 	if p := svc.Spec.Topology.PrefillPool; p != nil && p.Autoscaling != nil {
-		if so := RenderScaledObjectWithOptions(svc, svc.Name+"-prefill", svc.Name+"-prefill-keda",
-			p.Autoscaling, defaultPromAddr, now); so != nil {
+		so := RenderScaledObjectWithOptions(
+			svc, svc.Name+"-prefill", svc.Name+"-prefill-keda", p.Autoscaling, defaultPromAddr, now,
+		)
+		if so != nil {
 			out = append(out, so)
 		}
 	}
 	if d := svc.Spec.Topology.DecodePool; d != nil && d.Autoscaling != nil {
-		if so := RenderScaledObjectWithOptions(svc, svc.Name+"-decode", svc.Name+"-decode-keda",
-			d.Autoscaling, defaultPromAddr, now); so != nil {
+		so := RenderScaledObjectWithOptions(
+			svc, svc.Name+"-decode", svc.Name+"-decode-keda", d.Autoscaling, defaultPromAddr, now,
+		)
+		if so != nil {
 			out = append(out, so)
 		}
 	}
 	return out
 }
 
-// RenderHTTPScaledObject renders a KEDA HTTP Add-on HTTPScaledObject when minReplicas is 0
-// and no custom activator service is taking over scale-to-zero wakeups.
+// IsScaleToZeroEnabled reports whether svc enables scale-to-zero via minReplicas == 0.
+func IsScaleToZeroEnabled(svc *v1.InferenceService) bool {
+	return svc.Spec.Autoscaling != nil &&
+		svc.Spec.Autoscaling.MinReplicas != nil &&
+		*svc.Spec.Autoscaling.MinReplicas == 0
+}
+
+// HTTPScaledObjectName returns the deterministic KEDA HTTP add-on object name.
+func HTTPScaledObjectName(svcName string) string {
+	return svcName + "-http-keda"
+}
+
+// RenderHTTPScaledObject compiles a KEDA HTTP add-on HTTPScaledObject when scale-to-zero
+// (minReplicas: 0) is enabled, enabling request buffering and cold-start wake-up.
 func RenderHTTPScaledObject(
 	svc *v1.InferenceService,
 	targetName string,
 	now time.Time,
 ) *unstructured.Unstructured {
-	if svc.Spec.Autoscaling == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if !IsScaleToZeroEnabled(svc) || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
-	minRep, maxRep := ResolveScalingBounds(svc.Spec.Autoscaling, now)
-	if minRep != 0 || svc.Spec.Autoscaling.ScaleToZeroActivatorService != "" {
+	as := svc.Spec.Autoscaling
+	minRep, maxRep := ResolveScalingBounds(as, now)
+	if minRep > 0 {
 		return nil
 	}
-	var hosts []any
-	if svc.Spec.Routing != nil {
-		for _, h := range svc.Spec.Routing.Hostnames {
-			hosts = append(hosts, h)
-		}
+	cooldown := as.IdleTimeoutSeconds
+	if cooldown <= 0 {
+		cooldown = as.StabilizationWindowSeconds
 	}
-	if len(hosts) == 0 {
-		hosts = []any{svc.Name + "." + svc.Namespace + ".svc"}
+	if cooldown <= 0 {
+		cooldown = 300
 	}
 	specMap := map[string]any{
-		"hosts": hosts,
+		"hosts": []any{fmt.Sprintf("%s.%s.svc", svc.Name, svc.Namespace)},
 		"scaleTargetRef": map[string]any{
 			fieldName: targetName,
 			"service": svc.Name,
-			"port":    int64(DefaultServingPort),
+			fieldPort: int64(EffectiveServingPort(svc)),
 		},
 		"replicas": map[string]any{
 			"min": int64(0),
 			"max": int64(maxRep),
 		},
+		"scaledownPeriod": int64(cooldown),
 	}
-	if svc.Spec.Autoscaling.IdleTimeoutSeconds > 0 {
-		specMap["scaledownPeriod"] = int64(svc.Spec.Autoscaling.IdleTimeoutSeconds)
+	if as.ScaleToZeroActivatorService != "" {
+		specMap["interceptor"] = map[string]any{
+			"service": as.ScaleToZeroActivatorService,
+		}
 	}
 	return newNamespacedUnstructured(
 		"http.keda.sh/v1alpha1",
 		"HTTPScaledObject",
-		svc.Name+"-http-keda",
+		HTTPScaledObjectName(svc.Name),
 		svc.Namespace,
 		WorkloadLabels(svc, roleServing),
 		specMap,
@@ -283,47 +296,5 @@ func defaultKVCacheQuery(svc *v1.InferenceService) string {
 		return fmt.Sprintf(`avg(sglang:token_usage{service=%q,namespace=%q}) * 100`, svc.Name, svc.Namespace)
 	default:
 		return fmt.Sprintf(`avg(vllm:kv_cache_usage_perc{service=%q,namespace=%q}) * 100`, svc.Name, svc.Namespace)
-	}
-}
-
-// RenderHPA builds a fallback Kubernetes HorizontalPodAutoscaler when minReplicas >= 1.
-func RenderHPA(
-	svc *v1.InferenceService,
-	targetName string,
-	now time.Time,
-) *autoscalingv2.HorizontalPodAutoscaler {
-	if svc.Spec.Autoscaling == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
-		return nil
-	}
-	minRep, maxRep := ResolveScalingBounds(svc.Spec.Autoscaling, now)
-	if minRep == 0 {
-		minRep = 1
-	}
-	utilTarget := int32(80)
-	return &autoscalingv2.HorizontalPodAutoscaler{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      svc.Name,
-			Namespace: svc.Namespace,
-			Labels:    WorkloadLabels(svc, roleServing),
-		},
-		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
-			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{
-				APIVersion: "apps/v1",
-				Kind:       "Deployment",
-				Name:       targetName,
-			},
-			MinReplicas: &minRep,
-			MaxReplicas: maxRep,
-			Metrics: []autoscalingv2.MetricSpec{{
-				Type: autoscalingv2.ResourceMetricSourceType,
-				Resource: &autoscalingv2.ResourceMetricSource{
-					Name: corev1.ResourceCPU,
-					Target: autoscalingv2.MetricTarget{
-						Type:               autoscalingv2.UtilizationMetricType,
-						AverageUtilization: &utilTarget,
-					},
-				},
-			}},
-		},
 	}
 }

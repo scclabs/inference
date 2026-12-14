@@ -74,7 +74,6 @@ var _ = Describe("Recommended features envtest", func() {
 					AllowedIngressNamespaces: []string{"gateway-ns"},
 				},
 				Rollout: &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25},
-				Routing: &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"},
 				Autoscaling: &v1.AutoscalingSpec{
 					MaxReplicas: 4,
 					CronSchedules: []v1.InferCronSchedule{
@@ -255,8 +254,9 @@ func TestHTTPCoordinatorCallsEndpoints(t *testing.T) {
 
 	coord := &rollout.HTTPCoordinator{Client: srv.Client()}
 	req := rollout.SyncRequest{
-		EngineEndpoint:           srv.URL,
+		EngineEndpoints:          []string{srv.URL},
 		Protocol:                 "nccl-rdma",
+		SleepLevel:               1,
 		TargetPolicyVersion:      "step-50",
 		DrainTimeout:             10 * time.Second,
 		FlushEPPAndEngineKVCache: true,
@@ -312,18 +312,7 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 		t.Errorf("expected ModelRouteValidator to reject total weight 0")
 	}
 
-	// TokenRateLimitPolicyValidator rejects duplicate tiers.
-	if _, err := (&TokenRateLimitPolicyValidator{}).ValidateCreate(ctx, &v1.TokenRateLimitPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
-		Spec: v1.TokenRateLimitPolicySpec{
-			TargetGatewayRef: v1.ObjectRef{Name: "gw"},
-			Tiers:            []v1.RateLimitTier{{Name: "free"}, {Name: "free"}},
-		},
-	}); err == nil {
-		t.Errorf("expected TokenRateLimitPolicyValidator to reject duplicate tiers")
-	}
-
-	// RolloutChannelValidator rejects unsupported protocol.
+	// RolloutChannelValidator rejects unsupported protocol and invalid sleepLevel.
 	if _, err := (&RolloutChannelValidator{}).ValidateCreate(ctx, &v1.RolloutChannel{
 		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
 		Spec: v1.RolloutChannelSpec{
@@ -333,5 +322,15 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 		},
 	}); err == nil {
 		t.Errorf("expected RolloutChannelValidator to reject invalid protocol")
+	}
+	if _, err := (&RolloutChannelValidator{}).ValidateCreate(ctx, &v1.RolloutChannel{
+		ObjectMeta: metav1.ObjectMeta{Name: "c2", Namespace: "default"},
+		Spec: v1.RolloutChannelSpec{
+			TrainTaskRef:      v1.ObjectRef{Name: "t1"},
+			RolloutServiceRef: v1.ObjectRef{Name: "s1"},
+			Transport:         v1.RolloutTransportSpec{SleepLevel: 3},
+		},
+	}); err == nil {
+		t.Errorf("expected RolloutChannelValidator to reject sleepLevel=3")
 	}
 }

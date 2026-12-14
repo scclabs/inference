@@ -30,11 +30,11 @@ const (
 
 var (
 	allPhases = []v1.ServicePhase{
-		v1.ServicePhasePending,
 		v1.ServicePhaseWarmingCache,
 		v1.ServicePhaseStarting,
 		v1.ServicePhaseReady,
 		v1.ServicePhaseUpdating,
+		v1.ServicePhasePreempting,
 		v1.ServicePhaseDegraded,
 		v1.ServicePhaseStopped,
 		v1.ServicePhaseScaledToZero,
@@ -94,6 +94,24 @@ var (
 		},
 		[]string{"controller", "reason"},
 	)
+
+	// HardwareFaultIsolations counts pods isolated or evicted due to host hardware faults.
+	HardwareFaultIsolations = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "infersvc_hardware_fault_isolations_total",
+			Help: "Total number of serving pods isolated or evicted due to host hardware faults.",
+		},
+		[]string{labelNamespace, "action", "reason"},
+	)
+
+	// PodDiagnosisEvents counts structured pod failure diagnoses detected by the controller.
+	PodDiagnosisEvents = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "infersvc_pod_diagnosis_total",
+			Help: "Total number of workload pod failure diagnoses categorized by root cause.",
+		},
+		[]string{labelNamespace, "category"},
+	)
 )
 
 func init() {
@@ -104,6 +122,8 @@ func init() {
 		ServiceActiveLoRAs,
 		ColdStartDuration,
 		ReconcileErrors,
+		HardwareFaultIsolations,
+		PodDiagnosisEvents,
 	)
 }
 

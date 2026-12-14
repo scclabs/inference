@@ -20,13 +20,8 @@ import (
 	"context"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -51,11 +46,6 @@ var referenceGrantGVKs = []schema.GroupVersionKind{
 var referenceGrantObjectGVKs = []schema.GroupVersionKind{
 	{Group: gatewayAPIGroup, Version: gatewayAPIV1Beta1, Kind: "ReferenceGrant"},
 	{Group: gatewayAPIGroup, Version: "v1", Kind: "ReferenceGrant"},
-}
-
-var gatewayGVKs = []schema.GroupVersionKind{
-	{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"},
-	{Group: gatewayAPIGroup, Version: gatewayAPIV1Beta1, Kind: "Gateway"},
 }
 
 // defaultNamespace returns ns if non-empty, otherwise fallback.
@@ -183,106 +173,6 @@ func referenceGrantMatches(
 		}
 	}
 	return false
-}
-
-// authorizeCrossNamespaceGateway verifies whether a TokenRateLimitPolicy in
-// policy.Namespace is authorized to target TargetGatewayRef across namespaces.
-// Authorization succeeds if a Gateway API ReferenceGrant permits it, the Gateway
-// carries an explicit opt-in annotation, or a Gateway listener's allowedRoutes
-// permits policy.Namespace ("All" or matching "Selector").
-func authorizeCrossNamespaceGateway(
-	ctx context.Context,
-	reader client.Reader,
-	policy *v1.TokenRateLimitPolicy,
-) (bool, error) {
-	gwNS := defaultNamespace(policy.Spec.TargetGatewayRef.Namespace, policy.Namespace)
-	if gwNS == policy.Namespace {
-		return true, nil
-	}
-	if reader == nil {
-		return false, nil
-	}
-	allowed, err := checkReferenceGrants(ctx, reader, policy.Namespace,
-		v1.GroupVersion.Group, "TokenRateLimitPolicy", gatewayAPIGroup, "Gateway",
-		gwNS, policy.Spec.TargetGatewayRef.Name)
-	if err != nil {
-		return false, err
-	}
-	if allowed {
-		return true, nil
-	}
-	for _, gvk := range gatewayGVKs {
-		gw := &unstructured.Unstructured{}
-		gw.SetGroupVersionKind(gvk)
-		err := reader.Get(ctx, client.ObjectKey{Namespace: gwNS, Name: policy.Spec.TargetGatewayRef.Name}, gw)
-		if meta.IsNoMatchError(err) {
-			continue
-		}
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if hasCrossNamespaceOptInAnnotation(gw, policy.Namespace) {
-			return true, nil
-		}
-		return gatewayAllowsNamespace(ctx, reader, gw, policy.Namespace)
-	}
-	return false, nil
-}
-
-func gatewayAllowsNamespace(
-	ctx context.Context,
-	reader client.Reader,
-	gw *unstructured.Unstructured,
-	srcNS string,
-) (bool, error) {
-	listeners, found, _ := unstructured.NestedSlice(gw.Object, "spec", "listeners")
-	if !found {
-		return false, nil
-	}
-	var nsLabels map[string]string
-	nsLoaded := false
-	for _, raw := range listeners {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		from, _, _ := unstructured.NestedString(m, "allowedRoutes", "namespaces", "from")
-		switch from {
-		case "All":
-			return true, nil
-		case "Selector":
-			rawSel, hasSel, _ := unstructured.NestedMap(m, "allowedRoutes", "namespaces", "selector")
-			if !hasSel {
-				continue
-			}
-			var labelSel metav1.LabelSelector
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawSel, &labelSel); err != nil {
-				continue
-			}
-			selector, err := metav1.LabelSelectorAsSelector(&labelSel)
-			if err != nil {
-				continue
-			}
-			if !nsLoaded {
-				var ns corev1.Namespace
-				if err := reader.Get(ctx, client.ObjectKey{Name: srcNS}, &ns); err != nil {
-					if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-						return false, nil
-					}
-					return false, err
-				}
-				nsLabels = ns.Labels
-				nsLoaded = true
-			}
-			if selector.Matches(labels.Set(nsLabels)) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
 }
 
 // watchFirstInstalledGVK attaches a Watches clause for the first GVK installed

@@ -210,24 +210,14 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 	}
 }
 
-func TestF8CanaryServiceAndCompanionSplit(t *testing.T) {
+func TestF8CanaryService(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
 	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 20}
 	svc.Status.CanaryReadyReplicas = 1
 
 	canarySvc := RenderCanaryService(svc)
 	if canarySvc == nil || canarySvc.Name != svc.Name+"-canary" {
 		t.Fatalf("unexpected canary service: %+v", canarySvc)
-	}
-
-	mroute := RenderModelRoute(svc)
-	if mroute == nil || len(mroute.Spec.Backends) != 2 {
-		t.Fatalf("expected 2 backends in companion ModelRoute, got %+v", mroute)
-	}
-	if mroute.Spec.Backends[0].Weight != 80 || mroute.Spec.Backends[1].Weight != 20 ||
-		mroute.Spec.Backends[1].ServiceRef.Name != svc.Name+"-canary" {
-		t.Errorf("unexpected canary split: %+v", mroute.Spec.Backends)
 	}
 }
 
@@ -253,26 +243,22 @@ func TestF9NetworkPolicy(t *testing.T) {
 	}
 }
 
-func TestF10ScaleToZeroHTTPScaledObjectAndActivator(t *testing.T) {
+func TestF10ScaleToZeroHTTPScaledObject(t *testing.T) {
 	svc := baseService()
 	zero := int32(0)
 	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
-		MinReplicas:        &zero,
-		MaxReplicas:        4,
-		IdleTimeoutSeconds: 300,
+		MinReplicas:                 &zero,
+		MaxReplicas:                 4,
+		IdleTimeoutSeconds:          300,
+		ScaleToZeroActivatorService: "infersvc-activator",
 	}
 	httpSO := RenderHTTPScaledObject(svc, svc.Name, time.Now())
 	if httpSO == nil || httpSO.GetKind() != "HTTPScaledObject" {
 		t.Fatalf("expected HTTPScaledObject, got %+v", httpSO)
 	}
-
-	// Activator routing when ScaledToZero.
-	svc.Spec.Autoscaling.ScaleToZeroActivatorService = "infersvc-activator"
-	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
-	svc.Status.Phase = v1.ServicePhaseScaledToZero
-	mroute := RenderModelRoute(svc)
-	if len(mroute.Spec.Backends) != 1 || mroute.Spec.Backends[0].ServiceRef.Name != "infersvc-activator" {
-		t.Errorf("expected activator backend, got %+v", mroute.Spec.Backends)
+	interceptorSvc, _, _ := unstructured.NestedString(httpSO.Object, "spec", "interceptor", "service")
+	if interceptorSvc != "infersvc-activator" {
+		t.Errorf("interceptor.service = %q, want infersvc-activator", interceptorSvc)
 	}
 }
 
@@ -320,13 +306,12 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 		CredentialsSecretRef: "s3-creds",
 	}
 	svc.Spec.BillingMode = v1.BillingModeSpot
-	svc.Spec.FallbackServiceRef = &v1.ObjectRef{Name: "qwen3-ondemand-backup"}
-	svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: "Qwen/Qwen3-32B"}
 
 	if err := ValidateInferenceService(svc); err != nil {
 		t.Fatalf("ValidateInferenceService unexpected error: %v", err)
 	}
-	podSpec := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec
+	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	podSpec := dep.Spec.Template.Spec
 	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != "model-fetcher" {
 		t.Fatalf("expected model-fetcher initContainer, got %+v", podSpec.InitContainers)
 	}
@@ -351,9 +336,11 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if !hasSpotTol {
 		t.Errorf("expected automatic Spot toleration, got %+v", podSpec.Tolerations)
 	}
-	mroute := RenderModelRoute(svc)
-	if mroute.Spec.FallbackServiceRef == nil || mroute.Spec.FallbackServiceRef.Name != "qwen3-ondemand-backup" {
-		t.Errorf("expected fallbackServiceRef propagated to ModelRoute, got %+v", mroute.Spec.FallbackServiceRef)
+	// Spot pools default to Surge-before-Evict RollingUpdate strategy.
+	if dep.Spec.Strategy.RollingUpdate == nil ||
+		dep.Spec.Strategy.RollingUpdate.MaxSurge.IntVal != 1 ||
+		dep.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 0 {
+		t.Errorf("expected Spot Surge-before-Evict strategy (MaxSurge=1, MaxUnavailable=0), got %+v", dep.Spec.Strategy)
 	}
 
 	// Reject unsafe storageUri.

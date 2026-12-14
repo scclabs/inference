@@ -291,21 +291,9 @@ func TestCrossNamespaceRolloutChannelAndRateLimitBlocked(t *testing.T) {
 			TargetPolicyVersion: "step-1",
 		},
 	}
-	hijackPolicy := &v1.TokenRateLimitPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "hijack-policy", Namespace: "tenant-evil"},
-		Spec: v1.TokenRateLimitPolicySpec{
-			TargetGatewayRef: v1.ObjectRef{Namespace: "infer-system", Name: "ai-gateway"},
-			DefaultTier:      "free",
-			Tiers: []v1.RateLimitTier{{
-				Name:          "free",
-				LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 999999},
-			}},
-		},
-	}
-
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&v1.RolloutChannel{}, &v1.TokenRateLimitPolicy{}).
-		WithObjects(rlSvc, hijackChan, hijackPolicy).
+		WithStatusSubresource(&v1.RolloutChannel{}).
+		WithObjects(rlSvc, hijackChan).
 		Build()
 
 	rcRec := &RolloutChannelReconciler{Client: c, APIReader: c, Scheme: s}
@@ -322,21 +310,6 @@ func TestCrossNamespaceRolloutChannelAndRateLimitBlocked(t *testing.T) {
 	if cond := meta.FindStatusCondition(gotChan.Status.Conditions, condReady); cond == nil || cond.Reason != crossNamespaceDeniedReason {
 		t.Fatalf("expected %s, got %+v", crossNamespaceDeniedReason, cond)
 	}
-
-	trlpRec := &TokenRateLimitPolicyReconciler{Client: c, APIReader: c, Scheme: s}
-	if _, err := trlpRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hijackPolicy)}); err != nil {
-		t.Fatalf("TokenRateLimitPolicy reconcile: %v", err)
-	}
-	var gotPol v1.TokenRateLimitPolicy
-	if err := c.Get(ctx, client.ObjectKeyFromObject(hijackPolicy), &gotPol); err != nil {
-		t.Fatal(err)
-	}
-	if gotPol.Status.Phase != v1.RateLimitPhaseInvalid {
-		t.Fatalf("expected RateLimitPhaseInvalid, got %q", gotPol.Status.Phase)
-	}
-	if cond := meta.FindStatusCondition(gotPol.Status.Conditions, condReady); cond == nil || cond.Reason != crossNamespaceDeniedReason {
-		t.Fatalf("expected %s, got %+v", crossNamespaceDeniedReason, cond)
-	}
 }
 
 func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
@@ -348,48 +321,47 @@ func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
 	grant := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "gateway.networking.k8s.io/v1beta1",
 		"kind":       "ReferenceGrant",
-		"metadata":   map[string]any{"name": "allow-tenant-a", "namespace": "infer-system"},
+		"metadata":   map[string]any{"name": "allow-tenant-a", "namespace": "infer-shared"},
 		"spec": map[string]any{
 			"from": []any{map[string]any{
 				"group":     v1.GroupVersion.Group,
-				"kind":      "TokenRateLimitPolicy",
+				"kind":      "ModelRoute",
 				"namespace": "tenant-a",
 			}},
 			"to": []any{map[string]any{
-				"group": "gateway.networking.k8s.io",
-				"kind":  "Gateway",
-				"name":  "ai-gateway",
+				"group": v1.GroupVersion.Group,
+				"kind":  "InferenceService",
+				"name":  "shared-llm",
 			}},
 		},
 	}}
 	grant.SetGroupVersionKind(grantGVK)
 
-	pol := &v1.TokenRateLimitPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "allowed-policy", Namespace: "tenant-a"},
-		Spec: v1.TokenRateLimitPolicySpec{
-			TargetGatewayRef: v1.ObjectRef{Namespace: "infer-system", Name: "ai-gateway"},
-			DefaultTier:      "free",
-			Tiers: []v1.RateLimitTier{{
-				Name:          "free",
-				LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 60},
+	route := &v1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "allowed-route", Namespace: "tenant-a"},
+		Spec: v1.ModelRouteSpec{
+			ModelName: "Qwen/Qwen3",
+			Backends: []v1.RouteBackend{{
+				ServiceRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"},
+				Weight:     100,
 			}},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&v1.TokenRateLimitPolicy{}).
-		WithObjects(grant, pol).
+		WithStatusSubresource(&v1.ModelRoute{}).
+		WithObjects(grant, route).
 		Build()
-	r := &TokenRateLimitPolicyReconciler{Client: c, APIReader: c, Scheme: s}
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pol)}); err != nil {
+	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	var got v1.TokenRateLimitPolicy
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(pol), &got); err != nil {
+	var got v1.ModelRoute
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(route), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.RateLimitPhaseActive {
-		t.Fatalf("expected RateLimitPhaseActive with ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
+	if got.Status.Phase != v1.ModelRouteReady {
+		t.Fatalf("expected ModelRouteReady with ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
 	}
 }
 
@@ -619,7 +591,7 @@ func TestConfigMapAndServiceDriftPredicatesIgnoreUnchangedGeneration(t *testing.
 	}
 }
 
-func TestModelRouteAndTokenRateLimitWatchIndexAndSharedGateway(t *testing.T) {
+func TestModelRouteWatchIndexAndSharedGateway(t *testing.T) {
 	s := modelhubScheme(t)
 	gwGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
 	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
@@ -647,79 +619,10 @@ func TestModelRouteAndTokenRateLimitWatchIndexAndSharedGateway(t *testing.T) {
 		},
 	}
 
-	// 2. Shared Gateway cases: All, Selector, and Same.
-	sharedGW := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "gateway.networking.k8s.io/v1",
-		"kind":       "Gateway",
-		"metadata":   map[string]any{"name": "agentgateway-proxy", "namespace": "llmapi"},
-		"spec": map[string]any{
-			"listeners": []any{map[string]any{
-				"name": "http",
-				"allowedRoutes": map[string]any{
-					"namespaces": map[string]any{"from": "All"},
-				},
-			}},
-		},
-	}}
-	selectorGW := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "gateway.networking.k8s.io/v1",
-		"kind":       "Gateway",
-		"metadata":   map[string]any{"name": "sel-gw", "namespace": "llmapi"},
-		"spec": map[string]any{
-			"listeners": []any{map[string]any{
-				"name": "http",
-				"allowedRoutes": map[string]any{
-					"namespaces": map[string]any{
-						"from": "Selector",
-						"selector": map[string]any{
-							"matchLabels": map[string]any{"team": "alpha"},
-						},
-					},
-				},
-			}},
-		},
-	}}
-	sameGW := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "gateway.networking.k8s.io/v1",
-		"kind":       "Gateway",
-		"metadata":   map[string]any{"name": "same-gw", "namespace": "llmapi"},
-		"spec": map[string]any{
-			"listeners": []any{map[string]any{
-				"name": "http",
-				"allowedRoutes": map[string]any{
-					"namespaces": map[string]any{"from": "Same"},
-				},
-			}},
-		},
-	}}
-	tenantNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", Labels: map[string]string{"team": "alpha"}},
-	}
-
-	makePolicy := func(name, gwName string) *v1.TokenRateLimitPolicy {
-		return &v1.TokenRateLimitPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "tenant-a"},
-			Spec: v1.TokenRateLimitPolicySpec{
-				TargetGatewayRef: v1.ObjectRef{Namespace: "llmapi", Name: gwName},
-				DefaultTier:      "free",
-				Tiers: []v1.RateLimitTier{{
-					Name:          "free",
-					LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 60},
-				}},
-			},
-		}
-	}
-	polAll := makePolicy("pol-all", "agentgateway-proxy")
-	polSel := makePolicy("pol-sel", "sel-gw")
-	polSame := makePolicy("pol-same", "same-gw")
-
 	c := fake.NewClientBuilder().WithScheme(s).
 		WithIndex(&v1.ModelRoute{}, modelRouteServiceIndex, indexModelRouteServices).
 		WithIndex(&v1.ModelRoute{}, modelRouteTargetNSIndex, indexModelRouteTargetNamespaces).
-		WithIndex(&v1.TokenRateLimitPolicy{}, rateLimitGatewayIndex, indexRateLimitGateway).
-		WithIndex(&v1.TokenRateLimitPolicy{}, rateLimitGatewayNSIndex, indexRateLimitGatewayNamespace).
-		WithStatusSubresource(&v1.TokenRateLimitPolicy{}).
-		WithObjects(targetSvc, unrelatedSvc, route, sharedGW, selectorGW, sameGW, tenantNS, polAll, polSel, polSame).
+		WithObjects(targetSvc, unrelatedSvc, route).
 		Build()
 
 	mrRec := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
@@ -734,35 +637,6 @@ func TestModelRouteAndTokenRateLimitWatchIndexAndSharedGateway(t *testing.T) {
 	if reqs := mrRec.routesForReferenceGrant(ctx, grantInShared); len(reqs) != 1 || reqs[0].Name != "tenant-route" {
 		t.Fatalf("routesForReferenceGrant = %v, want [tenant-a/tenant-route]", reqs)
 	}
-
-	trlpRec := &TokenRateLimitPolicyReconciler{Client: c, APIReader: c, Scheme: s}
-	if reqs := trlpRec.policiesForGateway(ctx, sharedGW); len(reqs) != 1 || reqs[0].Name != "pol-all" {
-		t.Fatalf("policiesForGateway(sharedGW) = %v, want [tenant-a/pol-all]", reqs)
-	}
-	grantInGW := &unstructured.Unstructured{}
-	grantInGW.SetNamespace("llmapi")
-	if reqs := trlpRec.policiesForReferenceGrant(ctx, grantInGW); len(reqs) != 3 {
-		t.Fatalf("policiesForReferenceGrant(llmapi) = %v, want 3 policies", reqs)
-	}
-
-	for _, p := range []*v1.TokenRateLimitPolicy{polAll, polSel, polSame} {
-		if _, err := trlpRec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); err != nil {
-			t.Fatalf("reconcile %s: %v", p.Name, err)
-		}
-	}
-	assertPolPhase := func(p *v1.TokenRateLimitPolicy, want v1.RateLimitPolicyPhase) {
-		t.Helper()
-		var got v1.TokenRateLimitPolicy
-		if err := c.Get(ctx, client.ObjectKeyFromObject(p), &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.Status.Phase != want {
-			t.Fatalf("%s phase = %q, want %q (%s)", p.Name, got.Status.Phase, want, got.Status.Message)
-		}
-	}
-	assertPolPhase(polAll, v1.RateLimitPhaseActive)
-	assertPolPhase(polSel, v1.RateLimitPhaseActive)
-	assertPolPhase(polSame, v1.RateLimitPhaseInvalid)
 }
 
 func TestRolloutChannelTrainTaskReferenceGrantGroup(t *testing.T) {

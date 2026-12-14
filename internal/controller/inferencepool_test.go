@@ -126,9 +126,8 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 				Labels:    map[string]string{v1.LabelWorkspaceName: "ws-alpha"},
 			},
 			Spec: v1.InferenceServiceSpec{
-				PoolMode:            v1.PoolModeDedicatedTenant,
-				PricePerReplicaHour: "4.50",
-				InstanceType:        "gpu.h100.1x",
+				PoolMode:     v1.PoolModeDedicatedTenant,
+				InstanceType: "gpu.h100.1x",
 				Engine: v1.InferEngineSpec{
 					Type:  v1.EngineVLLM,
 					Image: testEngineImage,

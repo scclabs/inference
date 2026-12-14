@@ -17,19 +17,16 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"crypto/tls"
 	"flag"
 	"os"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -66,7 +63,9 @@ func main() {
 	var sharedEPPService string
 	var shardID int
 	var totalShards int
-	var disableLegacyLWS bool
+	var enableModelHubAdapter bool
+	var enableWorkspaceAdapter bool
+	var propagateLabelPrefixes string
 	var allowedFetcherPrefixes string
 	var allowedEPPPrefixes string
 	var allowedPromHosts string
@@ -88,8 +87,13 @@ func main() {
 		"Namespace/Name of the shared EPP Service when default-epp-mode or eppMode is Shared.")
 	flag.IntVar(&shardID, "shard-id", 0, "Zero-based shard index for horizontally sharded managers.")
 	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
-	flag.BoolVar(&disableLegacyLWS, "disable-legacy-lws-cleanup", false,
-		"Skip direct APIServer lookup for pre-#73 same-named LeaderWorkerSet cleanup.")
+	flag.BoolVar(&enableModelHubAdapter, "enable-modelhub-adapter", true,
+		"Enable optional ModelHub ModelArtifact/ModelCache resolution adapter.")
+	flag.BoolVar(&enableWorkspaceAdapter, "enable-workspace-adapter", true,
+		"Enable optional Workspace cluster-scoped InstanceType resolution adapter.")
+	flag.StringVar(&propagateLabelPrefixes, "propagate-label-prefixes",
+		strings.Join(inferpack.DefaultPropagateLabelPrefixes, ","),
+		"Comma-separated label prefixes propagated from InferenceService metadata to workload Pods.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
 	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
@@ -115,8 +119,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
-		// Restrict informers to managed workloads and strip heavy unused fields (#70).
-		Cache: controller.CacheOptions(),
+		Cache:  controller.CacheOptions(),
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 			TLSOpts:     tlsOpts,
@@ -136,34 +139,6 @@ func main() {
 		rolloutCoord = &rollout.HTTPCoordinator{}
 	}
 
-	podCounter := controller.NewPodCounter()
-	if podInf, infErr := mgr.GetCache().GetInformer(context.Background(), &corev1.Pod{}); infErr == nil {
-		_, _ = podInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				if p, ok := obj.(*corev1.Pod); ok {
-					podCounter.Observe(p)
-				}
-			},
-			UpdateFunc: func(_, newObj any) {
-				if p, ok := newObj.(*corev1.Pod); ok {
-					podCounter.Observe(p)
-				}
-			},
-			DeleteFunc: func(obj any) {
-				if p, ok := obj.(*corev1.Pod); ok {
-					podCounter.Delete(p)
-					return
-				}
-				if d, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
-					if p, ok := d.Obj.(*corev1.Pod); ok {
-						podCounter.Delete(p)
-					}
-				}
-			},
-		})
-		podCounter.MarkSynced()
-	}
-
 	var sharedEPPRef *v1.ObjectRef
 	if parts := strings.SplitN(strings.TrimSpace(sharedEPPService), "/", 2); len(parts) == 2 && parts[1] != "" {
 		sharedEPPRef = &v1.ObjectRef{Namespace: parts[0], Name: parts[1]}
@@ -178,11 +153,12 @@ func main() {
 		DefaultPrometheusAddress: prometheusAddress,
 		DefaultEPPMode:           v1.EPPMode(defaultEPPMode),
 		SharedEPPServiceRef:      sharedEPPRef,
-		PodCounter:               podCounter,
 		Fingerprints:             controller.NewFingerprintCache(),
 		ShardID:                  shardID,
 		TotalShards:              totalShards,
-		DisableLegacyLWSCleanup:  disableLegacyLWS,
+		DisableModelHubAdapter:   !enableModelHubAdapter,
+		DisableWorkspaceAdapter:  !enableWorkspaceAdapter,
+		PropagateLabelPrefixes:   splitCSV(propagateLabelPrefixes),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "inferenceservice")
 		os.Exit(1)
@@ -217,15 +193,6 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "modelroute")
 		os.Exit(1)
 	}
-	if err := (&controller.TokenRateLimitPolicyReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "tokenratelimitpolicy")
-		os.Exit(1)
-	}
 
 	if enableWebhooks {
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
@@ -249,12 +216,6 @@ func main() {
 			WithValidator(&controller.ModelRouteValidator{}).
 			Complete(); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "modelroute")
-			os.Exit(1)
-		}
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.TokenRateLimitPolicy{}).
-			WithValidator(&controller.TokenRateLimitPolicyValidator{}).
-			Complete(); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "tokenratelimitpolicy")
 			os.Exit(1)
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).

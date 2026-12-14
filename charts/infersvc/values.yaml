@@ -20,7 +20,7 @@ webhook:
   enabled: false
   failurePolicy: Fail
 
-# Endpoint Picker (EPP) deployment mode: Dedicated (per-service) or Shared (cluster-wide HA).
+# Endpoint Picker (EPP) deployment mode: Dedicated (per-service), Shared (cluster-wide HA), or Disabled.
 epp:
   defaultMode: Dedicated
   shared:
@@ -41,7 +41,7 @@ sharding:
   shardID: 0
   totalShards: 1
 
-# Optional external platform integrations (disable to remove unnecessary RBAC).
+# Optional external platform integrations (disable to remove unnecessary RBAC and runtime lookups).
 integrations:
   modelhub:
     enabled: true
@@ -53,6 +53,13 @@ integrations:
     enabled: true
   gateway:
     enabled: true
+  gang:
+    enabled: true
+
+# Label prefixes copied from InferenceService metadata onto rendered workload Pods.
+propagateLabelPrefixes:
+  - workspace.scclabs.dev/
+  - kueue.x-k8s.io/
 
 # Security allowlists enforced by validating webhooks.
 security:
@@ -60,13 +67,10 @@ security:
   allowedEPPImagePrefixes: []
   allowedPrometheusHosts: []
 
-# Skip direct APIServer Get for pre-#73 same-named LeaderWorkerSet cleanup.
-disableLegacyLWSCleanup: true
-
 # Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
 
-# Enable direct HTTP engine control calls in RolloutChannel.
+# Enable direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.
 rolloutHTTPControl: false
 
 metrics:

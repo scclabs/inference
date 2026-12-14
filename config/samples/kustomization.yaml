@@ -2,10 +2,10 @@
 ## Apply with: kubectl apply -k config/samples  (namespace "default" is used by every sample)
 resources:
 - infer_v1alpha1_inferenceservice.yaml
+- infer_v1alpha1_inferenceservice_custom.yaml
 - infer_v1alpha1_inferenceservice_instancetyperef.yaml
 - infer_v1alpha1_inferenceservice_multinode.yaml
 - infer_v1alpha1_inferenceservice_disaggregated.yaml
 - infer_v1alpha1_modelroute.yaml
 - infer_v1alpha1_rolloutchannel.yaml
 - infer_v1alpha1_lorabinding.yaml
-- infer_v1alpha1_tokenratelimitpolicy.yaml

@@ -38,3 +38,14 @@ control-plane: controller-manager
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/* Safely read .Values.integrations.<name>.enabled, defaulting to true for upgrade compatibility. */}}
+{{- define "infersvc.integrationEnabled" -}}
+{{- $integrations := .root.Values.integrations | default dict -}}
+{{- $entry := index $integrations .name | default dict -}}
+{{- if hasKey $entry "enabled" -}}
+{{- $entry.enabled -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}

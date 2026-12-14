@@ -33,17 +33,9 @@ const (
 type ModelRoutePhase string
 
 const (
-	ModelRoutePending  ModelRoutePhase = "Pending"
 	ModelRouteReady    ModelRoutePhase = "Ready"
 	ModelRouteDegraded ModelRoutePhase = "Degraded"
 )
-
-// ModelPricingSpec holds per-million token pricing metadata published for billing.
-type ModelPricingSpec struct {
-	InputPricePerMillion       string `json:"inputPricePerMillion,omitempty"`
-	CachedInputPricePerMillion string `json:"cachedInputPricePerMillion,omitempty"`
-	OutputPricePerMillion      string `json:"outputPricePerMillion,omitempty"`
-}
 
 // +kubebuilder:validation:Enum=InferencePool;Service
 type RouteBackendKind string
@@ -86,8 +78,6 @@ type ModelRouteSpec struct {
 	Visibility RouteVisibility `json:"visibility,omitempty"`
 	// +optional
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
-	// +optional
-	Pricing *ModelPricingSpec `json:"pricing,omitempty"`
 	// Hostnames optionally restricts the HTTPRoute to these hostnames.
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`
@@ -109,6 +99,11 @@ type ModelRouteSpec struct {
 	// FallbackBackendKind selects whether fallbackServiceRef targets InferencePool (default) or Service.
 	// +optional
 	FallbackBackendKind RouteBackendKind `json:"fallbackBackendKind,omitempty"`
+	// AutoFailover shifts 100% of HTTPRoute traffic to fallbackServiceRef when all primary
+	// backends are Preempting, Degraded, Stopped, or have zero ready replicas (default true
+	// when fallbackServiceRef is configured).
+	// +optional
+	AutoFailover *bool `json:"autoFailover,omitempty"`
 }
 
 // ModelRouteStatus reports HTTPRoute sync status.
@@ -116,6 +111,7 @@ type ModelRouteStatus struct {
 	Phase              ModelRoutePhase    `json:"phase,omitempty"`
 	Message            string             `json:"message,omitempty"`
 	HTTPRouteName      string             `json:"httpRouteName,omitempty"`
+	ActiveFailover     bool               `json:"activeFailover,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 }
@@ -125,7 +121,7 @@ type ModelRouteStatus struct {
 // +kubebuilder:resource:shortName=mroute
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.spec.modelName`
-// +kubebuilder:printcolumn:name="Visibility",type=string,JSONPath=`.spec.visibility`
+// +kubebuilder:printcolumn:name="Failover",type=boolean,JSONPath=`.status.activeFailover`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // ModelRoute exposes logical models over Gateway API HTTPRoutes with weighted canary backends.

@@ -110,23 +110,3 @@ webhooks:
     resources:
     - rolloutchannels
   sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha1-tokenratelimitpolicy
-  failurePolicy: Fail
-  name: vtokenratelimitpolicy.kb.io
-  rules:
-  - apiGroups:
-    - infer.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - tokenratelimitpolicies
-  sideEffects: None

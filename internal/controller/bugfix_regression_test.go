@@ -212,7 +212,7 @@ func TestCanaryCleanupSkipsUnownedDeployment(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, foreignCanary).Build()
 	r := &InferenceServiceReconciler{Client: cl, Scheme: s}
 
-	if _, err := r.reconcileWorkloads(context.Background(), svc, v1.TopologySingleNode, inferpack.ModelMountSpec{}); err != nil {
+	if _, err := r.reconcileWorkloads(context.Background(), svc, v1.TopologySingleNode, inferpack.ModelMountSpec{}, inferpack.RenderOptions{}); err != nil {
 		t.Fatalf("reconcileWorkloads: %v", err)
 	}
 	var stillThere appsv1.Deployment

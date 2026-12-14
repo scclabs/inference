@@ -1,17 +1,18 @@
 apiVersion: v2
 name: infersvc
-description: Kubernetes 分布式大模型推理与服务编排算子，支持 llm-d 拓扑编排、Multi-LoRA 热加载、灰度路由与 MaaS Token 限流
+description: Kubernetes 分布式大模型推理与训推协同编排算子，支持 llm-d 拓扑编排、Gang 调度、PD 分离、Multi-LoRA 热加载、RL 逐节点权重同步与硬件故障自愈
 home: https://github.com/scclabs/infersvc
 sources:
   - https://github.com/scclabs/infersvc
 type: application
-version: 0.4.1
-appVersion: "0.4.1"
+version: 0.5.0
+appVersion: "0.5.0"
 keywords:
   - kubernetes
   - operator
   - llm-d
   - inference
   - vllm
+  - volcano
 annotations:
   org.opencontainers.image.source: https://github.com/scclabs/infersvc

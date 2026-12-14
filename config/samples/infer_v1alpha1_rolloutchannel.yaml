@@ -1,5 +1,6 @@
 # Couples an RL training job (TrainJob) to an InferenceService that runs with
-# poolMode=RLRollout. The transport block is optional; defaults are applied by the CRD.
+# poolMode=RLRollout. Demonstrates co-located sleepLevel, rendezvous metadata, and
+# checkpointPath for per-pod concurrent weight sync barriers.
 apiVersion: infer.scclabs.dev/v1alpha1
 kind: RolloutChannel
 metadata:
@@ -10,7 +11,14 @@ spec:
     name: grpo-run01
   rolloutServiceRef:
     name: qwen3-32b-rl-rollout
+  checkpointPath: /checkpoints/grpo-run01/step-1200
   transport:
     protocol: nccl-rdma
+    sleepLevel: 2
     drainTimeoutSeconds: 30
     abortInFlightOnTimeout: true
+    rendezvous:
+      masterAddr: grpo-run01-master.default.svc
+      masterPort: 29500
+      worldSize: 8
+      groupName: grpo-sync-group

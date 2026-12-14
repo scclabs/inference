@@ -22,10 +22,20 @@ rules:
   - ""
   resources:
   - namespaces
-  - pods
+  - nodes
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - ""
@@ -48,16 +58,12 @@ rules:
   - update
   - watch
 - apiGroups:
-  - autoscaling
+  - discovery.k8s.io
   resources:
-  - horizontalpodautoscalers
+  - endpointslices
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - gateway.networking.k8s.io
@@ -96,6 +102,8 @@ rules:
   - infer.scclabs.dev
   resources:
   - inferenceservices
+  - lorabindings
+  - modelroutes
   - rolloutchannels
   verbs:
   - get
@@ -108,25 +116,10 @@ rules:
   - lorabindings/status
   - modelroutes/status
   - rolloutchannels/status
-  - tokenratelimitpolicies/status
   verbs:
   - get
   - patch
   - update
-- apiGroups:
-  - infer.scclabs.dev
-  resources:
-  - lorabindings
-  - modelroutes
-  - tokenratelimitpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - inference.networking.k8s.io
   resources:
@@ -221,6 +214,19 @@ rules:
   resources:
   - rolebindings
   - roles
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - scheduling.volcano.sh
+  - scheduling.x-k8s.io
+  resources:
+  - podgroups
   verbs:
   - create
   - delete

@@ -18,7 +18,6 @@ package inferpack
 
 import (
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -103,44 +102,6 @@ func TestFallbackBackendKindService(t *testing.T) {
 	fb := brefs[1].(map[string]any)
 	if fb["name"] != "backup-svc" || fb["kind"] != nil {
 		t.Errorf("fallback backendRef = %+v, want Service backup-svc", fb)
-	}
-}
-
-// Property test: SyncBillingSegments never loses replica-seconds across segment cap trimming.
-func TestSyncBillingSegmentsConservationProperty(t *testing.T) {
-	var segs []v1.BillingSegment
-	var totals v1.BillingTotals
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	var expectedSeconds int64
-
-	for i := range 150 {
-		reps := int32((i % 4) + 1)
-		now := base.Add(time.Duration(i*60) * time.Second)
-		var dropped v1.BillingTotals
-		segs, dropped = SyncBillingSegments(segs, reps, "10.00", metav1.NewTime(now))
-		totals.ReplicaSeconds += dropped.ReplicaSeconds
-		totals.DroppedSegments += dropped.DroppedSegments
-		if i > 0 {
-			prevReps := int32(((i - 1) % 4) + 1)
-			expectedSeconds += int64(prevReps) * 60
-		}
-	}
-	// Close final active segment.
-	end := base.Add(150 * 60 * time.Second)
-	var dropped v1.BillingTotals
-	segs, dropped = SyncBillingSegments(segs, 0, "10.00", metav1.NewTime(end))
-	totals.ReplicaSeconds += dropped.ReplicaSeconds
-	expectedSeconds += int64((149%4)+1) * 60
-
-	var inWindow int64
-	for _, s := range segs {
-		if s.EndTime != nil {
-			inWindow += int64(s.EndTime.Sub(s.StartTime.Time).Seconds()) * int64(s.ReplicaCount)
-		}
-	}
-	if inWindow+totals.ReplicaSeconds != expectedSeconds {
-		t.Fatalf("billing conservation violated: inWindow(%d) + dropped(%d) != expected(%d)",
-			inWindow, totals.ReplicaSeconds, expectedSeconds)
 	}
 }
 

@@ -1,49 +1,55 @@
 # infersvc
 
-`infersvc` 是面向 Kubernetes 集群的分布式大模型推理与服务编排 Operator（API 组 `infer.scclabs.dev/v1alpha1`）。它基于 Gateway API / `llm-d`（Gateway API Inference Extension）与 `LeaderWorkerSet` 编排推理工作负载，向上对接 `ModelHub`（`modelhub.scclabs.dev/v1alpha1`）与 `Workspace`（`workspace.scclabs.dev/v1alpha1`）。
+`infersvc` 是面向 Kubernetes 集群的分布式大模型推理与训推协同编排 Operator（API 组 `infer.scclabs.dev/v1alpha1`）。它基于 Gateway API / `llm-d`（Gateway API Inference Extension）、`LeaderWorkerSet` 与 Volcano / scheduler-plugins `PodGroup` 编排异构推理工作负载，向上可选对接 `ModelHub` 与 `Workspace` `InstanceType`。
 
 ## 核心能力与 CRD
 
-`infersvc` 由无 I/O 编译器 `pkg/inferpack` 与 `internal/controller` 组成，负责将推理 CRD 编译为工作负载、路由与策略对象，并支持 `spec.routing`/`rateLimit`/`loras` 伴生资源代管：
+`infersvc` 由无 I/O 纯函数编译器 `pkg/inferpack` 与 `internal/controller` 组成，采用职责纯粹的分层设计（算力工作负载编排与商业计费/网关限流解耦）：
 
 | CRD | 简称 | 作用域 | 说明 |
 | --- | --- | --- | --- |
-| `InferenceService` | `isvc` | Namespace | 推理模型池：编译为 `Deployment` / `LeaderWorkerSet`、`Service`、`InferencePool` + `EPP`、`KEDA ScaledObject` 与可选伴生资源 |
-| `LoRABinding` | `lora` | Namespace | 将 `ModelHub` 中的 LoRA 适配器热挂载到 `SharedMultiLoRA` 基座 `InferenceService`，更新 Base LoRA ConfigMap 并注册 EPP |
-| `RolloutChannel` | `rchan` | Namespace | 协调 RL 在线采样（`TrainTask` 与 `RLRollout` `InferenceService`）的排空、权重同步状态与 KV 刷新 |
-| `ModelRoute` | `mroute` | Namespace | 暴露逻辑模型名，编译为 Gateway API `HTTPRoute`（支持多后端权重与 Fallback） |
-| `TokenRateLimitPolicy` | `trlp` | Namespace | 声明按用户/等级的 RPM/TPM/并发流限速与 EPP 优先级映射，编译为策略 `ConfigMap` |
+| `InferenceService` | `isvc` | Namespace | 推理模型池：编译为 `Deployment` / `LeaderWorkerSet`、Gang `PodGroup`、`Service`、`InferencePool` + `InferenceObjective` + `EPP`、`KEDA ScaledObject`、`PDB` 与 `NetworkPolicy` |
+| `LoRABinding` | `lora` | Namespace | 将 LoRA 适配器热挂载到 `SharedMultiLoRA` 基座 `InferenceService`，更新 Base LoRA ConfigMap 并注册 EPP |
+| `RolloutChannel` | `rchan` | Namespace | 协调 RL 在线采样（`TrainTask` 与 `RLRollout` `InferenceService`）的逐 Pod 并发排空、Sleep Level 1/2 显存卸载、NCCL/NIXL Rendezvous 权重广播与 KV 刷新 |
+| `ModelRoute` | `mroute` | Namespace | 暴露逻辑模型名，编译为 Gateway API `HTTPRoute`（支持多后端权重、Fallback 与 Spot/故障自动切流 `autoFailover`） |
 
 关键特性：
-- **多拓扑编排**：支持 `SingleNode`、`MultiNode`（vLLM Ray + `LeaderWorkerSet`）、`Disaggregated`（Prefill + Decode 分离）与 `Auto` 自动推导。
-- **ModelHub 与机型目录对接**：支持 `modelRef`（`ModelArtifact`/`ModelCache` 或直挂 `pvcName`）与集群级 `instanceTypeRef`（内存中展开并回写 `status.instanceType`）。
-- **llm-d InferencePool 与 EPP**：自动渲染 `InferencePool` 与 Endpoint Picker（`EPP`），支持按引擎指标与 KV Cache 路由。
-- **伴生资源与分段计费**：通过 `spec.routing`/`rateLimit`/`loras` 代管伴生 CR；`status.segments[]`（上限 64 段）与 `status.billingTotals` 累计保留被裁剪历史窗口的副本时长。
+- **多拓扑与自定义引擎**：支持 `SingleNode`、`MultiNode`（vLLM Ray / SGLang + `LeaderWorkerSet`）、`Disaggregated`（Prefill + Decode 独立池与可选 `pd-router` 数据面协调器）、`Auto` 自动推导，以及 `vllm`/`sglang`/`triton`/`custom`（自定义 `command`/`args`/`workingDir`/`servingPort` 与标准 `INFERSVC_*`/RDMA 环境变量自动注入）。
+- **大规模调度与韧性自愈**：原生支持 Volcano / scheduler-plugins Gang Scheduling `PodGroup`、Spot 抢占感知与先扩后缩（Surge-before-Evict）及 `ModelRoute` 自动故障转移、GPU/RDMA 节点故障检测自动摘流与驱逐自愈（`hardwareFaultHealing`）、结构化 Pod 失败根因诊断（`status.failureDiagnosis`），以及 `ttlSecondsAfterReady`/`idleStopSeconds` 自动关停。
+- **灵活模型源与多类型存储挂载**：支持直挂 `PVC`（含 `checkpointSubPath` 训练检查点热切换）、`storageUri` 远端拉取、`ModelHub` 可插拔适配器，以及 `emptyDir`（编译缓存盘）/`configMap`/`secret`/`csi` 多样化卷挂载。
+- **llm-d InferencePool、InferenceObjective 与 KEDA**：支持 Dedicated/Shared/Disabled EPP 模式与 GAIE `InferenceObjective` 优先级/SLO 映射；KEDA 缺失时清晰上报 `KEDACRDAbsent`，绝不错误回退至 CPU HPA。
 
 ## 快速开始
 
-使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+、Gateway API 与 Inference Extension）：
+使用 Helm 安装 `infersvc`（要求 Kubernetes 1.28+）：
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
   --namespace infersvc-system --create-namespace
 ```
 
-如需启用 `LoRABinding` ValidatingWebhook（需已安装 `cert-manager`），追加 `--set webhook.enabled=true`。
+如需启用全部 4 个 CRD 的准入 Webhook（需已安装 `cert-manager`）及共享 EPP 模式：
 
-从安装到调用模型的完整演练见 [`docs/quickstart.md`](docs/quickstart.md)。验证安装并可创建推理服务样例（详见 [`config/samples/`](config/samples/)）：
+```bash
+helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
+  --namespace infersvc-system --create-namespace \
+  --set webhook.enabled=true \
+  --set epp.defaultMode=Shared --set epp.shared.enabled=true
+```
+
+验证安装并创建推理服务样例（详见 [`config/samples/`](config/samples/)）：
 
 ```bash
 kubectl -n infersvc-system get deploy,pod
 kubectl get crd | grep infer.scclabs.dev
 kubectl apply -f config/samples/infer_v1alpha1_inferenceservice.yaml
-kubectl get isvc,lora,rchan,mroute,trlp -A
+kubectl get isvc,lora,rchan,mroute -A
 ```
 
 本地校验：
 
 ```bash
-make manifests generate fmt vet && make test && make lint && make helm-lint
+make manifests generate fmt vet && make check-consistency && make test && make lint && make helm-lint
 ```
 
 ## 文档索引
@@ -51,13 +57,11 @@ make manifests generate fmt vet && make test && make lint && make helm-lint
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/quickstart.md`](docs/quickstart.md) | 从安装到调用模型的快速入门（集群管理员与用户通用） |
-| [`docs/architecture.md`](docs/architecture.md) | 控制器架构、拓扑编译（MultiNode Ray / Disaggregated）、ModelHub、InstanceType、EPP 与计费段落 |
-| [`docs/crd.md`](docs/crd.md) | 5 个 CRD YAML 示例、关键 `status` 字段、`LoRABindingValidator` Webhook 与伴生资源代管 |
+| [`docs/architecture.md`](docs/architecture.md) | 控制器架构、拓扑编译（MultiNode / Disaggregated PD Router）、Gang 调度、硬件自愈、诊断与 RL 逐节点同步 |
+| [`docs/crd.md`](docs/crd.md) | 4 个 CRD YAML 示例、关键 `status` 字段与跨命名空间策略 |
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与升级、Chart/Manager 参数与本地开发部署 |
 | [`docs/operations.md`](docs/operations.md) | 观测命令与常见状态排查 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发红线、本地校验命令与 CI/CD 发布 |
-| [`docs/recommended-features-plan.md`](docs/recommended-features-plan.md) | 常见生产功能（F1~F13）设计与实施方案 |
-| [`docs/architecture-simplification-and-scale-plan.md`](docs/architecture-simplification-and-scale-plan.md) | 架构解耦、简化、一致性、性能规模与安全零缺陷实施方案 |
 
 ## 许可
 

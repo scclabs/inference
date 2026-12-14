@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
@@ -33,11 +32,6 @@ func makeBenchServices(n int) []*v1.InferenceService {
 		svc.Name = fmt.Sprintf("bench-svc-%d", i)
 		svc.Namespace = fmt.Sprintf("ns-%d", i%50)
 		svc.Spec.Engine.ExtraArgs = []string{"--enable-prefix-caching", "--max-num-seqs=128"}
-		svc.Spec.Routing = &v1.InferRoutingSpec{ModelName: svc.Name}
-		svc.Spec.RateLimit = &v1.InferRateLimitSpec{RequestsPerMinute: 120}
-		svc.Spec.LoRAs = []v1.InferLoRASpec{
-			{Name: "adapter-a", ArtifactName: "art-a", ExposedModelName: "model-a"},
-		}
 		svcs[i] = svc
 	}
 	return svcs
@@ -84,9 +78,6 @@ func benchmarkRenderFullServiceStack(b *testing.B, n int) {
 			_ = RenderEPPDeployment(svc)
 			_ = RenderEPPService(svc)
 			_ = RenderInferencePool(svc)
-			_ = RenderModelRoute(svc)
-			_ = RenderTokenRateLimitPolicy(svc)
-			_ = RenderLoRABindings(svc)
 		}
 	}
 }
@@ -118,7 +109,6 @@ func benchmarkRenderLeaderWorkerSet(b *testing.B, n int) {
 func BenchmarkWorkloadLabels(b *testing.B) {
 	svc := baseService()
 	svc.Spec.Engine.ExtraArgs = []string{"--enable-prefix-caching", "--max-num-seqs=128"}
-	svc.Labels[v1.LabelWorkspaceProject] = "proj-1"
 	svc.Labels[v1.LabelQueueName] = "q1"
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -134,19 +124,5 @@ func BenchmarkRevisionHash(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		_ = RevisionHash(svc)
-	}
-}
-
-func BenchmarkSyncBillingSegments_64(b *testing.B) {
-	segs := make([]v1.BillingSegment, 64)
-	base := metav1.Now()
-	for i := range segs {
-		end := base
-		segs[i] = v1.BillingSegment{ReplicaCount: 2, PricePerReplicaHour: "4.00", StartTime: base, EndTime: &end}
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_, _ = SyncBillingSegments(segs, 4, "4.00", base)
 	}
 }

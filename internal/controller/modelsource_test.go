@@ -43,11 +43,10 @@ var _ = Describe("Model source gate (issue #77)", func() {
 		return &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: missingNS},
 			Spec: v1.InferenceServiceSpec{
-				DesiredState:        v1.DesiredStateRunning,
-				PoolMode:            v1.PoolModeDedicatedTenant,
-				PricePerReplicaHour: "4.50",
-				ModelRef:            ref,
-				Engine:              v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				DesiredState: v1.DesiredStateRunning,
+				PoolMode:     v1.PoolModeDedicatedTenant,
+				ModelRef:     ref,
+				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
 					Replicas:           1,
@@ -83,7 +82,6 @@ var _ = Describe("Model source gate (issue #77)", func() {
 		By(fmt.Sprintf("OBSERVED Deployment get err=%v", err))
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(),
 			"no workload may be rendered when the ModelArtifact does not exist and no pvcName is set")
-		Expect(cur.Status.Segments).To(BeEmpty(), "an unmountable model must not be billed")
 
 		cond := meta.FindStatusCondition(cur.Status.Conditions, "CacheReady")
 		Expect(cond).NotTo(BeNil())

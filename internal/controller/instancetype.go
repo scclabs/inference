@@ -42,6 +42,9 @@ func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, sv
 		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionInstanceTypeReady)
 		return nil
 	}
+	if r.DisableWorkspaceAdapter {
+		return fmt.Errorf("workspace InstanceType adapter is disabled; clear spec.instanceTypeRef for %s or enable --enable-workspace-adapter", ref)
+	}
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(inferpack.InstanceTypeGVK)
 	err := r.reader().Get(ctx, types.NamespacedName{Name: ref}, obj)

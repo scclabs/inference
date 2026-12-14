@@ -1,5 +1,6 @@
-# Prefill/Decode disaggregated InferenceService. prefillPool and decodePool each carry their
-# own replicas, parallelism and resourcesPerWorker. kvTransferBackend needs RDMA-capable nodes.
+# Prefill/Decode disaggregated InferenceService with dedicated P/D data-plane router
+# and gang scheduling. prefillPool and decodePool each carry their own replicas,
+# parallelism and resourcesPerWorker; primary Service routes exclusively to pd-router.
 apiVersion: infer.scclabs.dev/v1alpha1
 kind: InferenceService
 metadata:
@@ -27,3 +28,10 @@ spec:
         gpus: 4
         gpuModel: H800-80G
         rdmaHCA: 1
+    disaggregatedRouter:
+      enabled: true
+      replicas: 2
+  scheduling:
+    gangScheduling:
+      enabled: true
+      provider: auto
