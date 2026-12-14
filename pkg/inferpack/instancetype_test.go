@@ -148,20 +148,14 @@ func TestParseInstanceType(t *testing.T) {
 			want: InstanceTypeShape{RDMA: true, RDMAHCA: 2, RDMAMode: "HostNetwork"},
 		},
 		{
-			// The legacy boolean has no mode to carry; it means host networking.
-			name: "legacy boolean rdma falls back to HostNetwork",
-			spec: map[string]any{"rdma": true},
-			want: InstanceTypeShape{RDMA: true, RDMAMode: "HostNetwork"},
-		},
-		{
-			name: "legacy gpuType and singular toleration",
+			name: "legacy gpuType and singular toleration are ignored under standard schema",
 			spec: map[string]any{
 				"gpuType": "h100",
 				"toleration": map[string]any{
 					"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule",
 				},
 			},
-			want: InstanceTypeShape{GPUModel: "h100", Tolerations: []corev1.Toleration{gpuToleration}},
+			want: InstanceTypeShape{},
 		},
 		{
 			name: "gpuModel wins over legacy gpuType",
@@ -227,6 +221,7 @@ func TestParseInstanceTypeRejectsInvalidInput(t *testing.T) {
 		{name: "cpu string", spec: map[string]any{"cpu": "many"}, wantSub: "spec.cpu"},
 		{name: "cpu type", spec: map[string]any{"cpu": true}, wantSub: "spec.cpu"},
 		{name: "rdma type", spec: map[string]any{"rdma": "yes"}, wantSub: "spec.rdma"},
+		{name: "rdma legacy bool rejected", spec: map[string]any{"rdma": true}, wantSub: "spec.rdma"},
 		{name: "rdma/hca fractional", spec: map[string]any{"rdma": map[string]any{
 			"resources": map[string]any{"rdma/hca": "1.5"},
 		}}, wantSub: "rdma/hca"},

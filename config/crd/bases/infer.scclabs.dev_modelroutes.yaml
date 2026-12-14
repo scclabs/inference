@@ -23,9 +23,9 @@ spec:
     - jsonPath: .spec.modelName
       name: Model
       type: string
-    - jsonPath: .spec.visibility
-      name: Visibility
-      type: string
+    - jsonPath: .status.activeFailover
+      name: Failover
+      type: boolean
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -56,6 +56,12 @@ spec:
             description: ModelRouteSpec exposes a logical model name over Gateway
               API HTTPRoute + weighted pools.
             properties:
+              autoFailover:
+                description: |-
+                  AutoFailover shifts 100% of HTTPRoute traffic to fallbackServiceRef when all primary
+                  backends are Preempting, Degraded, Stopped, or have zero ready replicas (default true
+                  when fallbackServiceRef is configured).
+                type: boolean
               backendRequestTimeoutSeconds:
                 description: BackendRequestTimeoutSeconds sets Gateway API HTTPRoute
                   timeouts.backendRequest.
@@ -162,17 +168,6 @@ spec:
               modelName:
                 minLength: 1
                 type: string
-              pricing:
-                description: ModelPricingSpec holds per-million token pricing metadata
-                  published for billing.
-                properties:
-                  cachedInputPricePerMillion:
-                    type: string
-                  inputPricePerMillion:
-                    type: string
-                  outputPricePerMillion:
-                    type: string
-                type: object
               requestTimeoutSeconds:
                 description: RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request
                   (default 300s).
@@ -192,6 +187,8 @@ spec:
           status:
             description: ModelRouteStatus reports HTTPRoute sync status.
             properties:
+              activeFailover:
+                type: boolean
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current

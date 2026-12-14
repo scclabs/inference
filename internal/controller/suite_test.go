@@ -125,10 +125,6 @@ var _ = BeforeSuite(func() {
 		WithValidator(&ModelRouteValidator{}).
 		Complete()).To(Succeed())
 
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.TokenRateLimitPolicy{}).
-		WithValidator(&TokenRateLimitPolicyValidator{}).
-		Complete()).To(Succeed())
-
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).
 		WithValidator(&RolloutChannelValidator{}).
 		Complete()).To(Succeed())
@@ -139,11 +135,6 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	Expect((&ModelRouteReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr)).To(Succeed())
-
-	Expect((&TokenRateLimitPolicyReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr)).To(Succeed())

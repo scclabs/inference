@@ -60,8 +60,10 @@ spec:
             - --shared-epp-service={{ .Release.Namespace }}/{{ .Values.epp.shared.serviceName }}
             - --shard-id={{ .Values.sharding.shardID }}
             - --total-shards={{ .Values.sharding.totalShards }}
-            {{- if .Values.disableLegacyLWSCleanup }}
-            - --disable-legacy-lws-cleanup=true
+            - --enable-modelhub-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub") }}
+            - --enable-workspace-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "workspace") }}
+            {{- if .Values.propagateLabelPrefixes }}
+            - --propagate-label-prefixes={{ join "," .Values.propagateLabelPrefixes }}
             {{- end }}
             {{- if .Values.security.allowedFetcherImagePrefixes }}
             - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}

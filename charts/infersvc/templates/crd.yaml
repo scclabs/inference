@@ -65,7 +65,7 @@ spec:
               and policies.
             properties:
               autoscaling:
-                description: AutoscalingSpec configures KEDA/HPA scaling and scheduled
+                description: AutoscalingSpec configures KEDA scaling and scheduled
                   windows.
                 properties:
                   cronSchedules:
@@ -146,9 +146,32 @@ spec:
                 - maxReplicas
                 type: object
               availability:
-                description: Availability configures PodDisruptionBudget and graceful
-                  shutdown behavior.
+                description: Availability configures PodDisruptionBudget, hardware
+                  fault healing, and graceful shutdown.
                 properties:
+                  hardwareFaultHealing:
+                    description: HardwareFaultHealing monitors host node GPU/RDMA
+                      health and isolates/evicts impacted Pods.
+                    properties:
+                      autoEvict:
+                        description: AutoEvict deletes isolated Pods on faulty nodes
+                          so the workload controller reschedules them.
+                        type: boolean
+                      autoIsolate:
+                        description: |-
+                          AutoIsolate removes infer.scclabs.dev/serving and sets infer.scclabs.dev/isolated=true
+                          on Pods running on unhealthy nodes (defaults to true when Enabled is true).
+                        type: boolean
+                      enabled:
+                        type: boolean
+                      unhealthyNodeConditions:
+                        description: |-
+                          UnhealthyNodeConditions optionally overrides the list of Node Condition types
+                          considered fatal when Status=True (e.g. "GPUProblem", "RDMAUnhealthy", "NVLinkUnhealthy").
+                        items:
+                          type: string
+                        type: array
+                    type: object
                   pdb:
                     description: InferPDBSpec configures a PodDisruptionBudget for
                       serving workloads.
@@ -196,6 +219,18 @@ spec:
               engine:
                 description: InferEngineSpec configures the model serving engine container.
                 properties:
+                  args:
+                    description: Args optionally sets explicit arguments for engine.type=custom
+                      or overrides generated args.
+                    items:
+                      type: string
+                    type: array
+                  command:
+                    description: Command optionally overrides the container entrypoint
+                      (required or standard for engine.type=custom).
+                    items:
+                      type: string
+                    type: array
                   env:
                     items:
                       description: EnvVar represents an environment variable present
@@ -477,12 +512,25 @@ spec:
                             type: integer
                         type: object
                     type: object
+                  servingPort:
+                    description: |-
+                      ServingPort overrides the default HTTP serving port (8000) across container, Service,
+                      probes, InferencePool, and NetworkPolicy.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
                   type:
                     default: vllm
                     enum:
                     - vllm
                     - sglang
                     - triton
+                    - custom
+                    type: string
+                  workingDir:
+                    description: WorkingDir optionally sets the working directory
+                      of the engine container.
                     type: string
                 required:
                 - image
@@ -505,22 +553,6 @@ spec:
                   - port
                   type: object
                 type: array
-              fallbackServiceRef:
-                description: |-
-                  FallbackServiceRef optionally names a backup InferenceService for Spot preemption
-                  or degraded fallback, projected into the companion ModelRoute.
-                properties:
-                  name:
-                    description: Name of the target resource.
-                    minLength: 1
-                    type: string
-                  namespace:
-                    description: Namespace defaults to the referencing resource's
-                      namespace when omitted.
-                    type: string
-                required:
-                - name
-                type: object
               instanceType:
                 type: string
               instanceTypeRef:
@@ -528,43 +560,41 @@ spec:
                   InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
                   InstanceType flavor. When set, the flavor seeds
                   topology.resourcesPerWorker (and each disaggregated pool that leaves them
-                  unset) and contributes its nodeSelector and toleration to scheduling.
+                  unset) and contributes its nodeSelector and tolerations to scheduling in memory only.
                 type: string
-              loras:
-                description: LoRAs declares LoRABinding companions managed with this
-                  service.
-                items:
-                  description: InferLoRASpec declares one LoRABinding companion managed
-                    with this service.
-                  properties:
-                    artifactName:
-                      minLength: 1
-                      type: string
-                    artifactNamespace:
-                      description: ArtifactNamespace defaults to the InferenceService
-                        namespace.
-                      type: string
-                    exposedModelName:
-                      minLength: 1
-                      type: string
-                    name:
-                      description: |-
-                        Name identifies the binding in companion names; it defaults to
-                        exposedModelName, then artifactName.
-                      type: string
-                  required:
-                  - artifactName
-                  - exposedModelName
-                  type: object
-                type: array
-              modelRef:
-                description: ModelRef locates model weights via ModelHub ModelArtifact/ModelCache
-                  or a direct PVC.
+              lifecycle:
+                description: Lifecycle configures automatic TTL and idle shutdown.
                 properties:
+                  idleStopSeconds:
+                    description: |-
+                      IdleStopSeconds automatically transitions workloads to Stopped when no activity has been
+                      recorded since status.lastActiveTime (or status.readySince) for this duration.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  ttlSecondsAfterReady:
+                    description: |-
+                      TTLSecondsAfterReady automatically stops workloads after the service has been Ready
+                      for this many seconds.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+              modelRef:
+                description: |-
+                  ModelRef locates model weights via ModelHub ModelArtifact/ModelCache, a direct PVC
+                  (optionally selecting a training checkpoint subdirectory), or a remote storageUri.
+                properties:
+                  checkpointSubPath:
+                    description: |-
+                      CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
+                      under SubPath on a shared PVC, enabling direct checkpoint hot-switching without
+                      repackaging into ModelHub.
+                    type: string
                   credentialsSecretRef:
                     description: |-
-                      CredentialsSecretRef names a Secret in the same namespace whose keys are
-                      injected as environment variables into the model-fetcher init container.
+                      CredentialsSecretRef names a Secret in the same namespace mounted read-only into
+                      the model-fetcher init container at /var/run/model-credentials.
                     type: string
                   fetcherImage:
                     description: FetcherImage overrides the default model-fetcher
@@ -638,56 +668,14 @@ spec:
                 - SharedMultiLoRA
                 - RLRollout
                 type: string
-              pricePerReplicaHour:
-                type: string
               queueName:
                 type: string
-              rateLimit:
-                description: |-
-                  RateLimit optionally projects a TokenRateLimitPolicy companion for the
-                  gateway that fronts this service.
-                properties:
-                  defaultTier:
-                    default: default
-                    type: string
-                  enabled:
-                    default: true
-                    type: boolean
-                  maxConcurrentStreams:
-                    format: int32
-                    type: integer
-                  maxOutputTokensPerRequest:
-                    format: int32
-                    type: integer
-                  requestsPerMinute:
-                    format: int32
-                    type: integer
-                  targetGatewayRef:
-                    description: |-
-                      TargetGatewayRef defaults to spec.routing.gatewayRef, then to the
-                      platform default gateway in this namespace.
-                    properties:
-                      name:
-                        description: Name of the target resource.
-                        minLength: 1
-                        type: string
-                      namespace:
-                        description: Namespace defaults to the referencing resource's
-                          namespace when omitted.
-                        type: string
-                    required:
-                    - name
-                    type: object
-                  tokensPerMinute:
-                    format: int64
-                    type: integer
-                type: object
               rollout:
                 description: RolloutSpec configures staged deployment updates or canary
                   splits.
                 properties:
                   action:
-                    description: Action accepts "promote" or "rollback" for ManualBatch/Canary
+                    description: Action accepts "promote" or "rollback" for Canary
                       transitions.
                     type: string
                   canaryWeight:
@@ -706,75 +694,11 @@ spec:
                     enum:
                     - RollingUpdate
                     - Canary
-                    - ManualBatch
-                    type: string
-                type: object
-              routing:
-                description: |-
-                  Routing optionally projects a ModelRoute companion that publishes this
-                  service as a logical model.
-                properties:
-                  backendKind:
-                    description: BackendKind selects whether the companion ModelRoute
-                      targets InferencePool (default) or Service.
-                    enum:
-                    - InferencePool
-                    - Service
-                    type: string
-                  enabled:
-                    default: true
-                    type: boolean
-                  gatewayRef:
-                    description: GatewayRef defaults to the platform default gateway
-                      in this namespace.
-                    properties:
-                      name:
-                        description: Name of the target resource.
-                        minLength: 1
-                        type: string
-                      namespace:
-                        description: Namespace defaults to the referencing resource's
-                          namespace when omitted.
-                        type: string
-                    required:
-                    - name
-                    type: object
-                  hostnames:
-                    description: Hostnames optionally restricts the companion HTTPRoute
-                      to these hostnames.
-                    items:
-                      type: string
-                    type: array
-                  modelName:
-                    description: ModelName defaults to the InferenceService name.
-                    type: string
-                  pricing:
-                    description: ModelPricingSpec holds per-million token pricing
-                      metadata published for billing.
-                    properties:
-                      cachedInputPricePerMillion:
-                        type: string
-                      inputPricePerMillion:
-                        type: string
-                      outputPricePerMillion:
-                        type: string
-                    type: object
-                  requestTimeoutSeconds:
-                    description: RequestTimeoutSeconds sets Gateway API HTTPRoute
-                      request timeout (in seconds).
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  visibility:
-                    default: TenantPrivate
-                    enum:
-                    - Public
-                    - TenantPrivate
                     type: string
                 type: object
               routingAndCache:
-                description: RoutingAndCacheSpec configures llm-d EPP routing and
-                  multi-tier KV caching.
+                description: RoutingAndCacheSpec configures llm-d EPP routing, GAIE
+                  InferenceObjective SLO/priority, and KV caching.
                 properties:
                   cpuOffloadGiB:
                     format: int32
@@ -800,6 +724,12 @@ spec:
                     - Heuristic
                     - PreciseEvents
                     type: string
+                  priority:
+                    description: Priority sets the GAIE InferenceObjective priority
+                      level for EPP scheduling.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   sharedEPPServiceRef:
                     description: SharedEPPServiceRef optionally overrides the shared
                       EPP Service when eppMode is Shared.
@@ -1745,6 +1675,46 @@ spec:
                             x-kubernetes-list-type: atomic
                         type: object
                     type: object
+                  gangScheduling:
+                    description: GangScheduling enables co-scheduling via Volcano
+                      or scheduler-plugins PodGroups.
+                    properties:
+                      enabled:
+                        description: Enabled renders a PodGroup and wires the workload
+                          Pods to the gang scheduler.
+                        type: boolean
+                      minMember:
+                        description: |-
+                          MinMember optionally overrides the minimum co-scheduled Pod count.
+                          Defaults to MultiNode groupSize or Disaggregated total pool replicas (minimum 2).
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      minResources:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: MinResources optionally specifies minimum aggregate
+                          resource requirements on the PodGroup.
+                        type: object
+                      provider:
+                        default: auto
+                        description: |-
+                          Provider selects "volcano" (scheduling.volcano.sh/v1beta1), "scheduler-plugins"
+                          (scheduling.x-k8s.io/v1alpha1), or "auto" (prefers Volcano when installed).
+                        enum:
+                        - auto
+                        - volcano
+                        - scheduler-plugins
+                        type: string
+                      queue:
+                        description: Queue specifies the Volcano queue name (defaults
+                          to spec.queueName, then "default").
+                        type: string
+                    type: object
                   nodeSelector:
                     additionalProperties:
                       type: string
@@ -2118,6 +2088,90 @@ spec:
                         minimum: 1
                         type: integer
                     type: object
+                  disaggregatedRouter:
+                    description: |-
+                      DisaggregatedRouter optionally deploys a data-plane P/D coordinator Deployment
+                      so traffic to the primary Service never lands randomly on Prefill pods.
+                    properties:
+                      enabled:
+                        default: true
+                        description: Enabled deploys a dedicated P/D router Deployment
+                          fronted by the primary Service.
+                        type: boolean
+                      extraArgs:
+                        items:
+                          type: string
+                        type: array
+                      image:
+                        description: Image specifies the P/D coordinator/router container
+                          image.
+                        type: string
+                      replicas:
+                        default: 1
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      resources:
+                        description: ResourceRequirements describes the compute resource
+                          requirements.
+                        properties:
+                          claims:
+                            description: |-
+                              Claims lists the names of resources, defined in spec.resourceClaims,
+                              that are used by this container.
+
+                              This field depends on the
+                              DynamicResourceAllocation feature gate.
+
+                              This field is immutable. It can only be set for containers.
+                            items:
+                              description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name must match the name of one entry in pod.spec.resourceClaims of
+                                    the Pod where this field is used. It makes that resource available
+                                    inside a container.
+                                  type: string
+                                request:
+                                  description: |-
+                                    Request is the name chosen for a request in the referenced claim.
+                                    If empty, everything from the claim is made available, otherwise
+                                    only the result of this request.
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          limits:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Limits describes the maximum amount of compute resources allowed.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                          requests:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Requests describes the minimum amount of compute resources required.
+                              If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                              otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                        type: object
+                    type: object
                   expertParallel:
                     type: boolean
                   kvTransferBackend:
@@ -2337,21 +2391,117 @@ spec:
                 type: object
               volumes:
                 items:
-                  description: InferVolume declares an extra PVC mount into worker
-                    containers.
+                  description: |-
+                    InferVolume declares an extra volume mount into worker containers.
+                    Exactly one volume source (claimName, emptyDir, configMapName, secretName, or csi) must be set.
                   properties:
                     claimName:
+                      description: ClaimName mounts an existing PersistentVolumeClaim.
                       type: string
+                    configMapName:
+                      description: ConfigMapName mounts a ConfigMap as files.
+                      type: string
+                    csi:
+                      description: CSI mounts an inline CSI ephemeral volume (e.g.
+                        object storage / parallel filesystem CSI).
+                      properties:
+                        driver:
+                          description: |-
+                            driver is the name of the CSI driver that handles this volume.
+                            Consult with your admin for the correct name as registered in the cluster.
+                          type: string
+                        fsType:
+                          description: |-
+                            fsType to mount. Ex. "ext4", "xfs", "ntfs".
+                            If not provided, the empty value is passed to the associated CSI driver
+                            which will determine the default filesystem to apply.
+                          type: string
+                        nodePublishSecretRef:
+                          description: |-
+                            nodePublishSecretRef is a reference to the secret object containing
+                            sensitive information to pass to the CSI driver to complete the CSI
+                            NodePublishVolume and NodeUnpublishVolume calls.
+                            This field is optional, and  may be empty if no secret is required. If the
+                            secret object contains more than one secret, all secret references are passed.
+                          properties:
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        readOnly:
+                          description: |-
+                            readOnly specifies a read-only configuration for the volume.
+                            Defaults to false (read/write).
+                          type: boolean
+                        volumeAttributes:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            volumeAttributes stores driver-specific properties that are passed to the CSI
+                            driver. Consult your driver's documentation for supported values.
+                          type: object
+                      required:
+                      - driver
+                      type: object
+                    emptyDir:
+                      description: EmptyDir mounts an ephemeral directory (e.g. NVMe
+                        or RAM-backed compile cache).
+                      properties:
+                        medium:
+                          description: |-
+                            medium represents what type of storage medium should back this directory.
+                            The default is "" which means to use the node's default medium.
+                            Must be an empty string (default) or Memory.
+                            More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                          type: string
+                        mode:
+                          description: |-
+                            mode specifies the permission bits for the emptyDir directory, in numeric
+                            notation (e.g., 0755, 01777). Must be a value between 0000 and 01777.
+                            If not specified, defaults to 0777.
+                            This might be in conflict with other options that affect the file
+                            mode, like fsGroup. If fsGroup is specified, the fsGroup permissions
+                            will override the mode specified here.
+                            This field has no effect on Windows.
+                            This field is alpha and requires EmptyDirVolumeMode featuregate to be enabled.
+                          format: int32
+                          type: integer
+                        sizeLimit:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            sizeLimit is the total amount of local storage required for this EmptyDir volume.
+                            The size limit is also applicable for memory medium.
+                            The maximum usage on memory medium EmptyDir would be the minimum value between
+                            the SizeLimit specified here and the sum of memory limits of all containers in a pod.
+                            The default is nil which means that the limit is undefined.
+                            More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                      type: object
                     mountPath:
+                      minLength: 1
                       type: string
                     name:
+                      minLength: 1
                       type: string
                     readOnly:
                       type: boolean
+                    secretName:
+                      description: SecretName mounts a Secret read-only (0400) as
+                        files.
+                      type: string
                     subPath:
                       type: string
                   required:
-                  - claimName
                   - mountPath
                   - name
                   type: object
@@ -2361,32 +2511,13 @@ spec:
             type: object
           status:
             description: InferenceServiceStatus reports observed compilation, llm-d
-              endpoints, and billing segments.
+              endpoints, and runtime diagnosis.
             properties:
               activeLoRABindings:
                 format: int32
                 type: integer
               activeModelDigest:
                 type: string
-              billingTotals:
-                description: |-
-                  BillingTotals accumulates the segments trimmed from Segments by the
-                  64-segment cap, so no billed time is lost from the CR.
-                properties:
-                  droppedSegments:
-                    description: DroppedSegments is the number of segments dropped
-                      from status.segments.
-                    format: int64
-                    minimum: 0
-                    type: integer
-                  replicaSeconds:
-                    description: |-
-                      ReplicaSeconds is the sum of (endTime - startTime) * replicaCount, in
-                      whole seconds, over every segment dropped from status.segments.
-                    format: int64
-                    minimum: 0
-                    type: integer
-                type: object
               boundModelCache:
                 type: string
               canaryReadyReplicas:
@@ -2457,10 +2588,15 @@ spec:
                 type: integer
               eppServiceEndpoint:
                 type: string
+              failureDiagnosis:
+                type: string
               inferencePoolName:
                 type: string
               instanceType:
                 type: string
+              isolatedPods:
+                format: int32
+                type: integer
               lastActiveTime:
                 format: date-time
                 type: string
@@ -2475,27 +2611,9 @@ spec:
               readyReplicas:
                 format: int32
                 type: integer
-              segments:
-                items:
-                  description: BillingSegment tracks active replica intervals for
-                    dedicated tenant pools.
-                  properties:
-                    endTime:
-                      format: date-time
-                      type: string
-                    pricePerReplicaHour:
-                      type: string
-                    replicaCount:
-                      format: int32
-                      type: integer
-                    startTime:
-                      format: date-time
-                      type: string
-                  required:
-                  - replicaCount
-                  - startTime
-                  type: object
-                type: array
+              readySince:
+                format: date-time
+                type: string
             type: object
         type: object
     served: true
@@ -2711,9 +2829,9 @@ spec:
     - jsonPath: .spec.modelName
       name: Model
       type: string
-    - jsonPath: .spec.visibility
-      name: Visibility
-      type: string
+    - jsonPath: .status.activeFailover
+      name: Failover
+      type: boolean
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -2744,6 +2862,12 @@ spec:
             description: ModelRouteSpec exposes a logical model name over Gateway
               API HTTPRoute + weighted pools.
             properties:
+              autoFailover:
+                description: |-
+                  AutoFailover shifts 100% of HTTPRoute traffic to fallbackServiceRef when all primary
+                  backends are Preempting, Degraded, Stopped, or have zero ready replicas (default true
+                  when fallbackServiceRef is configured).
+                type: boolean
               backendRequestTimeoutSeconds:
                 description: BackendRequestTimeoutSeconds sets Gateway API HTTPRoute
                   timeouts.backendRequest.
@@ -2850,17 +2974,6 @@ spec:
               modelName:
                 minLength: 1
                 type: string
-              pricing:
-                description: ModelPricingSpec holds per-million token pricing metadata
-                  published for billing.
-                properties:
-                  cachedInputPricePerMillion:
-                    type: string
-                  inputPricePerMillion:
-                    type: string
-                  outputPricePerMillion:
-                    type: string
-                type: object
               requestTimeoutSeconds:
                 description: RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request
                   (default 300s).
@@ -2880,6 +2993,8 @@ spec:
           status:
             description: ModelRouteStatus reports HTTPRoute sync status.
             properties:
+              activeFailover:
+                type: boolean
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -2982,6 +3097,9 @@ spec:
     - jsonPath: .status.activePolicyVersion
       name: Policy
       type: string
+    - jsonPath: .status.syncedEndpoints
+      name: Endpoints
+      type: integer
     - jsonPath: .status.totalSyncCount
       name: Syncs
       type: integer
@@ -2991,8 +3109,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: RolloutChannel coordinates RL online sampling drains, RDMA weight
-          broadcasts, and KV flushes.
+        description: RolloutChannel coordinates RL online sampling drains, per-pod
+          weight broadcasts, and KV flushes.
         properties:
           apiVersion:
             description: |-
@@ -3015,6 +3133,11 @@ spec:
             description: RolloutChannelSpec couples an upstream RL actor workload
               to an RLRollout InferenceService.
             properties:
+              checkpointPath:
+                description: |-
+                  CheckpointPath optionally names a shared-storage checkpoint directory (e.g. "/checkpoints/step-1200")
+                  passed to rollout engines during weight synchronization.
+                type: string
               rolloutServiceRef:
                 description: ObjectRef identifies a namespaced Kubernetes object.
                 properties:
@@ -3056,8 +3179,9 @@ spec:
                 - name
                 type: object
               transport:
-                description: RolloutTransportSpec configures drain, RDMA weight broadcast,
-                  and KV flush behavior.
+                description: |-
+                  RolloutTransportSpec configures drain, sleep-level memory offloading, RDMA weight broadcast,
+                  rendezvous, and KV flush behavior.
                 properties:
                   abortInFlightOnTimeout:
                     type: boolean
@@ -3075,14 +3199,51 @@ spec:
                     - nccl-rdma
                     - nixl-rdma
                     type: string
+                  rendezvous:
+                    description: Rendezvous carries distributed process-group bootstrap
+                      coordinates for NCCL/NIXL broadcast.
+                    properties:
+                      groupName:
+                        description: GroupName names the distributed weight-sync communication
+                          group.
+                        type: string
+                      masterAddr:
+                        description: MasterAddr specifies the rendezvous master hostname
+                          or IP (e.g. trainer rank-0 Pod/Service).
+                        type: string
+                      masterPort:
+                        description: MasterPort specifies the rendezvous port (default
+                          29500).
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      worldSize:
+                        description: WorldSize specifies the total participant count
+                          in the weight sync process group.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                  sleepLevel:
+                    default: 1
+                    description: |-
+                      SleepLevel controls engine GPU memory offloading during drain/sync:
+                      1 offloads weights to CPU RAM (fast wake-up); 2 discards weights and KV cache
+                      for full GPU sharing with co-located RL training actors.
+                    enum:
+                    - 1
+                    - 2
+                    format: int32
+                    type: integer
                 type: object
             required:
             - rolloutServiceRef
             - trainTaskRef
             type: object
           status:
-            description: RolloutChannelStatus reports synchronization version and
-              counts.
+            description: RolloutChannelStatus reports synchronization version, synced
+              endpoint count, and timings.
             properties:
               activePolicyVersion:
                 type: string
@@ -3154,214 +3315,12 @@ spec:
                 description: RolloutChannelPhase tracks atomic weight sync state between
                   RL actors and rollout engines.
                 type: string
+              syncedEndpoints:
+                format: int32
+                type: integer
               totalSyncCount:
                 format: int64
                 type: integer
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
----
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  name: tokenratelimitpolicies.infer.scclabs.dev
-  labels:
-    {{- include "infersvc.labels" . | nindent 4 }}
-  annotations:
-    controller-gen.kubebuilder.io/version: v0.22.0
-    {{- if .Values.crds.keep }}
-    helm.sh/resource-policy: keep
-    {{- end }}
-spec:
-  group: infer.scclabs.dev
-  names:
-    kind: TokenRateLimitPolicy
-    listKind: TokenRateLimitPolicyList
-    plural: tokenratelimitpolicies
-    shortNames:
-    - trlp
-    singular: tokenratelimitpolicy
-  scope: Namespaced
-  versions:
-  - additionalPrinterColumns:
-    - jsonPath: .status.phase
-      name: Phase
-      type: string
-    - jsonPath: .spec.defaultTier
-      name: DefaultTier
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        description: TokenRateLimitPolicy configures per-user RPM/TPM quotas and EPP
-          priority tiers.
-        properties:
-          apiVersion:
-            description: |-
-              APIVersion defines the versioned schema of this representation of an object.
-              Servers should convert recognized schemas to the latest internal value, and
-              may reject unrecognized values.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
-            type: string
-          kind:
-            description: |-
-              Kind is a string value representing the REST resource this object represents.
-              Servers may infer this from the endpoint the client submits requests to.
-              Cannot be updated.
-              In CamelCase.
-              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-            type: string
-          metadata:
-            type: object
-          spec:
-            description: TokenRateLimitPolicySpec defines MaaS RPM/TPM limits and
-              EPP priority mappings.
-            properties:
-              defaultTier:
-                default: free
-                type: string
-              enableAbortedStreamFallbackMetering:
-                default: true
-                type: boolean
-              enforceStreamIncludeUsage:
-                default: true
-                type: boolean
-              targetGatewayRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
-                properties:
-                  name:
-                    description: Name of the target resource.
-                    minLength: 1
-                    type: string
-                  namespace:
-                    description: Namespace defaults to the referencing resource's
-                      namespace when omitted.
-                    type: string
-                required:
-                - name
-                type: object
-              tiers:
-                items:
-                  description: RateLimitTier defines one named subscription tier and
-                    its EPP scheduling priority.
-                  properties:
-                    eppPriorityLevel:
-                      format: int32
-                      minimum: 0
-                      type: integer
-                    fairnessWeight:
-                      format: int32
-                      minimum: 0
-                      type: integer
-                    limitsPerUser:
-                      description: UserRateLimits configures per-user RPM, TPM, concurrent
-                        stream, and max_tokens caps.
-                      properties:
-                        maxConcurrentStreams:
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        maxOutputTokensPerRequest:
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        requestsPerMinute:
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        tokensPerMinute:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                      type: object
-                    name:
-                      type: string
-                  required:
-                  - limitsPerUser
-                  - name
-                  type: object
-                minItems: 1
-                type: array
-            required:
-            - targetGatewayRef
-            - tiers
-            type: object
-          status:
-            description: TokenRateLimitPolicyStatus reports ConfigMap materialization
-              and validation state.
-            properties:
-              conditions:
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-              configMapName:
-                type: string
-              message:
-                type: string
-              observedGeneration:
-                format: int64
-                type: integer
-              phase:
-                description: RateLimitPolicyPhase tracks policy compilation status.
-                type: string
             type: object
         type: object
     served: true

@@ -19,10 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -31,56 +29,6 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/metrics"
 )
-
-func TestPodCounterConcurrencyAndAccuracy(t *testing.T) {
-	pc := NewPodCounter()
-	if _, ok := pc.Count("ns", "svc"); ok {
-		t.Fatalf("unsynced PodCounter must return ok=false")
-	}
-	pc.MarkSynced()
-
-	var wg sync.WaitGroup
-	for i := range 50 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			p := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: "ai",
-					Name:      fmt.Sprintf("pod-%d", idx),
-					Labels: map[string]string{
-						v1.LabelService: "qwen",
-						v1.LabelRole:    "serving",
-					},
-				},
-				Status: corev1.PodStatus{Phase: corev1.PodRunning},
-			}
-			pc.Observe(p)
-			if idx%2 == 0 {
-				pc.Delete(p)
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	got, ok := pc.Count("ai", "qwen")
-	if !ok || got != 25 {
-		t.Fatalf("PodCounter.Count = (%d, %v), want (25, true)", got, ok)
-	}
-
-	// EPP pod is excluded from billing count.
-	pc.Observe(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "ai",
-			Name:      "qwen-epp-1",
-			Labels:    map[string]string{v1.LabelService: "qwen", v1.LabelRole: "epp"},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	})
-	if got, _ := pc.Count("ai", "qwen"); got != 25 {
-		t.Fatalf("EPP pod must not increment billing count, got %d", got)
-	}
-}
 
 func TestFingerprintCacheLifecycle(t *testing.T) {
 	fc := NewFingerprintCache()
@@ -187,17 +135,14 @@ func TestRolloutChannelAsyncStepwiseStateMachine(t *testing.T) {
 	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan-async"}}
 
-	// Step 1: Drain -> SyncingWeights (with RequeueAfter).
 	res1, err := r.Reconcile(context.Background(), req)
 	if err != nil || res1.RequeueAfter == 0 {
 		t.Fatalf("step 1: res=%+v err=%v, want RequeueAfter>0", res1, err)
 	}
-	// Step 2: SyncWeights -> FlushingCache (with RequeueAfter).
 	res2, err := r.Reconcile(context.Background(), req)
 	if err != nil || res2.RequeueAfter == 0 {
 		t.Fatalf("step 2: res=%+v err=%v, want RequeueAfter>0", res2, err)
 	}
-	// Step 3: FlushCache -> Serving.
 	res3, err := r.Reconcile(context.Background(), req)
 	if err != nil || res3.RequeueAfter != 0 {
 		t.Fatalf("step 3: res=%+v err=%v, want final Serving", res3, err)
@@ -216,23 +161,4 @@ func TestDeleteServiceMetricsDoesNotPanic(t *testing.T) {
 	}
 	metrics.ObserveServiceStatus(svc)
 	metrics.DeleteServiceMetrics("ai", "ephemeral")
-}
-
-func BenchmarkPodCounterO1(b *testing.B) {
-	pc := NewPodCounter()
-	pc.MarkSynced()
-	for i := range 10000 {
-		pc.Observe(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "ai",
-				Name:      fmt.Sprintf("p-%d", i),
-				Labels:    map[string]string{v1.LabelService: fmt.Sprintf("svc-%d", i%1000), v1.LabelRole: "serving"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		})
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = pc.Count("ai", "svc-42")
-	}
 }

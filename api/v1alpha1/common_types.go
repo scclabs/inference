@@ -16,40 +16,35 @@ limitations under the License.
 
 package v1alpha1
 
-import (
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-)
-
 const (
-	// LabelWorkspaceName identifies the Workspace v2 name on a Namespace or CR.
+	// LabelWorkspaceName identifies the Workspace name on a Namespace or CR.
 	LabelWorkspaceName = "workspace.scclabs.dev/name"
-	// LabelWorkspaceProject is the legacy tenant project label kept for compatibility.
-	LabelWorkspaceProject = "workspace.scclabs.dev/project"
 	// LabelInstanceType stamps the requested Workspace InstanceType onto Pods.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelQueueName is the standard Kueue LocalQueue label.
 	LabelQueueName = "kueue.x-k8s.io/queue-name"
 	// LabelManagedBy identifies Kubernetes objects managed by InferSvc.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
-	// LabelAppName is the standard Kubernetes application name label. Metering reads
-	// it together with LabelAppComponent to attribute Pods to their InferenceService.
+	// LabelAppName is the standard Kubernetes application name label. External metering
+	// reads it together with LabelAppComponent to attribute Pods to their InferenceService.
 	LabelAppName = "app.kubernetes.io/name"
 	// LabelAppComponent is the standard Kubernetes component label; its value is the
-	// serving role ("serving", "prefill", "decode", "epp").
+	// serving role ("serving", "prefill", "decode", "pd-router", "epp").
 	LabelAppComponent = "app.kubernetes.io/component"
 	// ManagedBy is the LabelManagedBy value written by InferSvc controllers.
 	ManagedBy = "infersvc"
 	// LabelService links workloads, Services, and EPP objects back to their InferenceService.
 	LabelService = "infer.scclabs.dev/service"
-	// LabelCompanion marks a ModelRoute, TokenRateLimitPolicy, or LoRABinding
-	// projected from an InferenceService; the value is the companion kind.
-	LabelCompanion = "infer.scclabs.dev/companion"
-	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "epp").
+	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "pd-router", "epp").
 	LabelRole = "infer.scclabs.dev/role"
-	// LabelServing marks engine Pods that accept user traffic ("true"): serving, prefill, and decode
-	// (including MultiNode LeaderWorkerSet templates). Canary and EPP Pods do not carry it. The
-	// user-facing Service and InferencePool select on it, so role names can change without
-	// re-pointing traffic.
+	// LabelPDRole identifies the disaggregated role ("prefill" or "decode") on Pods and Services.
+	LabelPDRole = "infer.scclabs.dev/pd-role"
+	// LabelPDRolePrefill marks Prefill pool pods in Disaggregated topology.
+	LabelPDRolePrefill = "prefill"
+	// LabelPDRoleDecode marks Decode pool pods in Disaggregated topology.
+	LabelPDRoleDecode = "decode"
+	// LabelServing marks Pods that accept external user traffic ("true").
+	// Canary, LWS worker, isolated, and EPP Pods do not carry it.
 	LabelServing = "infer.scclabs.dev/serving"
 	// LabelServingValue is the LabelServing value that marks a Pod as accepting user traffic.
 	LabelServingValue = "true"
@@ -64,7 +59,7 @@ const (
 	LabelLWSNodeWorker = "worker"
 	// LabelRevision records the revision hash on rollout deployments.
 	LabelRevision = "infer.scclabs.dev/revision"
-	// LabelIsolate disables external inference traffic when declared on Pods.
+	// LabelIsolate marks a Pod isolated from serving traffic (e.g. due to hardware fault).
 	LabelIsolate = "infer.scclabs.dev/isolated"
 
 	// AnnotationAllowCrossNamespace opts a target InferenceService or ModelArtifact
@@ -85,7 +80,8 @@ type ObjectRef struct {
 	Name string `json:"name"`
 }
 
-// ModelRef locates model weights via ModelHub ModelArtifact/ModelCache or a direct PVC.
+// ModelRef locates model weights via ModelHub ModelArtifact/ModelCache, a direct PVC
+// (optionally selecting a training checkpoint subdirectory), or a remote storageUri.
 type ModelRef struct {
 	// Namespace containing the ModelArtifact or PVC. Defaults to the InferenceService namespace.
 	// +optional
@@ -99,6 +95,11 @@ type ModelRef struct {
 	// SubPath specifies a directory inside the resolved CAS/PVC volume.
 	// +optional
 	SubPath string `json:"subPath,omitempty"`
+	// CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
+	// under SubPath on a shared PVC, enabling direct checkpoint hot-switching without
+	// repackaging into ModelHub.
+	// +optional
+	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
 	// MountPath overrides the default /models mount path inside engine containers.
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
@@ -106,8 +107,8 @@ type ModelRef struct {
 	// fetched by an init container when neither ModelHub name nor pvcName is set.
 	// +optional
 	StorageURI string `json:"storageUri,omitempty"`
-	// CredentialsSecretRef names a Secret in the same namespace whose keys are
-	// injected as environment variables into the model-fetcher init container.
+	// CredentialsSecretRef names a Secret in the same namespace mounted read-only into
+	// the model-fetcher init container at /var/run/model-credentials.
 	// +optional
 	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
 	// FetcherImage overrides the default model-fetcher init container image.
@@ -157,31 +158,4 @@ type WorkerResources struct {
 	// ShmRatio sets /dev/shm size relative to Memory (default "0.5").
 	// +optional
 	ShmRatio string `json:"shmRatio,omitempty"`
-}
-
-// BillingSegment tracks active replica intervals for dedicated tenant pools.
-type BillingSegment struct {
-	ReplicaCount        int32        `json:"replicaCount"`
-	PricePerReplicaHour string       `json:"pricePerReplicaHour,omitempty"`
-	StartTime           metav1.Time  `json:"startTime"`
-	EndTime             *metav1.Time `json:"endTime,omitempty"`
-}
-
-// BillingTotals keeps the part of the segment ledger that no longer fits in
-// status.segments. status.segments is a recent view capped at 64 segments, so
-// dropping the oldest ones would silently lose billed time; this running total
-// preserves it. Price is deliberately not summed here: pricePerReplicaHour is
-// a mutable decimal string, and cross-price sums need fixed-point decimal
-// arithmetic, which belongs to the metering side. status.segments remains a
-// recent view only: reconciliation is authoritative in metering ResourceUsage.
-type BillingTotals struct {
-	// ReplicaSeconds is the sum of (endTime - startTime) * replicaCount, in
-	// whole seconds, over every segment dropped from status.segments.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	ReplicaSeconds int64 `json:"replicaSeconds,omitempty"`
-	// DroppedSegments is the number of segments dropped from status.segments.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	DroppedSegments int64 `json:"droppedSegments,omitempty"`
 }

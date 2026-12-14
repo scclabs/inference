@@ -72,11 +72,10 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 		return &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				DesiredState:        v1.DesiredStateRunning,
-				PoolMode:            v1.PoolModeDedicatedTenant,
-				PricePerReplicaHour: "4.50",
-				ModelRef:            ref,
-				Engine:              v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				DesiredState: v1.DesiredStateRunning,
+				PoolMode:     v1.PoolModeDedicatedTenant,
+				ModelRef:     ref,
+				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
 					Replicas:           1,
@@ -110,9 +109,6 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 		err := c.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, &dep)
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("Deployment get err = %v, want NotFound: no workload may be rendered without a model source", err)
-		}
-		if len(cur.Status.Segments) != 0 {
-			t.Fatalf("segments = %+v, want none: an unmountable model must not be billed", cur.Status.Segments)
 		}
 		if cur.Status.Phase != v1.ServicePhaseDegraded {
 			t.Fatalf("phase = %q, want %q", cur.Status.Phase, v1.ServicePhaseDegraded)

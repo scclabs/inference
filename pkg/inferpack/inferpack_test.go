@@ -18,7 +18,6 @@ package inferpack
 
 import (
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -39,12 +38,11 @@ func baseService() *v1.InferenceService {
 			},
 		},
 		Spec: v1.InferenceServiceSpec{
-			DesiredState:        v1.DesiredStateRunning,
-			PoolMode:            v1.PoolModeSharedMultiLoRA,
-			BillingMode:         v1.BillingModeOnDemand,
-			PricePerReplicaHour: "16.00",
-			InstanceType:        "gpu.h800.2x",
-			QueueName:           "infer-queue",
+			DesiredState: v1.DesiredStateRunning,
+			PoolMode:     v1.PoolModeSharedMultiLoRA,
+			BillingMode:  v1.BillingModeOnDemand,
+			InstanceType: "gpu.h800.2x",
+			QueueName:    "infer-queue",
 			ModelRef: v1.ModelRef{
 				PVCName:   "model-cache-pvc",
 				SubPath:   "sha256/abc",
@@ -159,7 +157,7 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	}
 }
 
-func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
+func TestAutoscalingCronAndGateway(t *testing.T) {
 	svc := baseService()
 	nightMin := int32(0)
 	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
@@ -168,14 +166,6 @@ func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
 	so := RenderScaledObject(svc, svc.Name, time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC))
 	if so == nil || so.Object["spec"].(map[string]any)["minReplicaCount"] != int64(0) {
 		t.Fatalf("expected minReplicaCount=0 in wrap-around night window: %+v", so)
-	}
-
-	now := metav1.Now()
-	segs, _ := SyncBillingSegments(nil, 2, "16.00", now)
-	segs, _ = SyncBillingSegments(segs, 4, "16.00", metav1.NewTime(now.Add(time.Minute)))
-	segs, _ = SyncBillingSegments(segs, 0, "16.00", metav1.NewTime(now.Add(2*time.Minute)))
-	if len(segs) != 2 || segs[0].EndTime == nil || segs[1].EndTime == nil {
-		t.Fatalf("unexpected billing segments: %+v", segs)
 	}
 
 	route := RenderHTTPRoute(&v1.ModelRoute{
@@ -191,21 +181,6 @@ func TestAutoscalingCronSegmentsAndGateway(t *testing.T) {
 	})
 	if route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
 		t.Fatalf("unexpected HTTPRoute: %s/%s", route.GetKind(), route.GetName())
-	}
-
-	cm, err := RenderRateLimitConfigMap(&v1.TokenRateLimitPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "maas-limits", Namespace: "infer-public"},
-		Spec: v1.TokenRateLimitPolicySpec{
-			TargetGatewayRef: v1.ObjectRef{Name: "infersvc-ai-gateway"},
-			DefaultTier:      "free",
-			Tiers: []v1.RateLimitTier{{
-				Name: "free", EPPPriorityLevel: 10, FairnessWeight: 1,
-				LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 15, TokensPerMinute: 20000},
-			}},
-		},
-	})
-	if err != nil || !strings.Contains(cm.Data["policy.json"], `"tokensPerMinute": 20000`) {
-		t.Fatalf("RateLimitConfigMap err=%v data=%+v", err, cm)
 	}
 }
 

@@ -17,12 +17,9 @@ limitations under the License.
 package controller
 
 import (
-	"fmt"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,8 +42,7 @@ var _ = Describe("MultiNode replica status", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: v1.InferenceServiceSpec{
-				PricePerReplicaHour: "2.00",
-				Engine:              v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:                 v1.TopologyMultiNode,
 					Replicas:             2,
@@ -87,19 +83,13 @@ var _ = Describe("MultiNode replica status", func() {
 			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStarting))
 		}, testTimeout, testInterval).Should(Succeed())
 
-		By("becoming Ready when every desired Pod is ready, billing Pods")
-		// envtest runs no LeaderWorkerSet controller, so the four group Pods are created here (#65).
-		for i := range 4 {
-			createTestPod(fmt.Sprintf("%s-%d", name, i), name, "serving", corev1.PodRunning)
-		}
+		By("becoming Ready when every desired Pod is ready")
 		setLeaderWorkerSetReadyGroups(inferpack.LeaderWorkerSetName(name), ns, 2)
 		Eventually(func(g Gomega) {
 			cur := getInferenceService(name, ns)
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(4)))
 			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseReady))
-			g.Expect(cur.Status.Segments).NotTo(BeEmpty())
-			g.Expect(cur.Status.Segments[len(cur.Status.Segments)-1].ReplicaCount).To(Equal(int32(4)))
-			g.Expect(cur.Status.Segments[len(cur.Status.Segments)-1].EndTime).To(BeNil())
+			g.Expect(cur.Status.ReadySince).NotTo(BeNil())
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 })

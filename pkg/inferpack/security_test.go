@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
@@ -219,45 +218,5 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 		eppC.SecurityContext.AllowPrivilegeEscalation == nil ||
 		*eppC.SecurityContext.AllowPrivilegeEscalation {
 		t.Fatalf("EPP container securityContext not hardened: %+v", eppC.SecurityContext)
-	}
-}
-
-func TestRenderRateLimitConfigMapRejectsNegativeAndEmptyGateway(t *testing.T) {
-	basePolicy := func() *v1.TokenRateLimitPolicy {
-		return &v1.TokenRateLimitPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
-			Spec: v1.TokenRateLimitPolicySpec{
-				TargetGatewayRef: v1.ObjectRef{Name: "gw"},
-				DefaultTier:      "free",
-				Tiers: []v1.RateLimitTier{{
-					Name:          "free",
-					LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 10},
-				}},
-			},
-		}
-	}
-
-	p := basePolicy()
-	p.Spec.TargetGatewayRef.Name = ""
-	if _, err := RenderRateLimitConfigMap(p); err == nil {
-		t.Fatal("expected error for empty targetGatewayRef.name")
-	}
-
-	p = basePolicy()
-	p.Spec.Tiers[0].LimitsPerUser.RequestsPerMinute = -1
-	if _, err := RenderRateLimitConfigMap(p); err == nil {
-		t.Fatal("expected error for negative requestsPerMinute")
-	}
-
-	p = basePolicy()
-	p.Spec.Tiers[0].LimitsPerUser.TokensPerMinute = -100
-	if _, err := RenderRateLimitConfigMap(p); err == nil {
-		t.Fatal("expected error for negative tokensPerMinute")
-	}
-
-	p = basePolicy()
-	p.Spec.Tiers[0].EPPPriorityLevel = -5
-	if _, err := RenderRateLimitConfigMap(p); err == nil {
-		t.Fatal("expected error for negative eppPriorityLevel")
 	}
 }

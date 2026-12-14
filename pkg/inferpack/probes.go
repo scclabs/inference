@@ -27,14 +27,12 @@ import (
 )
 
 const (
-	// engineHealthPath is served by vLLM and SGLang on DefaultServingPort.
+	// engineHealthPath is served by vLLM, SGLang, and custom HTTP servers by default.
 	engineHealthPath = "/health"
 	// tritonReadyPath and tritonLivePath are the standard Triton Inference Server health endpoints.
 	tritonReadyPath = "/v2/health/ready"
 	tritonLivePath  = "/v2/health/live"
 
-	// startupPeriodSeconds × startupFailureThreshold is the cold-start budget
-	// (10s × 200 = 2000s ≈ 33 min), covering large-model weight loading and compilation.
 	startupPeriodSeconds    = 10
 	startupFailureThreshold = 200
 
@@ -72,6 +70,7 @@ func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
 
 // engineHTTPProbes returns the readiness, startup, and liveness probes for an engine container.
 func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *corev1.Probe) {
+	port := EffectiveServingPort(svc)
 	defaultReadyPath := engineHealthPath
 	defaultLivePath := engineHealthPath
 	if svc.Spec.Engine.Type == v1.EngineTriton {
@@ -85,19 +84,19 @@ func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *c
 	}
 
 	readiness = buildHTTPProbe(
-		defaultReadyPath,
+		port, defaultReadyPath,
 		0, readinessPeriodSeconds, readinessTimeoutSeconds, readinessFailureThreshold,
 		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Readiness }),
 		true,
 	)
 	startup = buildHTTPProbe(
-		defaultReadyPath,
+		port, defaultReadyPath,
 		0, startupPeriodSeconds, readinessTimeoutSeconds, startupFailureThreshold,
 		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Startup }),
 		true,
 	)
 	liveness = buildHTTPProbe(
-		defaultLivePath,
+		port, defaultLivePath,
 		0, livenessPeriodSeconds, livenessTimeoutSeconds, livenessFailureThreshold,
 		probeOverride(overrides, func(p *v1.InferProbesSpec) *v1.InferProbeSpec { return p.Liveness }),
 		true,
@@ -116,6 +115,7 @@ func probeOverride(
 }
 
 func buildHTTPProbe(
+	port int32,
 	defaultPath string,
 	defaultDelay, defaultPeriod, defaultTimeout, defaultThreshold int32,
 	override *v1.InferProbeSpec,
@@ -155,7 +155,7 @@ func buildHTTPProbe(
 		ProbeHandler: corev1.ProbeHandler{
 			HTTPGet: &corev1.HTTPGetAction{
 				Path: path,
-				Port: intstr.FromInt32(DefaultServingPort),
+				Port: intstr.FromInt32(port),
 			},
 		},
 		InitialDelaySeconds: delay,

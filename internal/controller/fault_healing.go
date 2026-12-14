@@ -1,0 +1,219 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/metrics"
+	"github.com/scclabs/infersvc/pkg/inferpack"
+)
+
+var defaultUnhealthyNodeConditions = []string{
+	"GPUProblem",
+	"RDMAUnhealthy",
+	"NVLinkUnhealthy",
+	"NetworkUnavailable",
+	"NodeHealthUnhealthy",
+	"DCGMHealthError",
+}
+
+func inspectNodeHealth(node *corev1.Node, customUnhealthyConds []string) (faultReason string, spotPreempting bool) {
+	if node == nil {
+		return "", false
+	}
+	unhealthySet := defaultUnhealthyNodeConditions
+	if len(customUnhealthyConds) > 0 {
+		unhealthySet = customUnhealthyConds
+	}
+
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady && (cond.Status == corev1.ConditionFalse || cond.Status == corev1.ConditionUnknown) {
+			faultReason = fmt.Sprintf("NodeReady=%s (%s)", cond.Status, cond.Reason)
+			break
+		}
+		if cond.Status == corev1.ConditionTrue && slices.Contains(unhealthySet, string(cond.Type)) {
+			faultReason = fmt.Sprintf("NodeCondition %s=True (%s)", cond.Type, cond.Reason)
+			break
+		}
+	}
+
+	for _, taint := range node.Spec.Taints {
+		keyLower := strings.ToLower(taint.Key)
+		valLower := strings.ToLower(taint.Value)
+		if faultReason == "" {
+			if (keyLower == "nvidia.com/gpu" && valLower == "unhealthy") ||
+				keyLower == "nodehealth.scclabs.dev/unhealthy" ||
+				keyLower == "node.kubernetes.io/out-of-service" {
+				faultReason = fmt.Sprintf("NodeTaint %s=%s", taint.Key, taint.Value)
+			}
+		}
+		if strings.Contains(keyLower, "spot-preempt") ||
+			strings.Contains(keyLower, "preempting") ||
+			keyLower == "volcano.sh/preempting" {
+			spotPreempting = true
+		}
+	}
+	if node.Spec.Unschedulable {
+		spotPreempting = true
+	}
+	return faultReason, spotPreempting
+}
+
+func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	pods []corev1.Pod,
+) (isolatedCount int32, nodePreempting bool, faultSummary string, err error) {
+	healCfg := hardwareHealingConfig(svc)
+	healingEnabled := healCfg != nil && healCfg.Enabled
+	checkSpot := svc.Spec.BillingMode == v1.BillingModeSpot
+	if !healingEnabled && !checkSpot {
+		return 0, false, "", nil
+	}
+
+	autoIsolate, autoEvict, customConds := resolveHealingOptions(healCfg)
+	nodeCache := make(map[string]*corev1.Node)
+
+	for i := range pods {
+		pod := &pods[i]
+		if !isActiveWorkloadPod(pod) {
+			continue
+		}
+		node, ok, getErr := r.lookupNodeCached(ctx, pod.Spec.NodeName, nodeCache)
+		if getErr != nil {
+			return isolatedCount, nodePreempting, faultSummary, getErr
+		}
+		if !ok || node == nil {
+			continue
+		}
+
+		faultReason, spotPreempt := inspectNodeHealth(node, customConds)
+		if checkSpot && spotPreempt {
+			nodePreempting = true
+		}
+		if !healingEnabled || faultReason == "" {
+			continue
+		}
+		if faultSummary == "" {
+			faultSummary = fmt.Sprintf("Node %s fault (%s) impacted Pod %s", node.Name, faultReason, pod.Name)
+		}
+		isolated, actErr := r.healFaultyPod(ctx, svc, pod, node.Name, faultReason, autoIsolate, autoEvict)
+		if actErr != nil {
+			return isolatedCount, nodePreempting, faultSummary, actErr
+		}
+		if isolated {
+			isolatedCount++
+		}
+	}
+	return isolatedCount, nodePreempting, faultSummary, nil
+}
+
+func hardwareHealingConfig(svc *v1.InferenceService) *v1.InferHardwareFaultHealingSpec {
+	if svc.Spec.Availability == nil {
+		return nil
+	}
+	return svc.Spec.Availability.HardwareFaultHealing
+}
+
+func resolveHealingOptions(cfg *v1.InferHardwareFaultHealingSpec) (autoIsolate, autoEvict bool, customConds []string) {
+	autoIsolate = true
+	if cfg == nil {
+		return autoIsolate, false, nil
+	}
+	if cfg.AutoIsolate != nil {
+		autoIsolate = *cfg.AutoIsolate
+	}
+	return autoIsolate, cfg.AutoEvict, cfg.UnhealthyNodeConditions
+}
+
+func isActiveWorkloadPod(pod *corev1.Pod) bool {
+	if !inferpack.IsWorkloadRole(pod.Labels[v1.LabelRole]) || pod.Spec.NodeName == "" {
+		return false
+	}
+	return pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending
+}
+
+func (r *InferenceServiceReconciler) lookupNodeCached(
+	ctx context.Context,
+	nodeName string,
+	cache map[string]*corev1.Node,
+) (*corev1.Node, bool, error) {
+	if node, cached := cache[nodeName]; cached {
+		return node, true, nil
+	}
+	var n corev1.Node
+	err := r.reader().Get(ctx, types.NamespacedName{Name: nodeName}, &n)
+	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+		cache[nodeName] = nil
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	cache[nodeName] = &n
+	return &n, true, nil
+}
+
+func (r *InferenceServiceReconciler) healFaultyPod(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	pod *corev1.Pod,
+	nodeName, faultReason string,
+	autoIsolate, autoEvict bool,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	if autoIsolate && (pod.Labels[v1.LabelIsolate] != labelTrue || pod.Labels[v1.LabelServing] == v1.LabelServingValue) {
+		patched := pod.DeepCopy()
+		if patched.Labels == nil {
+			patched.Labels = map[string]string{}
+		}
+		patched.Labels[v1.LabelIsolate] = labelTrue
+		delete(patched.Labels, v1.LabelServing)
+		if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("isolate faulty Pod %s: %w", pod.Name, err)
+		}
+		pod.Labels = patched.Labels
+		log.Info("Isolated serving Pod on unhealthy node",
+			"inferenceservice", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
+			fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
+		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", faultReason).Inc()
+	}
+	isolated := pod.Labels[v1.LabelIsolate] == labelTrue
+	if autoEvict && pod.DeletionTimestamp.IsZero() {
+		if err := client.IgnoreNotFound(r.Delete(ctx, pod)); err != nil {
+			return isolated, fmt.Errorf("evict faulty Pod %s: %w", pod.Name, err)
+		}
+		log.Info("Evicted serving Pod on unhealthy node",
+			"inferenceservice", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodEvictedForHardwareFault", "HardwareFaultHealing",
+			fmt.Sprintf("Evicted Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
+		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "evict", faultReason).Inc()
+	}
+	return isolated, nil
+}

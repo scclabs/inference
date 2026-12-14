@@ -31,7 +31,6 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	toolscache "k8s.io/client-go/tools/cache"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -250,16 +249,6 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 
 func BenchmarkEqualServiceStatus(b *testing.B) {
 	now := metav1.NewTime(time.Unix(1700000000, 0))
-	segs := make([]v1.BillingSegment, 64)
-	for i := range segs {
-		end := metav1.NewTime(now.Add(time.Duration(i+1) * time.Minute))
-		segs[i] = v1.BillingSegment{
-			ReplicaCount:        int32(i%4 + 1),
-			PricePerReplicaHour: "16.00",
-			StartTime:           now,
-			EndTime:             &end,
-		}
-	}
 	a := &v1.InferenceServiceStatus{
 		Phase:              v1.ServicePhaseReady,
 		ObservedGeneration: 12,
@@ -268,7 +257,7 @@ func BenchmarkEqualServiceStatus(b *testing.B) {
 		EPPServiceEndpoint: "qwen3-epp.default.svc:9002",
 		ReadyReplicas:      4,
 		DesiredReplicas:    4,
-		Segments:           segs,
+		ReadySince:         &now,
 		Conditions: []metav1.Condition{
 			{Type: "CacheReady", Status: metav1.ConditionTrue, Reason: "ModelReady", LastTransitionTime: now},
 			{Type: "InferencePoolReady", Status: metav1.ConditionTrue, Reason: "InferencePoolSynced", LastTransitionTime: now},
@@ -384,56 +373,5 @@ func benchmarkCacheTransformPods(b *testing.B, n int) {
 	if strippedTotal > 0 {
 		b.ReportMetric(float64(rawTotal)/float64(n), "raw-B/pod")
 		b.ReportMetric(float64(strippedTotal)/float64(n), "cached-B/pod")
-	}
-}
-
-func BenchmarkSteadyStateTokenRateLimitReconcile_100(b *testing.B) {
-	benchmarkSteadyStateTokenRateLimitReconcile(b, 100)
-}
-
-func BenchmarkSteadyStateTokenRateLimitReconcile_10000(b *testing.B) {
-	benchmarkSteadyStateTokenRateLimitReconcile(b, 10000)
-}
-
-func benchmarkSteadyStateTokenRateLimitReconcile(b *testing.B, n int) {
-	s := benchScheme()
-	objs := make([]client.Object, n)
-	reqs := make([]ctrl.Request, n)
-	for i := range n {
-		p := &v1.TokenRateLimitPolicy{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       fmt.Sprintf("policy-%d", i),
-				Namespace:  fmt.Sprintf("ns-%d", i%50),
-				Generation: 1,
-			},
-			Spec: v1.TokenRateLimitPolicySpec{
-				TargetGatewayRef: v1.ObjectRef{Name: "gw"},
-				DefaultTier:      "free",
-				Tiers: []v1.RateLimitTier{{
-					Name:          "free",
-					LimitsPerUser: v1.UserRateLimits{RequestsPerMinute: 60},
-				}},
-			},
-		}
-		objs[i] = p
-		reqs[i] = ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}
-	}
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&v1.TokenRateLimitPolicy{}).WithObjects(objs...).Build()
-	r := &TokenRateLimitPolicyReconciler{Client: c, Scheme: s}
-	ctx := context.Background()
-	for _, req := range reqs {
-		if _, err := r.Reconcile(ctx, req); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		for _, req := range reqs {
-			if _, err := r.Reconcile(ctx, req); err != nil {
-				b.Fatal(err)
-			}
-		}
 	}
 }

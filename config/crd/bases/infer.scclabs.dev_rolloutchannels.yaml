@@ -23,6 +23,9 @@ spec:
     - jsonPath: .status.activePolicyVersion
       name: Policy
       type: string
+    - jsonPath: .status.syncedEndpoints
+      name: Endpoints
+      type: integer
     - jsonPath: .status.totalSyncCount
       name: Syncs
       type: integer
@@ -32,8 +35,8 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: RolloutChannel coordinates RL online sampling drains, RDMA weight
-          broadcasts, and KV flushes.
+        description: RolloutChannel coordinates RL online sampling drains, per-pod
+          weight broadcasts, and KV flushes.
         properties:
           apiVersion:
             description: |-
@@ -56,6 +59,11 @@ spec:
             description: RolloutChannelSpec couples an upstream RL actor workload
               to an RLRollout InferenceService.
             properties:
+              checkpointPath:
+                description: |-
+                  CheckpointPath optionally names a shared-storage checkpoint directory (e.g. "/checkpoints/step-1200")
+                  passed to rollout engines during weight synchronization.
+                type: string
               rolloutServiceRef:
                 description: ObjectRef identifies a namespaced Kubernetes object.
                 properties:
@@ -97,8 +105,9 @@ spec:
                 - name
                 type: object
               transport:
-                description: RolloutTransportSpec configures drain, RDMA weight broadcast,
-                  and KV flush behavior.
+                description: |-
+                  RolloutTransportSpec configures drain, sleep-level memory offloading, RDMA weight broadcast,
+                  rendezvous, and KV flush behavior.
                 properties:
                   abortInFlightOnTimeout:
                     type: boolean
@@ -116,14 +125,51 @@ spec:
                     - nccl-rdma
                     - nixl-rdma
                     type: string
+                  rendezvous:
+                    description: Rendezvous carries distributed process-group bootstrap
+                      coordinates for NCCL/NIXL broadcast.
+                    properties:
+                      groupName:
+                        description: GroupName names the distributed weight-sync communication
+                          group.
+                        type: string
+                      masterAddr:
+                        description: MasterAddr specifies the rendezvous master hostname
+                          or IP (e.g. trainer rank-0 Pod/Service).
+                        type: string
+                      masterPort:
+                        description: MasterPort specifies the rendezvous port (default
+                          29500).
+                        format: int32
+                        maximum: 65535
+                        minimum: 1
+                        type: integer
+                      worldSize:
+                        description: WorldSize specifies the total participant count
+                          in the weight sync process group.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                  sleepLevel:
+                    default: 1
+                    description: |-
+                      SleepLevel controls engine GPU memory offloading during drain/sync:
+                      1 offloads weights to CPU RAM (fast wake-up); 2 discards weights and KV cache
+                      for full GPU sharing with co-located RL training actors.
+                    enum:
+                    - 1
+                    - 2
+                    format: int32
+                    type: integer
                 type: object
             required:
             - rolloutServiceRef
             - trainTaskRef
             type: object
           status:
-            description: RolloutChannelStatus reports synchronization version and
-              counts.
+            description: RolloutChannelStatus reports synchronization version, synced
+              endpoint count, and timings.
             properties:
               activePolicyVersion:
                 type: string
@@ -195,6 +241,9 @@ spec:
                 description: RolloutChannelPhase tracks atomic weight sync state between
                   RL actors and rollout engines.
                 type: string
+              syncedEndpoints:
+                format: int32
+                type: integer
               totalSyncCount:
                 format: int64
                 type: integer

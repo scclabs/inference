@@ -39,6 +39,21 @@ func EPPName(svcName string) string {
 	return svcName + "-epp"
 }
 
+// PrefillServiceName returns the internal ClusterIP Service name for Disaggregated Prefill pods.
+func PrefillServiceName(svcName string) string {
+	return svcName + "-prefill"
+}
+
+// DecodeServiceName returns the internal ClusterIP Service name for Disaggregated Decode pods.
+func DecodeServiceName(svcName string) string {
+	return svcName + "-decode"
+}
+
+// PDRouterName returns the Deployment name for the Disaggregated P/D router.
+func PDRouterName(svcName string) string {
+	return svcName + "-pd-router"
+}
+
 // EffectiveEPPMode resolves the active EPP mode for svc, falling back to defaultMode
 // and finally Dedicated for backwards compatibility.
 func EffectiveEPPMode(svc *v1.InferenceService, defaultMode v1.EPPMode) v1.EPPMode {
@@ -102,6 +117,7 @@ func RenderCanaryService(svc *v1.InferenceService) *corev1.Service {
 	if !IsCanaryActive(svc) {
 		return nil
 	}
+	port := EffectiveServingPort(svc)
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      CanaryServiceName(svc.Name),
@@ -115,8 +131,8 @@ func RenderCanaryService(svc *v1.InferenceService) *corev1.Service {
 			},
 			Ports: []corev1.ServicePort{{
 				Name:       portNameHTTP,
-				Port:       DefaultServingPort,
-				TargetPort: intstr.FromInt32(DefaultServingPort),
+				Port:       port,
+				TargetPort: intstr.FromInt32(port),
 				Protocol:   corev1.ProtocolTCP,
 			}},
 		},
@@ -134,21 +150,25 @@ func IsCanaryActive(svc *v1.InferenceService) bool {
 		svc.Spec.Rollout.Action != "promote"
 }
 
-// RenderInferenceObjective emits a GAIE InferenceObjective when TTFT or TPOT SLO targets are set.
+// RenderInferenceObjective emits a GAIE InferenceObjective when TTFT, TPOT, or explicit Priority is set.
 func RenderInferenceObjective(svc *v1.InferenceService) *unstructured.Unstructured {
 	if svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
 	rc := svc.Spec.RoutingAndCache
-	if rc.TargetTTFTMilliseconds <= 0 && rc.TargetTPOTMilliseconds <= 0 {
+	if rc.TargetTTFTMilliseconds <= 0 && rc.TargetTPOTMilliseconds <= 0 && rc.Priority == nil {
 		return nil
 	}
 	priority := int64(0)
-	switch svc.Spec.PoolMode {
-	case v1.PoolModeDedicatedTenant:
-		priority = 100
-	case v1.PoolModePublicMaaS:
-		priority = 50
+	if rc.Priority != nil {
+		priority = int64(*rc.Priority)
+	} else {
+		switch svc.Spec.PoolMode {
+		case v1.PoolModeDedicatedTenant:
+			priority = 100
+		case v1.PoolModePublicMaaS:
+			priority = 50
+		}
 	}
 	specMap := map[string]any{
 		"poolRef": map[string]any{
@@ -171,17 +191,20 @@ func RenderInferenceObjective(svc *v1.InferenceService) *unstructured.Unstructur
 		WorkloadLabels(svc, roleServing),
 		specMap,
 	)
-	u.SetAnnotations(ann)
+	if len(ann) > 0 {
+		u.SetAnnotations(ann)
+	}
 	return u
 }
 
 // RenderServingService builds the ClusterIP Service targeting primary serving pods.
 func RenderServingService(svc *v1.InferenceService) *corev1.Service {
+	port := EffectiveServingPort(svc)
 	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.ExtraPorts))
 	ports = append(ports, corev1.ServicePort{
 		Name:       portNameHTTP,
-		Port:       DefaultServingPort,
-		TargetPort: intstr.FromInt32(DefaultServingPort),
+		Port:       port,
+		TargetPort: intstr.FromInt32(port),
 		Protocol:   corev1.ProtocolTCP,
 	})
 	for _, ep := range svc.Spec.ExtraPorts {
@@ -212,8 +235,63 @@ func RenderServingService(svc *v1.InferenceService) *corev1.Service {
 	}
 }
 
+// RenderDisaggregatedPoolServices emits dedicated ClusterIP Services for Prefill and Decode
+// pools so PD routers, EPP disaggregation profiles, and KV transfer engines discover them
+// cleanly without mixing traffic onto Prefill pods.
+func RenderDisaggregatedPoolServices(svc *v1.InferenceService) []*corev1.Service {
+	if EffectiveTopology(svc.Spec.Topology) != v1.TopologyDisaggregated {
+		return nil
+	}
+	port := EffectiveServingPort(svc)
+	var out []*corev1.Service
+	if svc.Spec.Topology.PrefillPool != nil {
+		out = append(out, &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      PrefillServiceName(svc.Name),
+				Namespace: svc.Namespace,
+				Labels:    WorkloadLabels(svc, rolePrefill),
+			},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{
+					v1.LabelService: svc.Name,
+					v1.LabelRole:    rolePrefill,
+					v1.LabelPDRole:  v1.LabelPDRolePrefill,
+				},
+				Ports: []corev1.ServicePort{{
+					Name:       portNameHTTP,
+					Port:       port,
+					TargetPort: intstr.FromInt32(port),
+					Protocol:   corev1.ProtocolTCP,
+				}},
+			},
+		})
+	}
+	if svc.Spec.Topology.DecodePool != nil {
+		out = append(out, &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      DecodeServiceName(svc.Name),
+				Namespace: svc.Namespace,
+				Labels:    WorkloadLabels(svc, roleDecode),
+			},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{
+					v1.LabelService: svc.Name,
+					v1.LabelRole:    roleDecode,
+					v1.LabelPDRole:  v1.LabelPDRoleDecode,
+				},
+				Ports: []corev1.ServicePort{{
+					Name:       portNameHTTP,
+					Port:       port,
+					TargetPort: intstr.FromInt32(port),
+					Protocol:   corev1.ProtocolTCP,
+				}},
+			},
+		})
+	}
+	return out
+}
+
 // RenderEPPServiceAccount returns the dedicated ServiceAccount the Endpoint Picker runs as.
-// It is not the namespace default, so the read-only Role below does not leak to other pods.
 func RenderEPPServiceAccount(svc *v1.InferenceService) *corev1.ServiceAccount {
 	return &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
@@ -224,12 +302,7 @@ func RenderEPPServiceAccount(svc *v1.InferenceService) *corev1.ServiceAccount {
 	}
 }
 
-// RenderEPPRole grants the Endpoint Picker read-only access in its own namespace:
-//   - inferencepools: the pool it serves (the cache is field-selected to that name);
-//   - pods: model server endpoints to route to;
-//   - inferenceobjectives / inferencemodelrewrites (inference.networking.x-k8s.io): the EPP
-//     watches these whenever the CRDs are discovered, and a missing grant would stall its
-//     cache sync, so they are granted read-only up front.
+// RenderEPPRole grants the Endpoint Picker read-only access in its own namespace.
 func RenderEPPRole(svc *v1.InferenceService) *rbacv1.Role {
 	readOnly := []string{"get", "list", "watch"}
 	return &rbacv1.Role{
@@ -272,8 +345,6 @@ func RenderEPPRoleBinding(svc *v1.InferenceService) *rbacv1.RoleBinding {
 }
 
 // RenderEPPDeployment renders the llm-d Endpoint Picker Deployment for an InferenceService.
-// Flags follow cmd/epp/runner (v1.5.0), which parses with pflag: long options must use "--"
-// because pflag rejects single-dash long names such as "-pool-name" (unknown shorthand flag).
 func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 	eppName := EPPName(svc.Name)
 	eppImg := svc.Spec.RoutingAndCache.EPPImage
@@ -322,9 +393,6 @@ func RenderEPPDeployment(svc *v1.InferenceService) *appsv1.Deployment {
 							"--pool-group=" + InferencePoolGroup,
 							fmt.Sprintf("--grpc-port=%d", DefaultEPPPort),
 							fmt.Sprintf("--grpc-health-port=%d", DefaultEPPHealthPort),
-							// Mirror the upstream chart defaults when Prometheus auth and tracing
-							// are not configured: the metrics endpoint is not authenticated via
-							// TokenReview (no cluster-scoped RBAC is granted), and no OTLP exporter.
 							"--metrics-endpoint-auth=false",
 							"--tracing=false",
 						},
@@ -364,9 +432,7 @@ func RenderEPPService(svc *v1.InferenceService) *corev1.Service {
 }
 
 // RenderSharedEPPExternalNameService creates a lightweight namespace-local ExternalName
-// Service aliasing a cross-namespace shared EPP Service, because GAIE v1
-// InferencePool.spec.endpointPickerRef only accepts same-namespace Services.
-// Returns nil when EPPMode is not Shared or the shared EPP is already in svc.Namespace.
+// Service aliasing a cross-namespace shared EPP Service.
 func RenderSharedEPPExternalNameService(
 	svc *v1.InferenceService,
 	defaultMode v1.EPPMode,
@@ -429,7 +495,7 @@ func RenderInferencePoolWithMode(
 			"number": int64(DefaultEPPPort),
 		},
 	}
-	return newNamespacedUnstructured(
+	pool := newNamespacedUnstructured(
 		"inference.networking.k8s.io/v1",
 		"InferencePool",
 		InferencePoolName(svc.Name),
@@ -443,9 +509,24 @@ func RenderInferencePoolWithMode(
 				},
 			},
 			"targetPorts": []any{
-				map[string]any{"number": int64(DefaultServingPort)},
+				map[string]any{"number": int64(EffectiveServingPort(svc))},
 			},
 			"endpointPickerRef": eppRef,
 		},
 	)
+	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyDisaggregated {
+		ann := map[string]string{
+			"infer.scclabs.dev/disaggregated":   "true",
+			"infer.scclabs.dev/prefill-service": PrefillServiceName(svc.Name),
+			"infer.scclabs.dev/decode-service":  DecodeServiceName(svc.Name),
+		}
+		if svc.Spec.Topology.KVTransferBackend != "" {
+			ann["infer.scclabs.dev/kv-transfer-backend"] = svc.Spec.Topology.KVTransferBackend
+		}
+		if IsDisaggregatedRouterEnabled(svc) {
+			ann["infer.scclabs.dev/pd-router"] = PDRouterName(svc.Name)
+		}
+		pool.SetAnnotations(ann)
+	}
+	return pool
 }

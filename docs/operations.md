@@ -3,8 +3,9 @@
 ## 常用检查命令
 
 ```bash
-kubectl get isvc,lora,rchan,mroute,trlp -A
+kubectl get isvc,lora,rchan,mroute -A
 kubectl get isvc <name> -o jsonpath='{.status}' | jq .
+kubectl get podgroups.scheduling.volcano.sh -A
 kubectl get inferencepools.inference.networking.k8s.io -A
 kubectl get httproutes.gateway.networking.k8s.io -A
 ```
@@ -13,12 +14,12 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 
 | 现象 | 排查方向 |
 | --- | --- |
-| `phase=Degraded` 且 `InstanceTypeReady=False` | 检查 `spec.instanceTypeRef` 是否存在，或集群是否安装了 `workspace.scclabs.dev/v1alpha1` |
-| `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable`） | 检查 `modelRef.name` 对应的 `ModelArtifact` 是否存在，或集群是否安装了 `modelhub.scclabs.dev/v1alpha1`（也可改用 `modelRef.pvcName`） |
-| `CrossNamespaceDenied`（任意 CRD） | 目标命名空间未授权跨命名空间引用：在目标对象添加 `infer.scclabs.dev/allow-cross-namespace: "true"` 或 `infer.scclabs.dev/allowed-namespaces`，或在目标命名空间配置 Gateway API `ReferenceGrant` |
-| `phase=Degraded` 且 `Reason=InvalidSpec` | 检查 `mountPath`、`subPath`（禁止 `..` 路径穿越）、`gpuMemoryUtilization`（需在 `(0, 1]`）与 `extraArgs`（禁止控制字符或 `$(...)`） |
-| `LoRABinding` 失败（`DuplicateExposedModelName`） | 目标基座上已有处于 `Active` 状态的同 `exposedModelName` 绑定，需使用唯一名称 |
-| `phase=WarmingCache` | 检查对应 `ModelHub` `ModelCache` 是否已 `Ready` |
-| `CompanionsReady=False` | 检查 `spec.routing`/`rateLimit`/`loras` 目标网关或制品配置 |
-| `LoRABinding` 创建被 Webhook 拒绝 | 检查 `loraSpec.rank` 是否超出基座 `maxLoRARank`，或 `baseModelRef.ociDigest` 与基座 `activeModelDigest` 不一致 |
-| EPP 日志持续输出 `vllm:kv_cache_usage_perc not found` | 检查引擎镜像是否过旧而不支持 `vllm:kv_cache_usage_perc`（参见 [`architecture.md`](architecture.md#epp-指标映射与引擎版本兼容性)） |
+| `phase=Degraded` 且 `status.failureDiagnosis` 非空 | 查看 `WorkloadDiagnosis` Condition（区分 `OOMKilled`、`ImagePullFailure`、`InitContainerFailed`、`EngineCrash`） |
+| `phase=Preempting` | Pod 收到 `DisruptionTarget` 或 Spot 节点出现抢占/不可调度污点；配置 `ModelRoute.spec.fallbackServiceRef` 后将自动切流 |
+| `HardwareHealth=False` 且 `status.isolatedPods > 0` | 宿主机触发 GPU/RDMA 故障 Condition 或坏卡污点，算子已自动摘除故障 Pod 流量（开启 `autoEvict` 时自动重建） |
+| `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 或 `idleStopSeconds` 自动关停；更新 spec（如延长 TTL 或移除 lifecycle）即可恢复运行 |
+| `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
+| `AutoscalingReady=False`（`KEDACRDAbsent`） | 集群未安装 KEDA `ScaledObject` CRD，算子不会回退到无效的 CPU HPA |
+| `phase=Degraded` 且 `InstanceTypeReady=False` | 检查 `spec.instanceTypeRef` 是否存在、Workspace API 是否安装或 `--enable-workspace-adapter` 是否启用 |
+| `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable`） | 检查 `modelRef.name` 对应的 `ModelArtifact`，或改用 `modelRef.pvcName` / `storageUri` |
+| `CrossNamespaceDenied` | 在目标对象加 `infer.scclabs.dev/allow-cross-namespace: "true"` 或配置 Gateway API `ReferenceGrant` |

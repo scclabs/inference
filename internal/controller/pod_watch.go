@@ -21,6 +21,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -41,7 +42,7 @@ const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configur
 // CacheOptions restricts the manager's informers to operator-managed workload
 // objects (Pods, Deployments, Services, ConfigMaps) and strips ManagedFields,
 // last-applied-configuration annotations, and heavy unused Pod/Deployment fields
-// to minimize cluster-scale RSS (#70).
+// to minimize cluster-scale RSS.
 func CacheOptions() cache.Options {
 	managedSelector := managedPodSelector()
 	return cache.Options{
@@ -84,9 +85,9 @@ func stripCacheMetadata(obj any) (any, error) {
 	return obj, nil
 }
 
-// transformCachedPod discards Spec, Annotations, ManagedFields, and Status
-// details other than Phase, retaining only what billingPodPredicate and
-// servicesForPod inspect.
+// transformCachedPod discards heavy PodSpec fields (containers, env, volumes) and
+// retains only NodeName, Phase, Conditions (for DisruptionTarget), and ContainerStatuses
+// needed for failure diagnosis and hardware fault healing.
 func transformCachedPod(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -96,9 +97,41 @@ func transformCachedPod(obj any) (any, error) {
 	pod.Annotations = nil
 	pod.OwnerReferences = nil
 	pod.Finalizers = nil
-	pod.Spec = corev1.PodSpec{}
-	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase}
+	nodeName := pod.Spec.NodeName
+	pod.Spec = corev1.PodSpec{NodeName: nodeName}
+
+	var keptConds []corev1.PodCondition
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
+		}
+	}
+	pod.Status = corev1.PodStatus{
+		Phase:                 pod.Status.Phase,
+		Conditions:            keptConds,
+		InitContainerStatuses: trimContainerStatuses(pod.Status.InitContainerStatuses),
+		ContainerStatuses:     trimContainerStatuses(pod.Status.ContainerStatuses),
+	}
 	return pod, nil
+}
+
+func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]corev1.ContainerStatus, 0, len(in))
+	for _, cs := range in {
+		if cs.State.Waiting == nil && cs.State.Terminated == nil && cs.LastTerminationState.Terminated == nil {
+			continue
+		}
+		out = append(out, corev1.ContainerStatus{
+			Name:                 cs.Name,
+			Ready:                cs.Ready,
+			State:                cs.State,
+			LastTerminationState: cs.LastTerminationState,
+		})
+	}
+	return out
 }
 
 // transformCachedDeployment discards the heavy PodTemplateSpec from cached
@@ -113,8 +146,6 @@ func transformCachedDeployment(obj any) (any, error) {
 	return dep, nil
 }
 
-// managedPodSelector matches objects carrying app.kubernetes.io/managed-by=infersvc.
-// The key and value are constants with valid label syntax, so NewRequirement cannot fail.
 func managedPodSelector() labels.Selector {
 	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Equals, []string{v1.ManagedBy})
 	if err != nil {
@@ -123,30 +154,26 @@ func managedPodSelector() labels.Selector {
 	return labels.NewSelector().Add(*requirement)
 }
 
-// billingPodPredicate keeps Pod event noise out of the reconcile queue. Only a
-// Pod that metering could bill (a billing role carrying the service label) is
-// interesting, and an update matters only when the phase changed, because the
-// count depends on Running or Pending (#70).
-func billingPodPredicate() predicate.Predicate {
+// workloadPodPredicate keeps Pod event noise out of the reconcile queue while waking
+// the InferenceService when workload Pods change phase, fail/crash, get disrupted,
+// or are isolated for hardware faults.
+func workloadPodPredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return isBillingPod(e.Object) },
-		DeleteFunc: func(e event.DeleteEvent) bool { return isBillingPod(e.Object) },
+		CreateFunc: func(e event.CreateEvent) bool { return isWorkloadPod(e.Object) },
+		DeleteFunc: func(e event.DeleteEvent) bool { return isWorkloadPod(e.Object) },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			return isBillingPod(e.ObjectNew) && podPhaseChanged(e.ObjectOld, e.ObjectNew)
+			return isWorkloadPod(e.ObjectNew) && podHealthChanged(e.ObjectOld, e.ObjectNew)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
-// isBillingPod reports whether this Pod can change a service's billing base.
-// EPP Pods share the service label but only route traffic, and unlabelled Pods
-// cannot be mapped back to an InferenceService.
-func isBillingPod(obj client.Object) bool {
+func isWorkloadPod(obj client.Object) bool {
 	podLabels := obj.GetLabels()
-	return podLabels[v1.LabelService] != "" && inferpack.IsBillingRole(podLabels[v1.LabelRole])
+	return podLabels[v1.LabelService] != "" && inferpack.IsWorkloadRole(podLabels[v1.LabelRole])
 }
 
-func podPhaseChanged(oldObject, newObject client.Object) bool {
+func podHealthChanged(oldObject, newObject client.Object) bool {
 	oldPod, ok := oldObject.(*corev1.Pod)
 	if !ok {
 		return false
@@ -155,7 +182,26 @@ func podPhaseChanged(oldObject, newObject client.Object) bool {
 	if !ok {
 		return false
 	}
-	return oldPod.Status.Phase != newPod.Status.Phase
+	if oldPod.Status.Phase != newPod.Status.Phase ||
+		oldPod.Spec.NodeName != newPod.Spec.NodeName ||
+		oldPod.Labels[v1.LabelIsolate] != newPod.Labels[v1.LabelIsolate] ||
+		oldPod.Labels[v1.LabelServing] != newPod.Labels[v1.LabelServing] {
+		return true
+	}
+	if !equality.Semantic.DeepEqual(oldPod.Status.ContainerStatuses, newPod.Status.ContainerStatuses) ||
+		!equality.Semantic.DeepEqual(oldPod.Status.InitContainerStatuses, newPod.Status.InitContainerStatuses) {
+		return true
+	}
+	return podDisruptionTarget(oldPod) != podDisruptionTarget(newPod)
+}
+
+func podDisruptionTarget(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // servicesForPod maps a Pod back to the InferenceService in its namespace that
@@ -166,7 +212,7 @@ func (r *InferenceServiceReconciler) servicesForPod(ctx context.Context, obj cli
 		return nil
 	}
 	log := logf.FromContext(ctx)
-	log.V(1).Info("Queued InferenceService for billing Pod event",
+	log.V(1).Info("Queued InferenceService for workload Pod event",
 		"namespace", obj.GetNamespace(), "pod", obj.GetName(), "service", name)
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name},

@@ -52,10 +52,12 @@ func renderedPodTemplates(t *testing.T, svc *v1.InferenceService) []podTemplate 
 	mount := ModelMountSpec{PVCName: "model-cache-pvc", MountPath: "/models"}
 	var out []podTemplate
 	for _, d := range RenderDeployments(svc, mount) {
+		wantServing := d.Name == svc.Name || d.Name == PDRouterName(svc.Name) ||
+			(d.Name == svc.Name+"-decode" && !IsDisaggregatedRouterEnabled(svc))
 		out = append(out, podTemplate{
 			name:       "deployment/" + d.Name,
 			labels:     d.Spec.Template.Labels,
-			servesUser: d.Name != svc.Name+"-canary",
+			servesUser: wantServing,
 		})
 	}
 	out = append(out, podTemplate{
@@ -135,7 +137,7 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 			},
 		},
 		{
-			name: "Disaggregated",
+			name: "Disaggregated without router (decode entry)",
 			mutate: func(svc *v1.InferenceService) {
 				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
@@ -146,6 +148,21 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 					Replicas: 1, TensorParallelSize: 2,
 					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
 				}
+			},
+		},
+		{
+			name: "Disaggregated with dedicated PD router",
+			mutate: func(svc *v1.InferenceService) {
+				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
+				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
+					Replicas: 1, TensorParallelSize: 2,
+					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+				}
+				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
+					Replicas: 1, TensorParallelSize: 2,
+					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+				}
+				svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 1}
 			},
 		},
 	}

@@ -42,16 +42,10 @@ var InstanceTypeGVK = schema.GroupVersionKind{
 // InferenceService inherits. A zero field means the flavor does not constrain
 // it.
 type InstanceTypeShape struct {
-	// CPU is a Kubernetes quantity string, inherited verbatim. The workspace
-	// API stores spec.cpu as int-or-string, so an integer becomes its decimal
-	// form and a quantity such as "2250m" stays as written.
-	CPU      string
-	Memory   string
-	GPUs     int32
-	GPUModel string
-	// RDMA reports whether the flavor requires the RDMA fabric. RDMAMode says
-	// how Pods attach it (HostNetwork, Multus, or IB) and RDMAAnnotations
-	// carries the secondary-CNI annotations Multus needs.
+	CPU             string
+	Memory          string
+	GPUs            int32
+	GPUModel        string
 	RDMA            bool
 	RDMAHCA         int32
 	RDMAMode        string
@@ -62,9 +56,8 @@ type InstanceTypeShape struct {
 }
 
 // ParseInstanceType maps a workspace InstanceType object onto the shape an
-// InferenceService can apply. It reads the current workspace schema (string
-// cpu, gpuModel, an rdma object, a tolerations list) and falls back to the
-// legacy fields (gpuType, boolean rdma, singular toleration).
+// InferenceService can apply using the single standard workspace schema
+// (int-or-string cpu, gpuModel, rdma object, tolerations list).
 func ParseInstanceType(obj *unstructured.Unstructured) (InstanceTypeShape, error) {
 	if obj == nil {
 		return InstanceTypeShape{}, fmt.Errorf("instanceType is required")
@@ -83,9 +76,6 @@ func ParseInstanceType(obj *unstructured.Unstructured) (InstanceTypeShape, error
 		shape.GPUs = int32(gpus)
 	}
 	shape.GPUModel, _, _ = unstructured.NestedString(spec, "gpuModel")
-	if shape.GPUModel == "" {
-		shape.GPUModel, _, _ = unstructured.NestedString(spec, "gpuType")
-	}
 	rdma, err := parseFlavorRDMA(name, spec)
 	if err != nil {
 		return InstanceTypeShape{}, err
@@ -105,9 +95,6 @@ func ParseInstanceType(obj *unstructured.Unstructured) (InstanceTypeShape, error
 	return shape, nil
 }
 
-// parseFlavorCPU reads the int-or-string spec.cpu and returns it verbatim. A
-// missing, empty, or non-positive value means the flavor does not constrain
-// CPU.
 func parseFlavorCPU(name string, spec map[string]any) (string, error) {
 	raw, found, err := unstructured.NestedFieldNoCopy(spec, "cpu")
 	if err != nil {
@@ -145,8 +132,6 @@ func parseFlavorCPU(name string, spec map[string]any) (string, error) {
 	}
 }
 
-// flavorRDMA is the RDMA half of a workspace InstanceType: whether the fabric
-// is required, how Pods attach it, and the extended resource they request.
 type flavorRDMA struct {
 	enabled     bool
 	hca         int32
@@ -154,10 +139,7 @@ type flavorRDMA struct {
 	annotations map[string]string
 }
 
-// parseFlavorRDMA reads spec.rdma, which is an object in the current workspace
-// schema and a boolean in the legacy one. An object always enables RDMA; its
-// rdma/hca resource count, mode, and Multus annotations are passed through. The
-// legacy boolean predates modes, so it falls back to HostNetwork.
+// parseFlavorRDMA reads the standard spec.rdma object (mode, resources, annotations).
 func parseFlavorRDMA(name string, spec map[string]any) (flavorRDMA, error) {
 	raw, found, err := unstructured.NestedFieldNoCopy(spec, "rdma")
 	if err != nil {
@@ -166,34 +148,25 @@ func parseFlavorRDMA(name string, spec map[string]any) (flavorRDMA, error) {
 	if !found || raw == nil {
 		return flavorRDMA{}, nil
 	}
-	switch v := raw.(type) {
-	case bool:
-		if !v {
-			return flavorRDMA{}, nil
-		}
-		return flavorRDMA{enabled: true, mode: v1.RDMAModeHostNetwork}, nil
-	case map[string]any:
-		mode, err := parseRDMAMode(name, v)
-		if err != nil {
-			return flavorRDMA{}, err
-		}
-		hca, err := parseRDMAHCA(name, v)
-		if err != nil {
-			return flavorRDMA{}, err
-		}
-		annotations, err := parseRDMAAnnotations(name, v)
-		if err != nil {
-			return flavorRDMA{}, err
-		}
-		return flavorRDMA{enabled: true, hca: hca, mode: mode, annotations: annotations}, nil
-	default:
-		return flavorRDMA{}, fmt.Errorf("InstanceType %s has invalid spec.rdma %v", name, raw)
+	v, ok := raw.(map[string]any)
+	if !ok {
+		return flavorRDMA{}, fmt.Errorf("InstanceType %s has invalid spec.rdma %v: expected object", name, raw)
 	}
+	mode, err := parseRDMAMode(name, v)
+	if err != nil {
+		return flavorRDMA{}, err
+	}
+	hca, err := parseRDMAHCA(name, v)
+	if err != nil {
+		return flavorRDMA{}, err
+	}
+	annotations, err := parseRDMAAnnotations(name, v)
+	if err != nil {
+		return flavorRDMA{}, err
+	}
+	return flavorRDMA{enabled: true, hca: hca, mode: mode, annotations: annotations}, nil
 }
 
-// parseRDMAMode reads spec.rdma.mode, defaulting to HostNetwork when omitted.
-// The workspace CRD documents HostNetwork, Multus, and IB; anything else would
-// render a Pod networking shape this operator cannot honor.
 func parseRDMAMode(name string, rdma map[string]any) (string, error) {
 	raw, _, err := unstructured.NestedString(rdma, "mode")
 	if err != nil {
@@ -213,8 +186,6 @@ func parseRDMAMode(name string, rdma map[string]any) (string, error) {
 	}
 }
 
-// parseRDMAAnnotations reads spec.rdma.annotations, which the workspace schema
-// only allows for Multus. Rendering ignores them for the other modes.
 func parseRDMAAnnotations(name string, rdma map[string]any) (map[string]string, error) {
 	if _, found, _ := unstructured.NestedFieldNoCopy(rdma, "annotations"); !found {
 		return nil, nil
@@ -229,8 +200,6 @@ func parseRDMAAnnotations(name string, rdma map[string]any) (map[string]string, 
 	return annotations, nil
 }
 
-// parseRDMAHCA reads spec.rdma.resources["rdma/hca"], the extended resource
-// the workload requests per pod. Zero means the flavor did not declare a count.
 func parseRDMAHCA(name string, rdma map[string]any) (int32, error) {
 	resources, ok := rdma["resources"].(map[string]any)
 	if !ok {
@@ -254,9 +223,6 @@ func parseRDMAHCA(name string, rdma map[string]any) (int32, error) {
 	return int32(n), nil
 }
 
-// parseFlavorTolerations reads the tolerations list, falling back to the legacy
-// singular toleration. Duplicates collapse and entries without a key (which
-// would tolerate every taint) are dropped.
 func parseFlavorTolerations(spec map[string]any) []corev1.Toleration {
 	var out []corev1.Toleration
 	if items, found, _ := unstructured.NestedSlice(spec, "tolerations"); found {
@@ -270,17 +236,9 @@ func parseFlavorTolerations(spec map[string]any) []corev1.Toleration {
 			}
 		}
 	}
-	if len(out) == 0 {
-		if raw, found, _ := unstructured.NestedMap(spec, "toleration"); found {
-			if tol := parseToleration(raw); tol != nil {
-				out = append(out, *tol)
-			}
-		}
-	}
 	return dedupeTolerations(out)
 }
 
-// parseToleration converts one InstanceType toleration object.
 func parseToleration(raw map[string]any) *corev1.Toleration {
 	key, _ := raw["key"].(string)
 	if strings.TrimSpace(key) == "" {
@@ -294,9 +252,6 @@ func parseToleration(raw map[string]any) *corev1.Toleration {
 	if effect, ok := raw["effect"].(string); ok {
 		tol.Effect = corev1.TaintEffect(effect)
 	}
-	// encoding/json decodes numbers as float64 and the API server's unstructured
-	// conversion as int64; both carry the same integer. A malformed value is
-	// ignored rather than guessed at, which keeps the toleration itself.
 	switch seconds := raw["tolerationSeconds"].(type) {
 	case int64:
 		tol.TolerationSeconds = &seconds
@@ -309,7 +264,6 @@ func parseToleration(raw map[string]any) *corev1.Toleration {
 	return tol
 }
 
-// dedupeTolerations keeps the first occurrence of each distinct toleration.
 func dedupeTolerations(in []corev1.Toleration) []corev1.Toleration {
 	if len(in) == 0 {
 		return nil
@@ -323,15 +277,8 @@ func dedupeTolerations(in []corev1.Toleration) []corev1.Toleration {
 	return out
 }
 
-// defaultWorkerResources mirrors the CRD defaults for WorkerResources. The API
-// server stamps these onto a declared pool that omits them, so a pool carrying
-// exactly this shape has not really asked for anything and inherits the flavor
-// like an empty one does.
 var defaultWorkerResources = v1.WorkerResources{GPUs: 1, CPU: "8", Memory: "32Gi"}
 
-// inheritsFlavor reports whether a disaggregated pool left its worker shape
-// undeclared, in which case the flavor fills it in. WorkerResources carries a
-// map, so it is compared deeply.
 func inheritsFlavor(res v1.WorkerResources) bool {
 	return reflect.DeepEqual(res, v1.WorkerResources{}) || reflect.DeepEqual(res, defaultWorkerResources)
 }
@@ -366,8 +313,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 	}
 
 	apply(&svc.Spec.Topology.ResourcesPerWorker)
-	// Disaggregated pools inherit the flavor only where they did not declare
-	// their own shape, so a prefill/decode-specific request still wins.
 	if prefill := svc.Spec.Topology.PrefillPool; prefill != nil && inheritsFlavor(prefill.ResourcesPerWorker) {
 		apply(&prefill.ResourcesPerWorker)
 	}
@@ -375,9 +320,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 		apply(&decode.ResourcesPerWorker)
 	}
 
-	// The RDMA mode and its Multus annotations describe the flavor's fabric,
-	// not a pool's compute shape, so every worker gets them even when a pool
-	// declared its own resources. Explicit values still win.
 	targets := []*v1.WorkerResources{&svc.Spec.Topology.ResourcesPerWorker}
 	if prefill := svc.Spec.Topology.PrefillPool; prefill != nil {
 		targets = append(targets, &prefill.ResourcesPerWorker)
@@ -406,8 +348,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 			changed = true
 		}
 	}
-	// Explicit tolerations come first and win on duplicates; flavor-only
-	// entries are appended.
 	merged := dedupeTolerations(svc.Spec.Scheduling.Tolerations)
 	for i := range shape.Tolerations {
 		if !containsToleration(merged, &shape.Tolerations[i]) {
@@ -421,8 +361,6 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 	return changed
 }
 
-// mergeRDMAAnnotations lays the flavor's Multus annotations under the ones
-// already on the worker shape, which win on conflict.
 func mergeRDMAAnnotations(existing, flavor map[string]string) map[string]string {
 	if len(flavor) == 0 {
 		return existing
@@ -436,7 +374,6 @@ func mergeRDMAAnnotations(existing, flavor map[string]string) map[string]string 
 func containsToleration(existing []corev1.Toleration, want *corev1.Toleration) bool {
 	for i := range existing {
 		got := &existing[i]
-		// An empty operator means Equal, the API server's default.
 		gotOp, wantOp := got.Operator, want.Operator
 		if gotOp == "" {
 			gotOp = corev1.TolerationOpEqual
@@ -464,9 +401,7 @@ func tolerationsEqual(a, b []corev1.Toleration) bool {
 }
 
 // SchedulingSelector merges the explicit scheduling selector with the GPU
-// model implied by the worker resources. Explicit entries win on conflict, and
-// a flavor's nodeSelector is already part of the explicit set by the time
-// workers render.
+// model implied by the worker resources. Explicit entries win on conflict.
 func SchedulingSelector(svc *v1.InferenceService, res v1.WorkerResources) map[string]string {
 	var out map[string]string
 	if len(svc.Spec.Scheduling.NodeSelector) > 0 {
@@ -486,16 +421,8 @@ func SchedulingSelector(svc *v1.InferenceService, res v1.WorkerResources) map[st
 	return out
 }
 
-// gpuProductLabel is the node label NFD stamps with the full accelerator
-// product name.
 const gpuProductLabel = "nvidia.com/gpu.product"
 
-// looksLikeGPUProductLabel reports whether model can stand as an NFD product
-// label value. NFD keeps the vendor's capitalization ("NVIDIA-GeForce-RTX-4090",
-// "Tesla-T4"), while workspace flavor slugs are lowercase kebab-case
-// ("rtx-4090"). Pinning workers to a slug would produce a selector no node
-// carries, so only product-shaped names are derived; otherwise the flavor's own
-// nodeSelector, or the user's, decides placement.
 func looksLikeGPUProductLabel(model string) bool {
 	if model == "" || strings.ContainsAny(model, " \t") {
 		return false

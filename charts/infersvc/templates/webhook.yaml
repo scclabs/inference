@@ -87,28 +87,13 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-infer-scclabs-dev-v1alpha1-modelroute
         port: 443
-    failurePolicy: Fail
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["modelroutes"]
-  - name: vtokenratelimitpolicy.kb.io
-    admissionReviewVersions: ["v1"]
-    clientConfig:
-      service:
-        name: {{ include "infersvc.fullname" . }}-webhook-service
-        namespace: {{ .Release.Namespace }}
-        path: /validate-infer-scclabs-dev-v1alpha1-tokenratelimitpolicy
-        port: 443
-    failurePolicy: Fail
-    sideEffects: None
-    rules:
-      - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
-        operations: ["CREATE", "UPDATE"]
-        resources: ["tokenratelimitpolicies"]
   - name: vrolloutchannel.kb.io
     admissionReviewVersions: ["v1"]
     clientConfig:
@@ -117,7 +102,7 @@ webhooks:
         namespace: {{ .Release.Namespace }}
         path: /validate-infer-scclabs-dev-v1alpha1-rolloutchannel
         port: 443
-    failurePolicy: Fail
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]

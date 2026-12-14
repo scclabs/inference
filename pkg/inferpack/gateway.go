@@ -17,13 +17,9 @@ limitations under the License.
 package inferpack
 
 import (
-	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -70,6 +66,13 @@ func ValidateModelRoute(route *v1.ModelRoute) error {
 
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute unstructured object.
 func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
+	return RenderHTTPRouteWithFailover(route, false)
+}
+
+// RenderHTTPRouteWithFailover compiles a ModelRoute into a Gateway API v1 HTTPRoute.
+// When failoverActive is true and FallbackServiceRef is configured, primary backends
+// are drained to weight 0 and 100% of traffic is shifted to the fallback service.
+func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *unstructured.Unstructured {
 	gwName := "infersvc-ai-gateway"
 	gwNS := route.Namespace
 	if route.Spec.GatewayRef != nil && route.Spec.GatewayRef.Name != "" {
@@ -79,15 +82,23 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		}
 	}
 
+	hasFallback := route.Spec.FallbackServiceRef != nil && route.Spec.FallbackServiceRef.Name != ""
+	effectiveFailover := failoverActive && hasFallback
+
 	backendRefs := make([]any, 0, len(route.Spec.Backends)+1)
 	for _, b := range route.Spec.Backends {
 		ns := b.ServiceRef.Namespace
 		if ns == "" {
 			ns = route.Namespace
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, b.Weight))
+		weight := b.Weight
+		if effectiveFailover {
+			weight = 0
+		}
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, weight))
 	}
-	if fb := route.Spec.FallbackServiceRef; fb != nil && fb.Name != "" {
+	if hasFallback {
+		fb := route.Spec.FallbackServiceRef
 		ns := fb.Namespace
 		if ns == "" {
 			ns = route.Namespace
@@ -96,7 +107,11 @@ func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
 		if fbKind == "" {
 			fbKind = v1.RouteBackendInferencePool
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, 1))
+		fbWeight := int32(1)
+		if effectiveFailover {
+			fbWeight = 100
+		}
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight))
 	}
 
 	rule := map[string]any{
@@ -199,63 +214,4 @@ func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, wei
 		fieldPort:      int64(DefaultServingPort),
 		"weight":       int64(weight),
 	}
-}
-
-// RateLimitConfigMapName returns the deterministic ConfigMap name for a TokenRateLimitPolicy.
-func RateLimitConfigMapName(policyName string) string {
-	return policyName + "-ratelimit"
-}
-
-// RenderRateLimitConfigMap validates and serializes policy tiers into a deterministic ConfigMap.
-func RenderRateLimitConfigMap(policy *v1.TokenRateLimitPolicy) (*corev1.ConfigMap, error) {
-	if strings.TrimSpace(policy.Spec.TargetGatewayRef.Name) == "" {
-		return nil, fmt.Errorf("spec.targetGatewayRef.name must not be empty")
-	}
-	if len(policy.Spec.Tiers) == 0 {
-		return nil, fmt.Errorf("spec.tiers must define at least one tier")
-	}
-	seen := make(map[string]bool, len(policy.Spec.Tiers))
-	tierNames := make([]string, 0, len(policy.Spec.Tiers))
-	for _, tier := range policy.Spec.Tiers {
-		if tier.Name == "" {
-			return nil, fmt.Errorf("tier name must not be empty")
-		}
-		if seen[tier.Name] {
-			return nil, fmt.Errorf("duplicate tier name %q", tier.Name)
-		}
-		if tier.EPPPriorityLevel < 0 || tier.FairnessWeight < 0 {
-			return nil, fmt.Errorf("tier %q priority and fairness weight must be non-negative", tier.Name)
-		}
-		lim := tier.LimitsPerUser
-		if lim.RequestsPerMinute < 0 || lim.TokensPerMinute < 0 ||
-			lim.MaxConcurrentStreams < 0 || lim.MaxOutputTokensPerRequest < 0 {
-			return nil, fmt.Errorf("tier %q limitsPerUser values must be non-negative", tier.Name)
-		}
-		seen[tier.Name] = true
-		tierNames = append(tierNames, tier.Name)
-	}
-	defaultTier := policy.Spec.DefaultTier
-	if defaultTier == "" {
-		defaultTier = policy.Spec.Tiers[0].Name
-	}
-	if !slices.Contains(tierNames, defaultTier) {
-		return nil, fmt.Errorf("defaultTier %q is not listed in spec.tiers", defaultTier)
-	}
-
-	payload, err := json.MarshalIndent(policy.Spec, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      RateLimitConfigMapName(policy.Name),
-			Namespace: policy.Namespace,
-			Labels: map[string]string{
-				v1.LabelManagedBy: v1.ManagedBy,
-			},
-		},
-		Data: map[string]string{
-			"policy.json": string(payload),
-		},
-	}, nil
 }

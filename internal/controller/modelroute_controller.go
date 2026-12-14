@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -33,7 +34,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -44,9 +47,11 @@ import (
 const (
 	modelRouteServiceIndex  = "spec.referencedServices"
 	modelRouteTargetNSIndex = "spec.targetNamespaces"
+	condFailoverActive      = "FailoverActive"
 )
 
-// ModelRouteReconciler compiles ModelRoute resources into Gateway API HTTPRoutes.
+// ModelRouteReconciler compiles ModelRoute resources into Gateway API HTTPRoutes
+// with automatic failover to FallbackServiceRef on primary Spot preemption or outage.
 type ModelRouteReconciler struct {
 	client.Client
 	APIReader               client.Reader
@@ -74,6 +79,7 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		route.Status.Phase = v1.ModelRouteDegraded
 		route.Status.Message = err.Error()
+		route.Status.ActiveFailover = false
 		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
 			Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidSpec",
 			Message: err.Error(), ObservedGeneration: route.Generation,
@@ -92,6 +98,7 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		route.Status.Phase = v1.ModelRouteDegraded
 		route.Status.Message = err.Error()
+		route.Status.ActiveFailover = false
 		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
 			Type: condReady, Status: metav1.ConditionFalse, Reason: crossNamespaceDeniedReason,
 			Message: err.Error(), ObservedGeneration: route.Generation,
@@ -104,7 +111,29 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, nil
 	}
 
-	httpRoute := inferpack.RenderHTTPRoute(&route)
+	failoverActive, failoverReason, err := r.evaluateAutoFailover(ctx, &route)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	route.Status.ActiveFailover = failoverActive
+	if failoverActive {
+		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+			Type: condFailoverActive, Status: metav1.ConditionTrue,
+			Reason: "FallbackActivated", Message: failoverReason,
+			ObservedGeneration: route.Generation,
+		})
+		if !origStatus.ActiveFailover {
+			recordEvent(r.Recorder, &route, corev1.EventTypeWarning, "FailoverActivated", "AutoFailover", failoverReason)
+		}
+	} else {
+		meta.RemoveStatusCondition(&route.Status.Conditions, condFailoverActive)
+		if origStatus.ActiveFailover {
+			recordEvent(r.Recorder, &route, corev1.EventTypeNormal, "FailoverRecovered", "AutoFailover",
+				"Primary backends recovered; restored configured HTTPRoute weights")
+		}
+	}
+
+	httpRoute := inferpack.RenderHTTPRouteWithFailover(&route, failoverActive)
 	applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -112,6 +141,9 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	route.Status.Phase = v1.ModelRouteReady
 	route.Status.Message = ""
+	if failoverActive {
+		route.Status.Message = failoverReason
+	}
 	reason := "HTTPRouteSynced"
 	msg := "Gateway HTTPRoute synchronized"
 	if !applied {
@@ -126,6 +158,66 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, r.Status().Update(ctx, &route)
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *ModelRouteReconciler) evaluateAutoFailover(ctx context.Context, route *v1.ModelRoute) (bool, string, error) {
+	if route.Spec.FallbackServiceRef == nil || route.Spec.FallbackServiceRef.Name == "" {
+		return false, "", nil
+	}
+	if route.Spec.AutoFailover != nil && !*route.Spec.AutoFailover {
+		return false, "", nil
+	}
+
+	var observedPrimary int
+	var healthyPrimary int
+	var unhealthyReasons []string
+	for _, b := range route.Spec.Backends {
+		if b.Weight == 0 {
+			continue
+		}
+		ns := defaultNamespace(b.ServiceRef.Namespace, route.Namespace)
+		var svc v1.InferenceService
+		err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: b.ServiceRef.Name}, &svc)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, "", err
+		}
+		observedPrimary++
+		if isServiceHealthyForTraffic(&svc) {
+			healthyPrimary++
+		} else {
+			unhealthyReasons = append(unhealthyReasons, fmt.Sprintf("%s/%s=%s", ns, svc.Name, svc.Status.Phase))
+		}
+	}
+	if observedPrimary == 0 || healthyPrimary > 0 {
+		return false, "", nil
+	}
+
+	fbNS := defaultNamespace(route.Spec.FallbackServiceRef.Namespace, route.Namespace)
+	var fbSvc v1.InferenceService
+	if err := r.Get(ctx, types.NamespacedName{Namespace: fbNS, Name: route.Spec.FallbackServiceRef.Name}, &fbSvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, "", nil
+		}
+		return false, "", err
+	}
+	if !isServiceHealthyForTraffic(&fbSvc) {
+		return false, "", nil
+	}
+	return true, fmt.Sprintf("Shifted traffic to fallback %s/%s (primary backends unavailable: %v)",
+		fbNS, fbSvc.Name, unhealthyReasons), nil
+}
+
+func isServiceHealthyForTraffic(svc *v1.InferenceService) bool {
+	switch svc.Status.Phase {
+	case v1.ServicePhasePreempting, v1.ServicePhaseDegraded, v1.ServicePhaseStopped:
+		return false
+	case v1.ServicePhaseReady:
+		return true
+	}
+	return svc.Status.ReadyReplicas > 0
 }
 
 func (r *ModelRouteReconciler) validateCrossNamespaceBackends(ctx context.Context, route *v1.ModelRoute) error {
@@ -150,7 +242,6 @@ func (r *ModelRouteReconciler) validateCrossNamespaceBackends(ctx context.Contex
 			return authErr
 		}
 		if !allowed {
-			// Also accept standard Gateway API ReferenceGrant (HTTPRoute -> Service or InferencePool).
 			allowed, authErr = checkReferenceGrants(ctx, reader, route.Namespace, gatewayAPIGroup,
 				"HTTPRoute", "", "Service", refNS, ref.Name)
 			if authErr != nil {
@@ -284,6 +375,29 @@ func (r *ModelRouteReconciler) routesForReferenceGrant(ctx context.Context, obj 
 	return r.routesForIndex(ctx, modelRouteTargetNSIndex, obj.GetNamespace())
 }
 
+func serviceHealthForRoutePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+				return true
+			}
+			if !maps.Equal(e.ObjectNew.GetAnnotations(), e.ObjectOld.GetAnnotations()) {
+				return true
+			}
+			oldSvc, ok1 := e.ObjectOld.(*v1.InferenceService)
+			newSvc, ok2 := e.ObjectNew.(*v1.InferenceService)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldSvc.Status.Phase != newSvc.Status.Phase ||
+				oldSvc.Status.ReadyReplicas != newSvc.Status.ReadyReplicas
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
 func (r *ModelRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ensureFieldIndex(mgr, &v1.ModelRoute{}, modelRouteServiceIndex, indexModelRouteServices); err != nil {
 		return err
@@ -295,7 +409,7 @@ func (r *ModelRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.ModelRoute{}, builder.WithPredicates(specOrMetaChangedPredicate())).
 		Watches(&v1.InferenceService{},
 			handler.EnqueueRequestsFromMapFunc(r.routesForService),
-			builder.WithPredicates(specOrMetaChangedPredicate()))
+			builder.WithPredicates(serviceHealthForRoutePredicate()))
 	bldr = watchFirstInstalledGVK(mgr, bldr, referenceGrantObjectGVKs, r.routesForReferenceGrant)
 	return bldr.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
