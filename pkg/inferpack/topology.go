@@ -23,8 +23,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net"
-	"net/url"
 	"path"
 	"slices"
 	"strconv"
@@ -88,13 +86,27 @@ var (
 	// DefaultPropagateLabelPrefixes defines the default label prefixes copied from
 	// InferenceService metadata onto rendered workloads.
 	DefaultPropagateLabelPrefixes = []string{"workspace.scclabs.dev/", "kueue.x-k8s.io/"}
+	// DefaultPropagateAnnotationPrefixes defines the default annotation prefixes copied from
+	// InferenceService metadata onto rendered workload Pod templates.
+	DefaultPropagateAnnotationPrefixes = []string{"kueue.x-k8s.io/"}
+	// DefaultSpotTolerationKey is the default Spot node taint key tolerated by billingMode=Spot services.
+	DefaultSpotTolerationKey = "scclabs.dev/spot"
 )
 
-// RenderOptions configures optional cluster-detected parameters passed into pure
-// rendering functions (such as gang scheduling provider and propagated label prefixes).
+// RenderOptions configures optional cluster-detected and administrator-configured
+// parameters passed into pure rendering functions.
 type RenderOptions struct {
-	GangProvider           string
-	PropagateLabelPrefixes []string
+	GangProvider                string
+	PropagateLabelPrefixes      []string
+	PropagateAnnotationPrefixes []string
+	// TenantLabelKey optionally overrides the label key read by TenantCacheSalt
+	// (defaults to workspace.scclabs.dev/name, then falls back to svc.Namespace).
+	TenantLabelKey string
+	// SpotTolerationKey optionally overrides the taint key tolerated when billingMode=Spot.
+	SpotTolerationKey string
+	// DefaultRDMAMode selects the RDMA mode used when WorkerResources.RDMAMode is empty.
+	// Defaults to IB (secure by default: requests rdma/hca without enabling hostNetwork).
+	DefaultRDMAMode string
 }
 
 type multiNodeRole string
@@ -239,19 +251,78 @@ func RevisionHash(svc *v1.InferenceService) string {
 	return hex.EncodeToString(sum[:4])
 }
 
+// CanaryRevisionHash computes the revision tag for a Canary Deployment, incorporating
+// any CanaryEngineOverrides so canary rollouts carry a distinct revision from primary.
+func CanaryRevisionHash(svc *v1.InferenceService) string {
+	if svc.Spec.Rollout == nil || svc.Spec.Rollout.CanaryEngineOverrides == nil {
+		return RevisionHash(svc) + "-canary"
+	}
+	overrideSvc := applyCanaryOverrides(svc)
+	return RevisionHash(overrideSvc) + "-canary"
+}
+
+func applyCanaryOverrides(svc *v1.InferenceService) *v1.InferenceService {
+	if svc.Spec.Rollout == nil || svc.Spec.Rollout.CanaryEngineOverrides == nil {
+		return svc
+	}
+	ov := svc.Spec.Rollout.CanaryEngineOverrides
+	cp := svc.DeepCopy()
+	if strings.TrimSpace(ov.Image) != "" {
+		cp.Spec.Engine.Image = strings.TrimSpace(ov.Image)
+	}
+	if len(ov.Args) > 0 {
+		cp.Spec.Engine.Args = slices.Clone(ov.Args)
+	}
+	if len(ov.ExtraArgs) > 0 {
+		cp.Spec.Engine.ExtraArgs = slices.Clone(ov.ExtraArgs)
+	}
+	if strings.TrimSpace(ov.CheckpointSubPath) != "" {
+		cp.Spec.ModelRef.CheckpointSubPath = strings.TrimSpace(ov.CheckpointSubPath)
+	}
+	return cp
+}
+
 // ValidateInferenceService rejects unsafe paths, control characters, kubelet
 // substitution tokens in shell arguments, malformed utilization/ports, and invalid volumes.
 func ValidateInferenceService(svc *v1.InferenceService) error {
 	if err := validateEngineSpec(&svc.Spec.Engine); err != nil {
 		return err
 	}
-	if err := validateModelAndVolumes(&svc.Spec.ModelRef, svc.Spec.Volumes); err != nil {
+	if err := validateModelAndVolumes(svc.Namespace, &svc.Spec.ModelRef, svc.Spec.Volumes); err != nil {
+		return err
+	}
+	if err := validateCanaryOverrides(svc.Spec.Rollout); err != nil {
 		return err
 	}
 	if err := validateAvailabilityAndLifecycle(svc); err != nil {
 		return err
 	}
 	return validateAutoscalingAndRouter(svc)
+}
+
+func validateCanaryOverrides(rollout *v1.RolloutSpec) error {
+	if rollout == nil || rollout.CanaryEngineOverrides == nil {
+		return nil
+	}
+	ov := rollout.CanaryEngineOverrides
+	for i, arg := range ov.Args {
+		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
+			return fmt.Errorf(
+				"spec.rollout.canaryEngineOverrides.args[%d] contains forbidden control characters or $(...) substitution", i)
+		}
+	}
+	for i, arg := range ov.ExtraArgs {
+		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
+			return fmt.Errorf(
+				"spec.rollout.canaryEngineOverrides.extraArgs[%d] contains forbidden control characters or $(...) substitution", i)
+		}
+	}
+	if ov.CheckpointSubPath != "" {
+		if err := validateVolumeSubPath(ov.CheckpointSubPath); err != nil {
+			return fmt.Errorf("spec.rollout.canaryEngineOverrides.checkpointSubPath: %w", err)
+		}
+	}
+	return nil
 }
 
 func validateEngineSpec(eng *v1.InferEngineSpec) error {
@@ -274,8 +345,8 @@ func validateEngineSpec(eng *v1.InferEngineSpec) error {
 		return err
 	}
 	for i, c := range eng.Command {
-		if strings.ContainsAny(c, "\x00\r\n") {
-			return fmt.Errorf("spec.engine.command[%d] contains forbidden control characters", i)
+		if strings.ContainsAny(c, "\x00\r\n") || strings.Contains(c, "$(") {
+			return fmt.Errorf("spec.engine.command[%d] contains forbidden control characters or $(...) substitution", i)
 		}
 	}
 	for i, arg := range eng.Args {
@@ -291,7 +362,12 @@ func validateEngineSpec(eng *v1.InferEngineSpec) error {
 	return nil
 }
 
-func validateModelAndVolumes(ref *v1.ModelRef, volumes []v1.InferVolume) error {
+func validateModelAndVolumes(svcNamespace string, ref *v1.ModelRef, volumes []v1.InferVolume) error {
+	if ref.PVCName != "" && ref.Name == "" && ref.Namespace != "" && svcNamespace != "" && ref.Namespace != svcNamespace {
+		return fmt.Errorf(
+			"spec.modelRef.namespace %q cannot differ from InferenceService namespace %q when using direct pvcName",
+			ref.Namespace, svcNamespace)
+	}
 	if ref.MountPath != "" {
 		if err := validateContainerMountPath(ref.MountPath); err != nil {
 			return fmt.Errorf("spec.modelRef.mountPath: %w", err)
@@ -426,10 +502,13 @@ func validateStorageURI(uri string) error {
 	if strings.ContainsAny(trimmed, "\x00\r\n \t'\"`$;|&<>") {
 		return fmt.Errorf("contains forbidden characters")
 	}
-	for _, prefix := range []string{"s3://", "gs://", "hf://", "oci://", "http://", "https://"} {
+	for _, prefix := range []string{"s3://", "gs://", "hf://", "oci://"} {
 		if strings.HasPrefix(trimmed, prefix) && len(trimmed) > len(prefix) {
 			return nil
 		}
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return ValidateHTTPURLNoSSRF(trimmed)
 	}
 	return fmt.Errorf("must use a supported scheme (s3://, gs://, hf://, oci://, http://, https://), got %q", uri)
 }
@@ -444,29 +523,10 @@ func validateAutoscalingSecurity(as *v1.AutoscalingSpec, fieldPath string) error
 	return nil
 }
 
-// ValidatePrometheusAddress rejects SSRF-prone URLs (non-HTTP(S), loopback,
-// unspecified, and link-local/cloud metadata addresses).
+// ValidatePrometheusAddress rejects SSRF-prone URLs (non-HTTP(S), embedded credentials,
+// loopback, unspecified, and link-local/cloud metadata addresses).
 func ValidatePrometheusAddress(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("scheme must be http or https, got %q", u.Scheme)
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" {
-		return fmt.Errorf("host must not be empty")
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return fmt.Errorf("loopback host %q is forbidden", host)
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return fmt.Errorf("non-routable or metadata IP %q is forbidden", host)
-		}
-	}
-	return nil
+	return ValidateHTTPURLNoSSRF(raw)
 }
 
 func validateVolumeSubPath(subPath string) error {
@@ -675,8 +735,9 @@ func RenderDeploymentsWithOptions(
 		out := []*appsv1.Deployment{primary}
 		if IsCanaryActive(svc) {
 			canaryReplicas := max((replicas*svc.Spec.Rollout.CanaryWeight+99)/100, 1)
-			out = append(out, renderSingleDeployment(svc, svc.Name+"-canary", roleCanary, canaryReplicas, tp, pp,
-				svc.Spec.Topology.ResourcesPerWorker, mount, false, opts))
+			canarySvc := applyCanaryOverrides(svc)
+			out = append(out, renderSingleDeployment(canarySvc, svc.Name+"-canary", roleCanary, canaryReplicas, tp, pp,
+				canarySvc.Spec.Topology.ResourcesPerWorker, mount, false, opts))
 		}
 		return out
 	}
@@ -999,7 +1060,12 @@ func buildWorkerPodTemplate(
 	useRDMA := res.RDMAHCA > 0 || (forceRDMA && res.GPUs >= 8)
 	rdmaMode := res.RDMAMode
 	if rdmaMode == "" {
-		rdmaMode = v1.RDMAModeHostNetwork
+		rdmaMode = opts.DefaultRDMAMode
+	}
+	if rdmaMode == "" {
+		// Default to IB (requests rdma/hca extended resource without escalating to hostNetwork).
+		// Cluster-scoped InstanceType flavors that explicitly declare HostNetwork still honor it.
+		rdmaMode = v1.RDMAModeIB
 	}
 	if useRDMA {
 		rdmaCount := max(res.RDMAHCA, 1)
@@ -1091,7 +1157,7 @@ func buildWorkerPodTemplate(
 		ports = append(ports, corev1.ContainerPort{Name: ep.Name, ContainerPort: ep.Port, Protocol: proto})
 	}
 
-	env := buildEngineEnv(svc, role, mountPath, servingPort, useRDMA)
+	env := buildEngineEnvWithOptions(svc, role, mountPath, servingPort, useRDMA, opts)
 
 	readiness, startup, liveness := engineHTTPProbes(svc)
 	engineContainer := corev1.Container{
@@ -1135,9 +1201,9 @@ func buildWorkerPodTemplate(
 		podSpec.HostNetwork = true
 		podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	}
-	applySchedulingSpec(svc, res, role, &podSpec)
+	applySchedulingSpecWithOptions(svc, res, role, &podSpec, opts)
 
-	annotations := propagatedAnnotations(svc)
+	annotations := propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes)
 	if useRDMA && rdmaMode == v1.RDMAModeMultus {
 		annotations = mergeRDMAAnnotations(annotations, res.RDMAAnnotations)
 	}
@@ -1210,19 +1276,21 @@ func buildExtraVolume(ev v1.InferVolume) (corev1.Volume, corev1.VolumeMount) {
 	return vol, vm
 }
 
-func buildEngineEnv(
+func buildEngineEnvWithOptions(
 	svc *v1.InferenceService,
 	role, mountPath string,
 	servingPort int32,
 	useRDMA bool,
+	opts RenderOptions,
 ) []corev1.EnvVar {
 	userNames := make(map[string]struct{}, len(svc.Spec.Engine.Env))
-	env := make([]corev1.EnvVar, 0, len(svc.Spec.Engine.Env)+9)
+	env := make([]corev1.EnvVar, 0, len(svc.Spec.Engine.Env)+10)
 	for _, ev := range svc.Spec.Engine.Env {
 		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && ev.Name == "VLLM_CACHE_SALT" {
 			continue
 		}
-		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == "INFERPILOT_KV_TRANSFER_BACKEND" {
+		if svc.Spec.Topology.KVTransferBackend != "" &&
+			(ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" || ev.Name == "INFERPILOT_KV_TRANSFER_BACKEND") {
 			continue
 		}
 		userNames[ev.Name] = struct{}{}
@@ -1250,13 +1318,20 @@ func buildEngineEnv(
 	}
 
 	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt {
-		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: TenantCacheSalt(svc)})
+		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: TenantCacheSaltWithKey(svc, opts.TenantLabelKey)})
 	}
 	if svc.Spec.Topology.KVTransferBackend != "" {
-		env = append(env, corev1.EnvVar{
-			Name:  "INFERPILOT_KV_TRANSFER_BACKEND",
-			Value: svc.Spec.Topology.KVTransferBackend,
-		})
+		env = append(env,
+			corev1.EnvVar{
+				Name:  "INFERSVC_KV_TRANSFER_BACKEND",
+				Value: svc.Spec.Topology.KVTransferBackend,
+			},
+			// Legacy compatibility alias retained across transition releases.
+			corev1.EnvVar{
+				Name:  "INFERPILOT_KV_TRANSFER_BACKEND",
+				Value: svc.Spec.Topology.KVTransferBackend,
+			},
+		)
 	}
 	return env
 }
@@ -1314,20 +1389,35 @@ func workloadLabelsWithOptions(svc *v1.InferenceService, role, rev string, prefi
 
 // TenantCacheSalt derives a per-tenant Prefix Cache hash salt to isolate KV reuse.
 func TenantCacheSalt(svc *v1.InferenceService) string {
-	if tenant := svc.Labels[v1.LabelWorkspaceName]; tenant != "" {
+	return TenantCacheSaltWithKey(svc, v1.LabelWorkspaceName)
+}
+
+// TenantCacheSaltWithKey derives a per-tenant Prefix Cache salt from labelKey,
+// falling back to svc.Namespace so decoupled clusters require no private tenant labels.
+func TenantCacheSaltWithKey(svc *v1.InferenceService, labelKey string) string {
+	if labelKey == "" {
+		labelKey = v1.LabelWorkspaceName
+	}
+	if tenant := svc.Labels[labelKey]; tenant != "" {
 		return tenant
 	}
 	return svc.Namespace
 }
 
-func propagatedAnnotations(svc *v1.InferenceService) map[string]string {
+func propagatedAnnotationsWithOptions(svc *v1.InferenceService, prefixes []string) map[string]string {
+	if len(prefixes) == 0 {
+		prefixes = DefaultPropagateAnnotationPrefixes
+	}
 	var out map[string]string
 	for k, v := range svc.Annotations {
-		if strings.HasPrefix(k, "kueue.x-k8s.io/") {
-			if out == nil {
-				out = map[string]string{}
+		for _, p := range prefixes {
+			if p != "" && strings.HasPrefix(k, p) {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[k] = v
+				break
 			}
-			out[k] = v
 		}
 	}
 	return out
@@ -1419,9 +1509,15 @@ func buildModelFetcherInitContainer(svc *v1.InferenceService, mountPath string) 
 	}
 }
 
-func applySchedulingSpec(svc *v1.InferenceService, res v1.WorkerResources, role string, podSpec *corev1.PodSpec) {
+func applySchedulingSpecWithOptions(
+	svc *v1.InferenceService,
+	res v1.WorkerResources,
+	role string,
+	podSpec *corev1.PodSpec,
+	opts RenderOptions,
+) {
 	podSpec.NodeSelector = SchedulingSelector(svc, res)
-	podSpec.Tolerations = buildEffectiveTolerations(svc)
+	podSpec.Tolerations = buildEffectiveTolerationsWithOptions(svc, opts.SpotTolerationKey)
 	if svc.Spec.Scheduling.Affinity != nil {
 		podSpec.Affinity = svc.Spec.Scheduling.Affinity.DeepCopy()
 	}
@@ -1435,12 +1531,15 @@ func applySchedulingSpec(svc *v1.InferenceService, res v1.WorkerResources, role 
 	}
 }
 
-func buildEffectiveTolerations(svc *v1.InferenceService) []corev1.Toleration {
+func buildEffectiveTolerationsWithOptions(svc *v1.InferenceService, spotKey string) []corev1.Toleration {
 	out := make([]corev1.Toleration, 0, len(svc.Spec.Scheduling.Tolerations)+1)
 	out = append(out, svc.Spec.Scheduling.Tolerations...)
 	if svc.Spec.BillingMode == v1.BillingModeSpot {
+		if strings.TrimSpace(spotKey) == "" {
+			spotKey = DefaultSpotTolerationKey
+		}
 		spotTol := corev1.Toleration{
-			Key:      "scclabs.dev/spot",
+			Key:      spotKey,
 			Operator: corev1.TolerationOpEqual,
 			Value:    "true",
 			Effect:   corev1.TaintEffectNoSchedule,

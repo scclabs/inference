@@ -1,5 +1,5 @@
 # Build the manager binary
-ARG BASE_IMAGE=golang:1.26
+ARG BASE_IMAGE=golang:1.27
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH

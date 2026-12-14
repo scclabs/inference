@@ -17,6 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -26,9 +29,28 @@ import (
 const (
 	labelNamespace = "namespace"
 	labelName      = "name"
+	labelEngine    = "engine"
 )
 
+type serviceMetricKey struct {
+	namespace string
+	name      string
+}
+
+type aggregatedPhaseKey struct {
+	namespace string
+	poolMode  string
+	engine    string
+	phase     v1.ServicePhase
+}
+
 var (
+	perServiceMetricsEnabled atomic.Bool
+
+	aggMu            sync.Mutex
+	servicePrevPhase = map[serviceMetricKey]aggregatedPhaseKey{}
+	phaseCounts      = map[aggregatedPhaseKey]float64{}
+
 	allPhases = []v1.ServicePhase{
 		v1.ServicePhaseWarmingCache,
 		v1.ServicePhaseStarting,
@@ -40,13 +62,24 @@ var (
 		v1.ServicePhaseScaledToZero,
 	}
 
-	// ServicePhase tracks the current phase of each InferenceService (1 for active phase, 0 otherwise).
+	// ServicesByPhase tracks low-cardinality aggregated service counts by namespace, pool mode, engine, and phase.
+	// Safe at 100,000+ InferenceService scale without per-service Prometheus cardinality explosion.
+	ServicesByPhase = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "infersvc_services_by_phase",
+			Help: "Aggregated count of InferenceServices grouped by namespace, pool_mode, engine, and phase.",
+		},
+		[]string{labelNamespace, "pool_mode", labelEngine, "phase"},
+	)
+
+	// ServicePhase tracks the current phase of each InferenceService (1 for active phase, 0 otherwise)
+	// when per-service metrics are enabled.
 	ServicePhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "infersvc_service_phase",
 			Help: "Current phase of each InferenceService (1 for current phase, 0 otherwise).",
 		},
-		[]string{labelNamespace, labelName, "pool_mode", "engine", "phase"},
+		[]string{labelNamespace, labelName, "pool_mode", labelEngine, "phase"},
 	)
 
 	// ServiceReadyReplicas reports the observed ready replica count for an InferenceService.
@@ -83,7 +116,7 @@ var (
 			Help:    "Duration in seconds from InferenceService creation to first Ready state.",
 			Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1200, 1800},
 		},
-		[]string{labelNamespace, "engine", "topology"},
+		[]string{labelNamespace, labelEngine, "topology"},
 	)
 
 	// ReconcileErrors counts controller reconcile errors categorized by controller and reason.
@@ -115,7 +148,9 @@ var (
 )
 
 func init() {
+	perServiceMetricsEnabled.Store(true)
 	ctrlmetrics.Registry.MustRegister(
+		ServicesByPhase,
 		ServicePhase,
 		ServiceReadyReplicas,
 		ServiceDesiredReplicas,
@@ -127,6 +162,12 @@ func init() {
 	)
 }
 
+// SetPerServiceMetricsEnabled controls whether high-cardinality per-service gauges
+// are emitted alongside low-cardinality aggregated infersvc_services_by_phase gauges.
+func SetPerServiceMetricsEnabled(enabled bool) {
+	perServiceMetricsEnabled.Store(enabled)
+}
+
 // ObserveServiceStatus updates Prometheus gauges for an InferenceService.
 func ObserveServiceStatus(svc *v1.InferenceService) {
 	engine := string(svc.Spec.Engine.Type)
@@ -136,6 +177,12 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	poolMode := string(svc.Spec.PoolMode)
 	if poolMode == "" {
 		poolMode = string(v1.PoolModeDedicatedTenant)
+	}
+
+	updateAggregatedPhase(svc.Namespace, svc.Name, poolMode, engine, svc.Status.Phase)
+
+	if !perServiceMetricsEnabled.Load() {
+		return
 	}
 	for _, p := range allPhases {
 		val := float64(0)
@@ -149,9 +196,45 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	ServiceActiveLoRAs.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.ActiveLoRABindings))
 }
 
-// DeleteServiceMetrics removes all per-service Prometheus time series when an
-// InferenceService is deleted so long-running operators never leak cardinality.
+func updateAggregatedPhase(namespace, name, poolMode, engine string, phase v1.ServicePhase) {
+	sk := serviceMetricKey{namespace: namespace, name: name}
+	next := aggregatedPhaseKey{namespace: namespace, poolMode: poolMode, engine: engine, phase: phase}
+
+	aggMu.Lock()
+	defer aggMu.Unlock()
+
+	if prev, ok := servicePrevPhase[sk]; ok {
+		if prev == next {
+			return
+		}
+		decrementAggregatedLocked(prev)
+	}
+	servicePrevPhase[sk] = next
+	phaseCounts[next]++
+	ServicesByPhase.WithLabelValues(next.namespace, next.poolMode, next.engine, string(next.phase)).Set(phaseCounts[next])
+}
+
+func decrementAggregatedLocked(prev aggregatedPhaseKey) {
+	if c := phaseCounts[prev]; c <= 1 {
+		delete(phaseCounts, prev)
+		ServicesByPhase.DeleteLabelValues(prev.namespace, prev.poolMode, prev.engine, string(prev.phase))
+	} else {
+		phaseCounts[prev] = c - 1
+		ServicesByPhase.WithLabelValues(prev.namespace, prev.poolMode, prev.engine, string(prev.phase)).Set(c - 1)
+	}
+}
+
+// DeleteServiceMetrics removes all Prometheus time series when an InferenceService
+// is deleted so long-running operators never leak cardinality.
 func DeleteServiceMetrics(namespace, name string) {
+	sk := serviceMetricKey{namespace: namespace, name: name}
+	aggMu.Lock()
+	if prev, ok := servicePrevPhase[sk]; ok {
+		delete(servicePrevPhase, sk)
+		decrementAggregatedLocked(prev)
+	}
+	aggMu.Unlock()
+
 	match := prometheus.Labels{labelNamespace: namespace, labelName: name}
 	ServicePhase.DeletePartialMatch(match)
 	ServiceReadyReplicas.DeleteLabelValues(namespace, name)

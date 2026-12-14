@@ -1,0 +1,59 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package workspace implements the optional Workspace (workspace.scclabs.dev/v1alpha1)
+// cluster-scoped InstanceType flavor resolver.
+package workspace
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/scclabs/infersvc/pkg/inferpack"
+)
+
+// FlavorResolver reads cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceTypes
+// in read-only fashion without mutating user InferenceService specs.
+type FlavorResolver struct {
+	Reader client.Reader
+}
+
+// ResolveFlavor implements ports.FlavorResolver.
+func (r *FlavorResolver) ResolveFlavor(ctx context.Context, name string) (inferpack.InstanceTypeShape, string, error) {
+	ref := strings.TrimSpace(name)
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(inferpack.InstanceTypeGVK)
+	err := r.Reader.Get(ctx, types.NamespacedName{Name: ref}, obj)
+	if meta.IsNoMatchError(err) {
+		return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
+			"InstanceType API (%s/%s) is not installed; install the workspace operator or clear spec.instanceTypeRef for %s",
+			inferpack.InstanceTypeGVK.Group, inferpack.InstanceTypeGVK.Version, ref)
+	}
+	if err != nil {
+		return inferpack.InstanceTypeShape{}, "", fmt.Errorf("read InstanceType %s: %w", ref, err)
+	}
+	shape, err := inferpack.ParseInstanceType(obj)
+	if err != nil {
+		return inferpack.InstanceTypeShape{}, "", err
+	}
+	return shape, obj.GetResourceVersion(), nil
+}

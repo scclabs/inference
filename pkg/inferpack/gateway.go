@@ -64,15 +64,31 @@ func ValidateModelRoute(route *v1.ModelRoute) error {
 	return nil
 }
 
+// HTTPRouteOptions configures dynamic port resolution and automatic failover for RenderHTTPRouteWithOptions.
+type HTTPRouteOptions struct {
+	FailoverActive bool
+	// BackendPorts maps "<namespace>/<serviceName>" to the target InferenceService's EffectiveServingPort.
+	// Unspecified entries fall back to DefaultServingPort (8000).
+	BackendPorts map[string]int32
+	// FallbackPort optionally overrides the fallback backend port when FallbackServiceRef is set.
+	FallbackPort int32
+}
+
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute unstructured object.
 func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
-	return RenderHTTPRouteWithFailover(route, false)
+	return RenderHTTPRouteWithOptions(route, HTTPRouteOptions{})
 }
 
 // RenderHTTPRouteWithFailover compiles a ModelRoute into a Gateway API v1 HTTPRoute.
 // When failoverActive is true and FallbackServiceRef is configured, primary backends
 // are drained to weight 0 and 100% of traffic is shifted to the fallback service.
 func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *unstructured.Unstructured {
+	return RenderHTTPRouteWithOptions(route, HTTPRouteOptions{FailoverActive: failoverActive})
+}
+
+// RenderHTTPRouteWithOptions compiles a ModelRoute into a Gateway API v1 HTTPRoute with
+// resolved per-backend ports, zero-leak fallback weights, and visibility annotations.
+func RenderHTTPRouteWithOptions(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
 	gwName := "infersvc-ai-gateway"
 	gwNS := route.Namespace
 	if route.Spec.GatewayRef != nil && route.Spec.GatewayRef.Name != "" {
@@ -83,7 +99,7 @@ func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *uns
 	}
 
 	hasFallback := route.Spec.FallbackServiceRef != nil && route.Spec.FallbackServiceRef.Name != ""
-	effectiveFailover := failoverActive && hasFallback
+	effectiveFailover := opts.FailoverActive && hasFallback
 
 	backendRefs := make([]any, 0, len(route.Spec.Backends)+1)
 	for _, b := range route.Spec.Backends {
@@ -95,7 +111,8 @@ func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *uns
 		if effectiveFailover {
 			weight = 0
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, weight))
+		port := resolveRoutePort(opts.BackendPorts, ns, b.ServiceRef.Name, DefaultServingPort)
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, weight, port))
 	}
 	if hasFallback {
 		fb := route.Spec.FallbackServiceRef
@@ -107,11 +124,17 @@ func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *uns
 		if fbKind == "" {
 			fbKind = v1.RouteBackendInferencePool
 		}
-		fbWeight := int32(1)
+		// Keep fallback at weight 0 during normal operation so zero traffic leaks to
+		// the backup pool until failover is activated (Gateway API v1 supports weight 0).
+		fbWeight := int32(0)
 		if effectiveFailover {
 			fbWeight = 100
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight))
+		fbPort := opts.FallbackPort
+		if fbPort <= 0 {
+			fbPort = resolveRoutePort(opts.BackendPorts, ns, fb.Name, DefaultServingPort)
+		}
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight, fbPort))
 	}
 
 	rule := map[string]any{
@@ -184,7 +207,7 @@ func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *uns
 		specMap["hostnames"] = hosts
 	}
 
-	return newNamespacedUnstructured(
+	hr := newNamespacedUnstructured(
 		"gateway.networking.k8s.io/v1",
 		"HTTPRoute",
 		HTTPRouteName(route.Name),
@@ -195,14 +218,30 @@ func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *uns
 		},
 		specMap,
 	)
+	if route.Spec.Visibility != "" {
+		hr.SetAnnotations(map[string]string{
+			v1.AnnotationVisibility: string(route.Spec.Visibility),
+		})
+	}
+	return hr
 }
 
-func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, weight int32) map[string]any {
+func resolveRoutePort(ports map[string]int32, ns, name string, fallback int32) int32 {
+	if p := ports[ns+"/"+name]; p > 0 {
+		return p
+	}
+	return fallback
+}
+
+func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, weight, port int32) map[string]any {
+	if port <= 0 {
+		port = DefaultServingPort
+	}
 	if kind == v1.RouteBackendService {
 		return map[string]any{
 			fieldName:      svcName,
 			fieldNamespace: ns,
-			fieldPort:      int64(DefaultServingPort),
+			fieldPort:      int64(port),
 			"weight":       int64(weight),
 		}
 	}
@@ -211,7 +250,7 @@ func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, wei
 		fieldKind:      "InferencePool",
 		fieldName:      InferencePoolName(svcName),
 		fieldNamespace: ns,
-		fieldPort:      int64(DefaultServingPort),
+		fieldPort:      int64(port),
 		"weight":       int64(weight),
 	}
 }

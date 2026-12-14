@@ -19,14 +19,25 @@ package rollout
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+)
+
+const (
+	// DefaultMaxBroadcastConcurrency caps concurrent per-Pod rollout HTTP requests
+	// so large rollout pools do not exhaust file descriptors or goroutines.
+	DefaultMaxBroadcastConcurrency = 32
+	maxResponseBodyBytes           = 64 << 10
 )
 
 // SyncRequest describes one synchronized weight update barrier across all Ready
@@ -62,23 +73,85 @@ func (NoopCoordinator) FlushCache(context.Context, SyncRequest) error  { return 
 
 // HTTPCoordinator broadcasts vLLM/SGLang control calls (/sleep, /update_weights,
 // /reset_prefix_cache, /wake_up) concurrently to every Ready Pod endpoint in the
-// rollout pool so multi-replica pools synchronize atomically. Redirects are disabled
-// to prevent SSRF redirection attacks and each step uses a bounded timeout.
+// rollout pool with pooled keep-alive HTTP connections, bounded concurrency, optional
+// TLS/mTLS + bearer token authentication, and SSRF redirect blocking.
 type HTTPCoordinator struct {
-	Client      *http.Client
-	BearerToken string
+	Client          *http.Client
+	BearerToken     string
+	BearerTokenFile string
+	TLSCAFile       string
+	TLSClientCert   string
+	TLSClientKey    string
+	MaxConcurrency  int
+
+	clientOnce    sync.Once
+	defaultClient *http.Client
 }
 
 func (c *HTTPCoordinator) httpClient() *http.Client {
 	if c.Client != nil {
 		return c.Client
 	}
-	return &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	c.clientOnce.Do(func() {
+		transport := &http.Transport{
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		}
+		if tlsCfg, err := c.buildTLSConfig(); err == nil && tlsCfg != nil {
+			transport.TLSClientConfig = tlsCfg
+		}
+		c.defaultClient = &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return c.defaultClient
+}
+
+func (c *HTTPCoordinator) buildTLSConfig() (*tls.Config, error) {
+	if c.TLSCAFile == "" && c.TLSClientCert == "" {
+		return nil, nil
 	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.TLSCAFile != "" {
+		pemBytes, err := os.ReadFile(c.TLSCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read rollout TLS CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("parse rollout TLS CA file %s", c.TLSCAFile)
+		}
+		cfg.RootCAs = pool
+	}
+	if c.TLSClientCert != "" && c.TLSClientKey != "" {
+		cert, err := tls.LoadX509KeyPair(c.TLSClientCert, c.TLSClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("load rollout mTLS client keypair: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	return cfg, nil
+}
+
+func (c *HTTPCoordinator) resolveBearerToken() string {
+	if c.BearerToken != "" {
+		return c.BearerToken
+	}
+	if c.BearerTokenFile == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(c.BearerTokenFile)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func (c *HTTPCoordinator) Drain(ctx context.Context, req SyncRequest) error {
@@ -147,6 +220,12 @@ func (c *HTTPCoordinator) broadcastJSON(ctx context.Context, endpoints []string,
 	if err != nil {
 		return err
 	}
+	limit := c.MaxConcurrency
+	if limit <= 0 {
+		limit = DefaultMaxBroadcastConcurrency
+	}
+	sem := make(chan struct{}, limit)
+	token := c.resolveBearerToken()
 	errs := make([]string, len(endpoints))
 	var wg sync.WaitGroup
 	for i, ep := range endpoints {
@@ -155,9 +234,11 @@ func (c *HTTPCoordinator) broadcastJSON(ctx context.Context, endpoints []string,
 			continue
 		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(idx int, target string) {
 			defer wg.Done()
-			if callErr := c.postRaw(ctx, target+path, raw); callErr != nil {
+			defer func() { <-sem }()
+			if callErr := c.postRaw(ctx, target+path, raw, token); callErr != nil {
 				errs[idx] = callErr.Error()
 			}
 		}(i, ep)
@@ -177,20 +258,23 @@ func (c *HTTPCoordinator) broadcastJSON(ctx context.Context, endpoints []string,
 	return nil
 }
 
-func (c *HTTPCoordinator) postRaw(ctx context.Context, url string, raw []byte) error {
+func (c *HTTPCoordinator) postRaw(ctx context.Context, url string, raw []byte, token string) error {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if c.BearerToken != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.BearerToken)
+	if token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", url, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("POST %s returned HTTP %d", url, resp.StatusCode)
 	}

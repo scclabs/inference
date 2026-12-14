@@ -152,8 +152,18 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
 		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
 	}
-	if !disagg[0].Spec.Template.Spec.HostNetwork {
-		t.Error("expected HostNetwork enabled on RDMA prefill deployment")
+	// Secure by default (SEC-01): undeclared RDMAMode uses IB (requests rdma/hca without hostNetwork).
+	if disagg[0].Spec.Template.Spec.HostNetwork {
+		t.Error("expected HostNetwork disabled by default for undeclared RDMAMode (IB default)")
+	}
+	if _, hasRDMA := disagg[0].Spec.Template.Spec.Containers[0].Resources.Requests["rdma/hca"]; !hasRDMA {
+		t.Error("expected rdma/hca resource request on RDMA prefill deployment")
+	}
+	// Explicit HostNetwork mode enables host networking when requested.
+	svc.Spec.Topology.PrefillPool.ResourcesPerWorker.RDMAMode = v1.RDMAModeHostNetwork
+	disaggHostNet := RenderDeployments(svc, ModelMountSpec{})
+	if !disaggHostNet[0].Spec.Template.Spec.HostNetwork {
+		t.Error("expected HostNetwork enabled when RDMAMode=HostNetwork is explicitly set")
 	}
 }
 

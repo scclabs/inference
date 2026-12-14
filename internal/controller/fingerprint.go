@@ -17,24 +17,48 @@ limitations under the License.
 package controller
 
 import (
-	"crypto/sha256"
+	"container/list"
 	"encoding/hex"
+	"hash/fnv"
+	"slices"
 	"strconv"
 	"sync"
 
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// FingerprintCache memoizes the last applied desired-state fingerprint per object UID
-// so steady-state reconciles (triggered by status/pod events) skip redundant APIServer writes.
-type FingerprintCache struct {
-	mu      sync.RWMutex
-	entries map[types.UID]string
+const defaultFingerprintCacheCapacity = 100_000
+
+type fpEntry struct {
+	uid         types.UID
+	fingerprint string
 }
 
-// NewFingerprintCache constructs an empty FingerprintCache.
+// FingerprintCache memoizes the last applied desired-state fingerprint per object UID
+// in a bounded LRU cache so steady-state reconciles (triggered by status/pod events)
+// skip redundant compilation and APIServer writes with O(1) memory overhead.
+type FingerprintCache struct {
+	mu       sync.Mutex
+	capacity int
+	entries  map[types.UID]*list.Element
+	order    *list.List
+}
+
+// NewFingerprintCache constructs a bounded FingerprintCache with default capacity (100,000).
 func NewFingerprintCache() *FingerprintCache {
-	return &FingerprintCache{entries: make(map[types.UID]string)}
+	return NewFingerprintCacheWithCapacity(defaultFingerprintCacheCapacity)
+}
+
+// NewFingerprintCacheWithCapacity constructs a bounded FingerprintCache with max capacity.
+func NewFingerprintCacheWithCapacity(capacity int) *FingerprintCache {
+	if capacity <= 0 {
+		capacity = defaultFingerprintCacheCapacity
+	}
+	return &FingerprintCache{
+		capacity: capacity,
+		entries:  make(map[types.UID]*list.Element),
+		order:    list.New(),
+	}
 }
 
 // Matches reports whether uid was already applied with fingerprint.
@@ -42,10 +66,17 @@ func (f *FingerprintCache) Matches(uid types.UID, fingerprint string) bool {
 	if f == nil || uid == "" || fingerprint == "" {
 		return false
 	}
-	f.mu.RLock()
-	got, ok := f.entries[uid]
-	f.mu.RUnlock()
-	return ok && got == fingerprint
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	elem, ok := f.entries[uid]
+	if !ok {
+		return false
+	}
+	if elem.Value.(*fpEntry).fingerprint != fingerprint {
+		return false
+	}
+	f.order.MoveToFront(elem)
+	return true
 }
 
 // Set records fingerprint as successfully applied for uid.
@@ -54,8 +85,20 @@ func (f *FingerprintCache) Set(uid types.UID, fingerprint string) {
 		return
 	}
 	f.mu.Lock()
-	f.entries[uid] = fingerprint
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	if elem, ok := f.entries[uid]; ok {
+		elem.Value.(*fpEntry).fingerprint = fingerprint
+		f.order.MoveToFront(elem)
+		return
+	}
+	if f.order.Len() >= f.capacity {
+		if oldest := f.order.Back(); oldest != nil {
+			f.order.Remove(oldest)
+			delete(f.entries, oldest.Value.(*fpEntry).uid)
+		}
+	}
+	elem := f.order.PushFront(&fpEntry{uid: uid, fingerprint: fingerprint})
+	f.entries[uid] = elem
 }
 
 // Invalidate drops the cached fingerprint for uid (on error, deletion, or owned object drift).
@@ -64,11 +107,26 @@ func (f *FingerprintCache) Invalidate(uid types.UID) {
 		return
 	}
 	f.mu.Lock()
-	delete(f.entries, uid)
+	if elem, ok := f.entries[uid]; ok {
+		f.order.Remove(elem)
+		delete(f.entries, uid)
+	}
 	f.mu.Unlock()
 }
 
-// computeDesiredFingerprint hashes all inputs that affect rendered child resources.
+// Len returns the current number of cached UID fingerprints.
+func (f *FingerprintCache) Len() int {
+	if f == nil {
+		return 0
+	}
+	f.mu.Lock()
+	n := len(f.entries)
+	f.mu.Unlock()
+	return n
+}
+
+// computeDesiredFingerprint hashes all core inputs that affect rendered child resources
+// using zero-allocation FNV-1a 128-bit hashing.
 func computeDesiredFingerprint(
 	generation int64,
 	modelPVC, modelSubPath, modelDigest string,
@@ -77,26 +135,102 @@ func computeDesiredFingerprint(
 	cronMin, cronMax int32,
 	eppMode string,
 ) string {
-	h := sha256.New()
+	return computeFullServiceFingerprint(serviceFingerprintInput{
+		Generation:     generation,
+		ModelPVC:       modelPVC,
+		ModelSubPath:   modelSubPath,
+		ModelDigest:    modelDigest,
+		InstanceType:   instanceType,
+		CanaryReady:    canaryReady,
+		CronMin:        cronMin,
+		CronMax:        cronMax,
+		EPPMode:        eppMode,
+		IncludeOutputs: true,
+	})
+}
+
+type serviceFingerprintInput struct {
+	Generation      int64
+	Labels          map[string]string
+	Annotations     map[string]string
+	ModelPVC        string
+	ModelSubPath    string
+	ModelMountPath  string
+	ModelDigest     string
+	InstanceType    string
+	InstanceTypeRV  string
+	CanaryReady     int32
+	CronMin         int32
+	CronMax         int32
+	EPPMode         string
+	SharedEPP       string
+	GangProvider    string
+	AutoStopped     bool
+	IncludeOutputs  bool
+	CacheReady      bool
+	DefaultPromAddr string
+}
+
+func computeFullServiceFingerprint(in serviceFingerprintInput) string {
+	h := fnv.New128a()
 	var buf [32]byte
-	_, _ = h.Write(strconv.AppendInt(buf[:0], generation, 10))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(modelPVC))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(modelSubPath))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(modelDigest))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(instanceType))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write(strconv.AppendInt(buf[:0], int64(canaryReady), 10))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write(strconv.AppendInt(buf[:0], int64(cronMin), 10))
-	_, _ = h.Write([]byte{':'})
-	_, _ = h.Write(strconv.AppendInt(buf[:0], int64(cronMax), 10))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(eppMode))
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return hex.EncodeToString(sum[:8])
+	writeSep := func() { _, _ = h.Write([]byte{'|'}) }
+	writeStr := func(s string) {
+		_, _ = h.Write([]byte(s))
+		writeSep()
+	}
+	writeInt := func(v int64) {
+		_, _ = h.Write(strconv.AppendInt(buf[:0], v, 10))
+		writeSep()
+	}
+	writeBool := func(b bool) {
+		if b {
+			_, _ = h.Write([]byte{'1'})
+		} else {
+			_, _ = h.Write([]byte{'0'})
+		}
+		writeSep()
+	}
+
+	writeInt(in.Generation)
+	writeStr(in.ModelPVC)
+	writeStr(in.ModelSubPath)
+	writeStr(in.ModelMountPath)
+	writeStr(in.ModelDigest)
+	writeStr(in.InstanceType)
+	writeStr(in.InstanceTypeRV)
+	writeInt(int64(in.CanaryReady))
+	writeInt(int64(in.CronMin))
+	writeInt(int64(in.CronMax))
+	writeStr(in.EPPMode)
+	writeStr(in.SharedEPP)
+	writeStr(in.GangProvider)
+	writeStr(in.DefaultPromAddr)
+	writeBool(in.AutoStopped)
+	writeBool(in.IncludeOutputs)
+	writeBool(in.CacheReady)
+
+	writeSortedMap := func(m map[string]string) {
+		if len(m) == 0 {
+			writeSep()
+			return
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			_, _ = h.Write([]byte(k))
+			_, _ = h.Write([]byte{'='})
+			_, _ = h.Write([]byte(m[k]))
+			_, _ = h.Write([]byte{';'})
+		}
+		writeSep()
+	}
+	writeSortedMap(in.Labels)
+	writeSortedMap(in.Annotations)
+
+	var sum [16]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }

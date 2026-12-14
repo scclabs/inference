@@ -107,6 +107,7 @@ type RolloutChannelStatus struct {
 	Message                      string              `json:"message,omitempty"`
 	ActivePolicyVersion          string              `json:"activePolicyVersion,omitempty"`
 	SyncedEndpoints              int32               `json:"syncedEndpoints,omitempty"`
+	SyncStartedAt                *metav1.Time        `json:"syncStartedAt,omitempty"`
 	LastSyncDurationMilliseconds int64               `json:"lastSyncDurationMilliseconds,omitempty"`
 	TotalSyncCount               int64               `json:"totalSyncCount,omitempty"`
 	ObservedGeneration           int64               `json:"observedGeneration,omitempty"`

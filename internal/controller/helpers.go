@@ -24,6 +24,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -43,10 +46,8 @@ import (
 )
 
 const (
-	fieldOwner          = "infersvc"
-	condReady           = "Ready"
-	modelDockAPIGroup   = "modelhub.scclabs.dev"
-	modelDockAPIVersion = "v1alpha1"
+	fieldOwner = "infersvc"
+	condReady  = "Ready"
 	// modelSourceUnavailableReason is the CacheReady reason for a modelRef.name
 	// that resolves to no ModelArtifact while no pvcName fallback is configured
 	// (#77). It is distinct from WaitingForCache: retrying will not help until
@@ -97,7 +98,80 @@ func applyOwnedTyped(ctx context.Context, c client.Client, scheme *runtime.Schem
 	if err := controllerutil.SetControllerReference(owner, obj, scheme); err != nil {
 		return err
 	}
+	if desiredHash := obj.GetAnnotations()[v1.AnnotationSpecHash]; desiredHash != "" {
+		if existing, ok := newEmptyTypedObject(obj); ok {
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
+				if metav1.IsControlledBy(existing, owner) &&
+					existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
+					return nil
+				}
+			}
+		}
+	}
 	return serverSideApply(ctx, c, obj)
+}
+
+func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
+	switch obj.(type) {
+	case *appsv1.Deployment:
+		return &appsv1.Deployment{}, true
+	case *corev1.Service:
+		return &corev1.Service{}, true
+	case *corev1.ConfigMap:
+		return &corev1.ConfigMap{}, true
+	case *corev1.ServiceAccount:
+		return &corev1.ServiceAccount{}, true
+	case *policyv1.PodDisruptionBudget:
+		return &policyv1.PodDisruptionBudget{}, true
+	case *networkingv1.NetworkPolicy:
+		return &networkingv1.NetworkPolicy{}, true
+	case *rbacv1.Role:
+		return &rbacv1.Role{}, true
+	case *rbacv1.RoleBinding:
+		return &rbacv1.RoleBinding{}, true
+	default:
+		return nil, false
+	}
+}
+
+// invalidateFingerprintOnDrift wraps a predicate so any accepted event on an owned
+// child resource immediately invalidates its controller's FingerprintCache entry,
+// guaranteeing external drift or deletion is healed on the next reconcile.
+func invalidateFingerprintOnDrift(base predicate.Predicate, fp *FingerprintCache) predicate.Predicate {
+	invalidate := func(obj client.Object) {
+		if fp == nil || obj == nil {
+			return
+		}
+		if ref := metav1.GetControllerOf(obj); ref != nil {
+			fp.Invalidate(ref.UID)
+		}
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			if !base.Create(e) {
+				return false
+			}
+			invalidate(e.Object)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if !base.Delete(e) {
+				return false
+			}
+			invalidate(e.Object)
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !base.Update(e) {
+				return false
+			}
+			invalidate(e.ObjectNew)
+			return true
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return base.Generic(e)
+		},
+	}
 }
 
 // applyConfigMapIfChanged skips server-side apply when the cached ConfigMap
@@ -190,9 +264,14 @@ func isCRDNotInstalled(err error) bool {
 }
 
 // isFieldSelectorUnsupported reports whether a direct uncached API server client
-// rejected a custom cache field index selector.
+// or an unindexed fake client rejected a custom cache field index selector.
 func isFieldSelectorUnsupported(err error) bool {
-	return err != nil && apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "field label not supported")
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return (apierrors.IsBadRequest(err) && strings.Contains(msg, "field label not supported")) ||
+		strings.Contains(msg, "no index with name")
 }
 
 type indexKey struct {

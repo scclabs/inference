@@ -42,7 +42,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/builtin"
+	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/internal/metrics"
+	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -53,30 +56,55 @@ const (
 	condWorkloadDiagnosis    = "WorkloadDiagnosis"
 	condHardwareHealth       = "HardwareHealth"
 	condPDRouterReady        = "PDRouterReady"
-	kindScaledObject         = "ScaledObject"
-	groupKEDA                = "keda.sh"
-	versionV1Alpha1          = "v1alpha1"
 )
 
 // InferenceServiceReconciler compiles InferenceService objects into workloads,
 // gang PodGroups, llm-d objects, KEDA autoscalers, and runtime fault/diagnosis status.
 type InferenceServiceReconciler struct {
 	client.Client
-	APIReader                client.Reader
-	Scheme                   *runtime.Scheme
-	Recorder                 events.EventRecorder
-	Now                      func() time.Time
-	MaxConcurrentReconciles  int
-	DefaultPrometheusAddress string
-	DefaultEPPMode           v1.EPPMode
-	SharedEPPServiceRef      *v1.ObjectRef
-	Fingerprints             *FingerprintCache
-	ShardID                  int
-	TotalShards              int
-	DisableModelHubAdapter   bool
-	DisableWorkspaceAdapter  bool
-	PropagateLabelPrefixes   []string
-	DetectedGangProvider     string
+	APIReader                   client.Reader
+	Scheme                      *runtime.Scheme
+	Recorder                    events.EventRecorder
+	Now                         func() time.Time
+	MaxConcurrentReconciles     int
+	DefaultPrometheusAddress    string
+	DefaultEPPMode              v1.EPPMode
+	SharedEPPServiceRef         *v1.ObjectRef
+	Fingerprints                *FingerprintCache
+	PodIndex                    *PodHealthIndex
+	NodeIndex                   *NodeHealthIndex
+	ShardID                     int
+	TotalShards                 int
+	DisableModelHubAdapter      bool
+	DisableWorkspaceAdapter     bool
+	DisableGangIntegration      bool
+	DisableLWSIntegration       bool
+	DisableGatewayIntegration   bool
+	DisableKEDAIntegration      bool
+	DisableHardwareFaultHealing bool
+	ModelResolver               ports.ModelSourceResolver
+	FlavorResolver              ports.FlavorResolver
+	SecurityPolicy              inferpack.SecurityPolicy
+	PropagateLabelPrefixes      []string
+	PropagateAnnotationPrefixes []string
+	TenantLabelKey              string
+	SpotTolerationKey           string
+	DefaultRDMAMode             string
+	UnhealthyNodeTaints         []string
+	DetectedGangProvider        string
+}
+
+type workloadReadiness struct {
+	readyReplicas       int32
+	canaryReadyReplicas int32
+	rollingOut          bool
+	pdRouterEnabled     bool
+	pdRouterReady       bool
+}
+
+type applyPlanResult struct {
+	poolApplied bool
+	poolErr     error
 }
 
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;rolloutchannels;lorabindings;modelroutes,verbs=get;list;watch
@@ -106,6 +134,9 @@ type InferenceServiceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !OwnsShard(req.Namespace, req.Name, r.ShardID, r.TotalShards) {
+		return ctrl.Result{}, nil
+	}
 	log := logf.FromContext(ctx)
 
 	var svc v1.InferenceService
@@ -124,7 +155,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	origStatus := svc.Status.DeepCopy()
 	now := r.now()
 
-	if err := r.resolveInstanceType(ctx, &svc); err != nil {
+	flavorRV, err := r.resolveInstanceType(ctx, &svc)
+	if err != nil {
 		r.markInstanceTypeFailed(&svc, err)
 		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "InstanceTypeUnavailable", "ResolveInstanceType", err.Error())
 		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InstanceTypeUnavailable").Inc()
@@ -135,17 +167,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
-	if err := inferpack.ValidateInferenceService(&svc); err != nil {
-		svc.Status.Phase = v1.ServicePhaseDegraded
-		svc.Status.Message = err.Error()
-		svc.Status.ObservedGeneration = svc.Generation
-		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-			Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidSpec",
-			Message: err.Error(), ObservedGeneration: svc.Generation,
-		})
-		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
-		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InvalidSpec").Inc()
-		metrics.ObserveServiceStatus(&svc)
+	if err := r.validateServicePolicy(ctx, &svc); err != nil {
+		r.markValidationFailed(&svc, err)
 		if !equalServiceStatus(origStatus, &svc.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &svc)
 		}
@@ -158,70 +181,45 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		svc.Spec.DesiredState = v1.DesiredStateStopped
 	}
 
-	resolved, err := r.resolveModelMount(ctx, &svc)
+	resolved, err := r.effectiveModelResolver().ResolveModel(ctx, &svc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	mount, cacheReady, cacheReason, cacheMsg := resolved.Mount, resolved.Ready, resolved.Reason, resolved.Message
 
-	svc.Status.ObservedGeneration = svc.Generation
-	svc.Status.ActiveModelDigest = mount.ActiveDigest
-	svc.Status.BoundModelCache = mount.BoundCache
 	eppMode := inferpack.EffectiveEPPMode(&svc, r.DefaultEPPMode)
-	if eppMode == v1.EPPModeDisabled {
-		svc.Status.InferencePoolName = ""
-	} else {
-		svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
-	}
-	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpointWithMode(&svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
-	svc.Status.CurrentRevision = inferpack.RevisionHash(&svc)
-
-	desiredPods := inferpack.ComputeDesiredPods(&svc)
-	svc.Status.DesiredReplicas = desiredPods
-
 	topo := inferpack.EffectiveTopology(svc.Spec.Topology)
-	gangApplied, gangProvider, err := r.reconcileGangScheduling(ctx, &svc)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	desiredPods := inferpack.ComputeDesiredPods(&svc)
+	r.populateBaseStatus(&svc, mount, eppMode, desiredPods)
 
-	renderOpts := inferpack.RenderOptions{
-		PropagateLabelPrefixes: r.PropagateLabelPrefixes,
-	}
-	if gangApplied {
-		renderOpts.GangProvider = gangProvider
-	}
+	cronMin, cronMax := inferpack.ResolveScalingBounds(svc.Spec.Autoscaling, now)
+	fp := r.buildServiceFingerprint(&svc, flavorRV, mount, cacheReady, autoStopped, eppMode, cronMin, cronMax)
+	fingerprintHit := r.Fingerprints != nil && r.Fingerprints.Matches(svc.UID, fp)
 
-	hasWorkloads := false
-	if !cacheReady {
-		hasWorkloads, err = r.hasServingWorkloads(ctx, &svc, topo, mount, renderOpts)
+	var applyRes applyPlanResult
+	if !fingerprintHit {
+		applyRes, err = r.reconcileCompiledPlan(ctx, &svc, topo, mount, cacheReady, now)
 		if err != nil {
+			r.Fingerprints.Invalidate(svc.UID)
 			return ctrl.Result{}, err
 		}
-	}
-	var readyReplicas int32
-	if cacheReady || hasWorkloads {
-		readyReplicas, err = r.reconcileWorkloads(ctx, &svc, topo, mount, renderOpts)
-		if err != nil {
-			return ctrl.Result{}, err
+		if applyRes.poolErr == nil {
+			r.Fingerprints.Set(svc.UID, fp)
 		}
 	}
 
-	poolApplied, poolErr, err := r.reconcileEPPAndAutoscaling(ctx, &svc, topo, now)
+	readiness, err := r.observeWorkloadReadiness(ctx, &svc, topo)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	if err := r.reconcileAvailabilityAndNetwork(ctx, &svc); err != nil {
-		return ctrl.Result{}, err
-	}
+	r.updateCanaryAndRouterStatus(&svc, readiness)
 
 	activeLoRAs, err := r.countActiveLoRAs(ctx, &svc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	svc.Status.ActiveLoRABindings = activeLoRAs
-	svc.Status.ReadyReplicas = readyReplicas
+	svc.Status.ReadyReplicas = readiness.readyReplicas
 
 	podHealth, hwFaultSummary, err := r.reconcilePodHealthAndFaults(ctx, &svc)
 	if err != nil {
@@ -232,8 +230,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	r.recordRuntimeConditions(&svc, podHealth, hwFaultSummary, origStatus)
 
 	r.updateServiceStatus(
-		&svc, poolApplied, poolErr, cacheReady, cacheReason, cacheMsg,
-		readyReplicas, desiredPods, podHealth, autoStopped, autoStopReason, autoStopMsg, now,
+		&svc, !fingerprintHit, applyRes.poolApplied, applyRes.poolErr,
+		cacheReady, cacheReason, cacheMsg,
+		readiness, desiredPods, podHealth, autoStopped, autoStopReason, autoStopMsg, now,
 	)
 
 	if !autoStopped && svc.Spec.DesiredState != v1.DesiredStateStopped {
@@ -250,11 +249,442 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		log.V(1).Info("Updated InferenceService status", "inferenceservice", svc.Name, "phase", svc.Status.Phase)
 	}
-	if poolErr != nil {
+	if applyRes.poolErr != nil {
 		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InferencePoolApplyFailed").Inc()
-		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", inferpack.InferencePoolName(svc.Name), poolErr)
+		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", inferpack.InferencePoolName(svc.Name), applyRes.poolErr)
 	}
 	return r.nextRequeueResult(&svc, now, lifecycleRequeue), nil
+}
+
+func (r *InferenceServiceReconciler) effectiveModelResolver() ports.ModelSourceResolver {
+	if r.ModelResolver != nil {
+		return r.ModelResolver
+	}
+	if r.DisableModelHubAdapter {
+		return builtin.ModelSourceResolver{}
+	}
+	return &modelhub.Resolver{
+		Reader:    r.reader(),
+		Authorize: authorizeCrossNamespace,
+	}
+}
+
+func (r *InferenceServiceReconciler) validateServicePolicy(ctx context.Context, svc *v1.InferenceService) error {
+	if err := inferpack.ValidateInferenceServiceWithPolicy(svc, r.SecurityPolicy); err != nil {
+		return err
+	}
+	if r.SecurityPolicy.RequireSecretMountLabel {
+		return validateReferencedSecretLabels(ctx, r.reader(), svc)
+	}
+	return nil
+}
+
+func (r *InferenceServiceReconciler) markValidationFailed(svc *v1.InferenceService, err error) {
+	svc.Status.Phase = v1.ServicePhaseDegraded
+	svc.Status.Message = err.Error()
+	svc.Status.ObservedGeneration = svc.Generation
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionFalse, Reason: "InvalidSpec",
+		Message: err.Error(), ObservedGeneration: svc.Generation,
+	})
+	recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
+	metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InvalidSpec").Inc()
+	metrics.ObserveServiceStatus(svc)
+}
+
+func (r *InferenceServiceReconciler) populateBaseStatus(
+	svc *v1.InferenceService,
+	mount inferpack.ModelMountSpec,
+	eppMode v1.EPPMode,
+	desiredPods int32,
+) {
+	svc.Status.ObservedGeneration = svc.Generation
+	svc.Status.ActiveModelDigest = mount.ActiveDigest
+	svc.Status.BoundModelCache = mount.BoundCache
+	if eppMode == v1.EPPModeDisabled {
+		svc.Status.InferencePoolName = ""
+	} else {
+		svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
+	}
+	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpointWithMode(svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
+	svc.Status.CurrentRevision = inferpack.RevisionHash(svc)
+	svc.Status.DesiredReplicas = desiredPods
+}
+
+func (r *InferenceServiceReconciler) buildServiceFingerprint(
+	svc *v1.InferenceService,
+	flavorRV string,
+	mount inferpack.ModelMountSpec,
+	cacheReady, autoStopped bool,
+	eppMode v1.EPPMode,
+	cronMin, cronMax int32,
+) string {
+	sharedEPP := ""
+	if r.SharedEPPServiceRef != nil {
+		sharedEPP = r.SharedEPPServiceRef.Namespace + "/" + r.SharedEPPServiceRef.Name
+	}
+	return computeFullServiceFingerprint(serviceFingerprintInput{
+		Generation:      svc.Generation,
+		Labels:          svc.Labels,
+		Annotations:     svc.Annotations,
+		ModelPVC:        mount.PVCName,
+		ModelSubPath:    mount.SubPath,
+		ModelMountPath:  mount.MountPath,
+		ModelDigest:     mount.ActiveDigest,
+		InstanceType:    svc.Status.InstanceType,
+		InstanceTypeRV:  flavorRV,
+		CronMin:         cronMin,
+		CronMax:         cronMax,
+		EPPMode:         string(eppMode),
+		SharedEPP:       sharedEPP,
+		GangProvider:    r.DetectedGangProvider,
+		AutoStopped:     autoStopped,
+		CacheReady:      cacheReady,
+		IncludeOutputs:  true,
+		DefaultPromAddr: r.DefaultPrometheusAddress,
+	})
+}
+
+func (r *InferenceServiceReconciler) buildRenderOptions(gangProvider string) inferpack.RenderOptions {
+	return inferpack.RenderOptions{
+		GangProvider:                gangProvider,
+		PropagateLabelPrefixes:      r.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes: r.PropagateAnnotationPrefixes,
+		TenantLabelKey:              r.TenantLabelKey,
+		SpotTolerationKey:           r.SpotTolerationKey,
+		DefaultRDMAMode:             r.DefaultRDMAMode,
+	}
+}
+
+func (r *InferenceServiceReconciler) reconcileCompiledPlan(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	topo v1.TopologyMode,
+	mount inferpack.ModelMountSpec,
+	cacheReady bool,
+	now time.Time,
+) (applyPlanResult, error) {
+	gangApplied, gangProvider, err := r.reconcileGangScheduling(ctx, svc)
+	if err != nil {
+		return applyPlanResult{}, err
+	}
+	renderOpts := r.buildRenderOptions("")
+	if gangApplied {
+		renderOpts.GangProvider = gangProvider
+	}
+
+	includeWorkloads := cacheReady
+	if !includeWorkloads {
+		includeWorkloads, err = r.hasServingWorkloads(ctx, svc, topo, mount, renderOpts)
+		if err != nil {
+			return applyPlanResult{}, err
+		}
+	}
+
+	plan, err := inferpack.Compile(svc, inferpack.CompileInput{
+		ModelMount:               mount,
+		RenderOptions:            renderOpts,
+		DefaultEPPMode:           r.DefaultEPPMode,
+		SharedEPPServiceRef:      r.SharedEPPServiceRef,
+		DefaultPrometheusAddress: r.DefaultPrometheusAddress,
+		Now:                      now,
+		IncludeWorkloads:         includeWorkloads,
+		EnableGang:               false, // Already applied before workload template wiring above.
+		EnableLWS:                !r.DisableLWSIntegration,
+		EnableGateway:            !r.DisableGatewayIntegration,
+		EnableKEDA:               !r.DisableKEDAIntegration,
+	})
+	if err != nil {
+		return applyPlanResult{}, err
+	}
+
+	if err := r.applyPlanWorkloadsAndServices(ctx, svc, plan); err != nil {
+		return applyPlanResult{}, err
+	}
+
+	var res applyPlanResult
+	if plan.InferencePool != nil {
+		res.poolApplied, res.poolErr = inferencePoolApplyResult(
+			applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
+	} else {
+		res.poolApplied = true
+	}
+
+	if plan.InferenceObjective != nil {
+		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
+			return res, objErr
+		}
+	}
+
+	if err := r.applyPlanAutoscaling(ctx, svc, plan); err != nil {
+		return res, err
+	}
+	if err := r.applyPlanAvailabilityAndNetwork(ctx, svc, plan); err != nil {
+		return res, err
+	}
+	if err := r.prunePlanOrphans(ctx, svc, plan); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func (r *InferenceServiceReconciler) applyPlanWorkloadsAndServices(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	plan *inferpack.CompiledPlan,
+) error {
+	if plan.LeaderWorkerSet != nil {
+		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.LeaderWorkerSet); err != nil {
+			return err
+		}
+	}
+	for _, dep := range plan.Deployments {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep); err != nil {
+			return err
+		}
+	}
+	for _, s := range plan.Services {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, s); err != nil {
+			return err
+		}
+	}
+	for _, obj := range plan.EPPObjects {
+		if clientObj, ok := obj.(client.Object); ok {
+			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, clientObj); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *InferenceServiceReconciler) applyPlanAutoscaling(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	plan *inferpack.CompiledPlan,
+) error {
+	if svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableKEDAIntegration {
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
+		return nil
+	}
+	if len(plan.ScaledObjects) == 0 && plan.HTTPScaledObject == nil {
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
+		return nil
+	}
+	kedaAbsent := false
+	for _, so := range plan.ScaledObjects {
+		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so)
+		if err != nil {
+			return err
+		}
+		if !applied {
+			kedaAbsent = true
+		}
+	}
+	if plan.HTTPScaledObject != nil {
+		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.HTTPScaledObject); err != nil {
+			return err
+		}
+	}
+	if len(plan.ScaledObjects) == 0 {
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
+		return nil
+	}
+	if kedaAbsent {
+		msg := "KEDA ScaledObject CRD (keda.sh/v1alpha1) is not installed; GPU/KV-cache autoscaling disabled (no CPU HPA fallback)"
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condAutoscalingReady, Status: metav1.ConditionFalse,
+			Reason: "KEDACRDAbsent", Message: msg, ObservedGeneration: svc.Generation,
+		})
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDACRDAbsent", "Autoscaling", msg)
+		return nil
+	}
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: condAutoscalingReady, Status: metav1.ConditionTrue,
+		Reason: "ScaledObjectSynced", Message: "KEDA ScaledObject synchronized",
+		ObservedGeneration: svc.Generation,
+	})
+	return nil
+}
+
+func (r *InferenceServiceReconciler) applyPlanAvailabilityAndNetwork(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	plan *inferpack.CompiledPlan,
+) error {
+	for _, pdb := range plan.PDBs {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb); err != nil {
+			return err
+		}
+	}
+	if plan.NetworkPolicy != nil {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, plan.NetworkPolicy); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *InferenceServiceReconciler) prunePlanOrphans(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	plan *inferpack.CompiledPlan,
+) error {
+	for _, name := range plan.PruneDeployments {
+		if err := r.deleteOwnedTyped(ctx, svc, &appsv1.Deployment{}, name); err != nil {
+			return err
+		}
+	}
+	for _, name := range plan.PruneServices {
+		if err := r.deleteOwnedTyped(ctx, svc, &corev1.Service{}, name); err != nil {
+			return err
+		}
+	}
+	for _, name := range plan.PrunePDBs {
+		if err := r.deleteOwnedTyped(ctx, svc, &policyv1.PodDisruptionBudget{}, name); err != nil {
+			return err
+		}
+	}
+	if plan.PruneNetworkPolicy != "" {
+		if err := r.deleteOwnedTyped(ctx, svc, &networkingv1.NetworkPolicy{}, plan.PruneNetworkPolicy); err != nil {
+			return err
+		}
+	}
+	for _, target := range plan.PruneUnstructured {
+		if err := r.deleteOwnedUnstructured(ctx, svc, target.GVK, target.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *InferenceServiceReconciler) deleteOwnedTyped(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	obj client.Object,
+	name string,
+) error {
+	err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, obj)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(obj, svc) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, obj))
+}
+
+func (r *InferenceServiceReconciler) observeWorkloadReadiness(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	topo v1.TopologyMode,
+) (workloadReadiness, error) {
+	var out workloadReadiness
+	if topo == v1.TopologyMultiNode {
+		if r.DisableLWSIntegration {
+			return out, nil
+		}
+		lws := &unstructured.Unstructured{}
+		lws.SetGroupVersionKind(schema.GroupVersionKind{
+			Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet",
+		})
+		lws.SetNamespace(svc.Namespace)
+		lws.SetName(inferpack.LeaderWorkerSetName(svc.Name))
+		groups, err := r.leaderWorkerSetReadyGroups(ctx, lws)
+		if err != nil {
+			return out, err
+		}
+		out.readyReplicas = groups * inferpack.LeaderWorkerGroupSize(svc)
+		return out, nil
+	}
+
+	readDep := func(name string) (*appsv1.Deployment, bool) {
+		var cur appsv1.Deployment
+		if err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, &cur); err == nil {
+			return &cur, true
+		}
+		return nil, false
+	}
+
+	if topo == v1.TopologyDisaggregated {
+		if svc.Spec.Topology.PrefillPool != nil {
+			if cur, ok := readDep(svc.Name + "-prefill"); ok {
+				out.readyReplicas += cur.Status.ReadyReplicas
+				if isDeploymentRollingOut(cur) {
+					out.rollingOut = true
+				}
+			}
+		}
+		if svc.Spec.Topology.DecodePool != nil {
+			if cur, ok := readDep(svc.Name + "-decode"); ok {
+				out.readyReplicas += cur.Status.ReadyReplicas
+				if isDeploymentRollingOut(cur) {
+					out.rollingOut = true
+				}
+			}
+		}
+		if inferpack.IsDisaggregatedRouterEnabled(svc) {
+			out.pdRouterEnabled = true
+			desiredRouter := max(svc.Spec.Topology.DisaggregatedRouter.Replicas, 1)
+			if svc.Spec.DesiredState == v1.DesiredStateStopped {
+				desiredRouter = 0
+			}
+			var routerReady int32
+			if cur, ok := readDep(inferpack.PDRouterName(svc.Name)); ok {
+				routerReady = cur.Status.ReadyReplicas
+			}
+			condStatus := metav1.ConditionFalse
+			condReason := "RouterStarting"
+			condMsg := fmt.Sprintf("P/D router ready replicas %d/%d", routerReady, desiredRouter)
+			if desiredRouter > 0 && routerReady >= desiredRouter {
+				out.pdRouterReady = true
+				condStatus = metav1.ConditionTrue
+				condReason = "RouterReady"
+			}
+			meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+				Type: condPDRouterReady, Status: condStatus, Reason: condReason,
+				Message: condMsg, ObservedGeneration: svc.Generation,
+			})
+		} else {
+			meta.RemoveStatusCondition(&svc.Status.Conditions, condPDRouterReady)
+		}
+		return out, nil
+	}
+
+	meta.RemoveStatusCondition(&svc.Status.Conditions, condPDRouterReady)
+	if cur, ok := readDep(svc.Name); ok {
+		out.readyReplicas = cur.Status.ReadyReplicas
+		if isDeploymentRollingOut(cur) {
+			out.rollingOut = true
+		}
+	}
+	if inferpack.IsCanaryActive(svc) {
+		if cur, ok := readDep(svc.Name + "-canary"); ok {
+			out.canaryReadyReplicas = cur.Status.ReadyReplicas
+		}
+	}
+	return out, nil
+}
+
+func isDeploymentRollingOut(dep *appsv1.Deployment) bool {
+	if dep == nil || dep.Spec.Replicas == nil || *dep.Spec.Replicas <= 0 {
+		return false
+	}
+	desired := *dep.Spec.Replicas
+	return dep.Status.ReadyReplicas > 0 && dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired
+}
+
+func (r *InferenceServiceReconciler) updateCanaryAndRouterStatus(svc *v1.InferenceService, w workloadReadiness) {
+	if inferpack.IsCanaryActive(svc) {
+		svc.Status.CanaryRevision = inferpack.CanaryRevisionHash(svc)
+		svc.Status.CanaryReadyReplicas = w.canaryReadyReplicas
+	} else {
+		svc.Status.CanaryRevision = ""
+		svc.Status.CanaryReadyReplicas = 0
+	}
 }
 
 func (r *InferenceServiceReconciler) reconcilePodHealthAndFaults(
@@ -264,15 +694,43 @@ func (r *InferenceServiceReconciler) reconcilePodHealthAndFaults(
 	if svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return PodHealthSummary{}, "", nil
 	}
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods,
-		client.InNamespace(svc.Namespace),
-		client.MatchingLabels{v1.LabelService: svc.Name},
-	); err != nil {
-		return PodHealthSummary{}, "", fmt.Errorf("list workload Pods for InferenceService %s: %w", svc.Name, err)
+
+	// O(1) memory fast path when PodHealthIndex is fed by the Pod informer.
+	if r.PodIndex != nil && r.PodIndex.IsInitialized() {
+		podHealth, hostNodes := r.PodIndex.Summary(svc.Namespace, svc.Name)
+		needsHealing, nodePreempt, err := r.inspectHostNodesFast(ctx, svc, hostNodes)
+		if err != nil {
+			return PodHealthSummary{}, "", err
+		}
+		if nodePreempt {
+			podHealth.Preempting = true
+		}
+		if !needsHealing {
+			return podHealth, "", nil
+		}
+		pods, err := r.listServicePods(ctx, svc)
+		if err != nil {
+			return PodHealthSummary{}, "", err
+		}
+		isolatedCount, hwPreempt, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
+		if err != nil {
+			return PodHealthSummary{}, "", err
+		}
+		if isolatedCount > podHealth.IsolatedPods {
+			podHealth.IsolatedPods = isolatedCount
+		}
+		if hwPreempt {
+			podHealth.Preempting = true
+		}
+		return podHealth, faultSummary, nil
 	}
-	podHealth := DiagnoseServicePods(pods.Items)
-	isolatedCount, nodePreempt, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods.Items)
+
+	pods, err := r.listServicePods(ctx, svc)
+	if err != nil {
+		return PodHealthSummary{}, "", err
+	}
+	podHealth := DiagnoseServicePods(pods)
+	isolatedCount, nodePreempt, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
 	if err != nil {
 		return PodHealthSummary{}, "", err
 	}
@@ -283,6 +741,23 @@ func (r *InferenceServiceReconciler) reconcilePodHealthAndFaults(
 		podHealth.Preempting = true
 	}
 	return podHealth, faultSummary, nil
+}
+
+func (r *InferenceServiceReconciler) listServicePods(ctx context.Context, svc *v1.InferenceService) ([]corev1.Pod, error) {
+	var pods corev1.PodList
+	key := svc.Namespace + "/" + svc.Name
+	if err := r.List(ctx, &pods, client.MatchingFields{podServiceIndex: key}); err != nil {
+		if !isFieldSelectorUnsupported(err) {
+			return nil, fmt.Errorf("list indexed workload Pods for InferenceService %s: %w", svc.Name, err)
+		}
+		if err := r.List(ctx, &pods,
+			client.InNamespace(svc.Namespace),
+			client.MatchingLabels{v1.LabelService: svc.Name},
+		); err != nil {
+			return nil, fmt.Errorf("list workload Pods for InferenceService %s: %w", svc.Name, err)
+		}
+	}
+	return pods.Items, nil
 }
 
 func (r *InferenceServiceReconciler) emitPhaseChangeObservability(
@@ -341,7 +816,6 @@ func (r *InferenceServiceReconciler) evaluateAutoStop(
 		existing.ObservedGeneration == svc.Generation {
 		return true, existing.Reason, existing.Message, 0
 	}
-	// Spec changed since previous auto-stop; clear stale lifecycle stop condition.
 	meta.RemoveStatusCondition(&svc.Status.Conditions, condLifecycleAutoStopped)
 	eval := inferpack.EvaluateLifecycle(svc, now)
 	if eval.ShouldStop {
@@ -355,10 +829,12 @@ func (r *InferenceServiceReconciler) reconcileGangScheduling(
 	ctx context.Context,
 	svc *v1.InferenceService,
 ) (bool, string, error) {
-	if !inferpack.IsGangSchedulingEnabled(svc) {
-		for _, gvk := range []schema.GroupVersionKind{inferpack.VolcanoPodGroupGVK, inferpack.SchedulerPluginsPodGroupGVK} {
-			if err := r.deleteOwnedUnstructured(ctx, svc, gvk, inferpack.PodGroupName(svc.Name)); err != nil {
-				return false, "", err
+	if r.DisableGangIntegration || !inferpack.IsGangSchedulingEnabled(svc) {
+		if !r.DisableGangIntegration {
+			for _, gvk := range []schema.GroupVersionKind{inferpack.VolcanoPodGroupGVK, inferpack.SchedulerPluginsPodGroupGVK} {
+				if err := r.deleteOwnedUnstructured(ctx, svc, gvk, inferpack.PodGroupName(svc.Name)); err != nil {
+					return false, "", err
+				}
 			}
 		}
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condGangSchedulingReady)
@@ -393,282 +869,13 @@ func (r *InferenceServiceReconciler) reconcileGangScheduling(
 	return true, provider, nil
 }
 
-func (r *InferenceServiceReconciler) reconcileWorkloads(
-	ctx context.Context,
-	svc *v1.InferenceService,
-	topo v1.TopologyMode,
-	mount inferpack.ModelMountSpec,
-	opts inferpack.RenderOptions,
-) (int32, error) {
-	if topo == v1.TopologyMultiNode {
-		lws, err := inferpack.RenderLeaderWorkerSetWithOptions(svc, mount, opts)
-		if err != nil {
-			return 0, err
-		}
-		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, lws)
-		if err != nil {
-			return 0, err
-		}
-		if !applied {
-			return 0, nil
-		}
-		groups, err := r.leaderWorkerSetReadyGroups(ctx, lws)
-		if err != nil {
-			return 0, err
-		}
-		return groups * inferpack.LeaderWorkerGroupSize(svc), nil
-	}
-
-	var readyReplicas int32
-	var canaryReady int32
-	canaryName := svc.Name + "-canary"
-	pdRouterName := inferpack.PDRouterName(svc.Name)
-	pdRouterApplied := false
-
-	for _, dep := range inferpack.RenderDeploymentsWithOptions(svc, mount, opts) {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep); err != nil {
-			return 0, err
-		}
-		var cur appsv1.Deployment
-		if err := r.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &cur); err == nil {
-			if dep.Name == pdRouterName {
-				pdRouterApplied = true
-				desiredRouter := int32(1)
-				if dep.Spec.Replicas != nil {
-					desiredRouter = *dep.Spec.Replicas
-				}
-				condStatus := metav1.ConditionFalse
-				condReason := "RouterStarting"
-				condMsg := fmt.Sprintf("P/D router ready replicas %d/%d", cur.Status.ReadyReplicas, desiredRouter)
-				if cur.Status.ReadyReplicas >= desiredRouter && desiredRouter > 0 {
-					condStatus = metav1.ConditionTrue
-					condReason = "RouterReady"
-				}
-				meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-					Type: condPDRouterReady, Status: condStatus, Reason: condReason,
-					Message: condMsg, ObservedGeneration: svc.Generation,
-				})
-				continue
-			}
-			readyReplicas += cur.Status.ReadyReplicas
-			if dep.Name == canaryName {
-				canaryReady = cur.Status.ReadyReplicas
-			}
-		}
-	}
-
-	if !pdRouterApplied {
-		var oldRouter appsv1.Deployment
-		if err := r.Get(ctx, types.NamespacedName{Name: pdRouterName, Namespace: svc.Namespace}, &oldRouter); err == nil {
-			if metav1.IsControlledBy(&oldRouter, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &oldRouter)); delErr != nil {
-					return 0, delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return 0, err
-		}
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condPDRouterReady)
-	}
-
-	if !inferpack.IsCanaryActive(svc) {
-		var canary appsv1.Deployment
-		if err := r.Get(ctx, types.NamespacedName{Name: canaryName, Namespace: svc.Namespace}, &canary); err == nil {
-			if metav1.IsControlledBy(&canary, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &canary)); delErr != nil {
-					return 0, delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return 0, err
-		}
-		var canarySvc corev1.Service
-		if err := r.Get(ctx, types.NamespacedName{Name: inferpack.CanaryServiceName(svc.Name), Namespace: svc.Namespace}, &canarySvc); err == nil {
-			if metav1.IsControlledBy(&canarySvc, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &canarySvc)); delErr != nil {
-					return 0, delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return 0, err
-		}
-		svc.Status.CanaryRevision = ""
-		svc.Status.CanaryReadyReplicas = 0
-	} else {
-		if canarySvc := inferpack.RenderCanaryService(svc); canarySvc != nil {
-			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, canarySvc); err != nil {
-				return 0, err
-			}
-		}
-		svc.Status.CanaryRevision = inferpack.RevisionHash(svc) + "-canary"
-		svc.Status.CanaryReadyReplicas = canaryReady
-	}
-	return readyReplicas, nil
-}
-
-func (r *InferenceServiceReconciler) reconcileEPPAndAutoscaling(
-	ctx context.Context,
-	svc *v1.InferenceService,
-	topo v1.TopologyMode,
-	now time.Time,
-) (poolApplied bool, poolErr error, err error) {
-	servingSvc := inferpack.RenderServingService(svc)
-	if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, servingSvc); err != nil {
-		return false, nil, err
-	}
-	if err := r.reconcileDisaggregatedPoolServices(ctx, svc); err != nil {
-		return false, nil, err
-	}
-	if err := r.reconcileEPPResources(ctx, svc); err != nil {
-		return false, nil, err
-	}
-
-	if pool := inferpack.RenderInferencePoolWithMode(svc, r.DefaultEPPMode, r.SharedEPPServiceRef); pool != nil {
-		poolApplied, poolErr = inferencePoolApplyResult(
-			applyOwned(ctx, r.Client, r.Scheme, svc, pool))
-	} else {
-		poolApplied = true
-	}
-
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
-		if cleanErr := r.cleanupAutoscalingAndObjectiveOnStop(ctx, svc); cleanErr != nil {
-			return poolApplied, poolErr, cleanErr
-		}
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
-		return poolApplied, poolErr, nil
-	}
-
-	if obj := inferpack.RenderInferenceObjective(svc); obj != nil {
-		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, obj); objErr != nil {
-			return poolApplied, poolErr, objErr
-		}
-	}
-	if err := r.reconcileKEDAAutoscaling(ctx, svc, topo, now); err != nil {
-		return poolApplied, poolErr, err
-	}
-	return poolApplied, poolErr, nil
-}
-
-func (r *InferenceServiceReconciler) reconcileDisaggregatedPoolServices(
-	ctx context.Context,
-	svc *v1.InferenceService,
-) error {
-	desiredPDServices := map[string]struct{}{}
-	for _, pdSvc := range inferpack.RenderDisaggregatedPoolServices(svc) {
-		desiredPDServices[pdSvc.Name] = struct{}{}
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdSvc); err != nil {
-			return err
-		}
-	}
-	for _, name := range []string{inferpack.PrefillServiceName(svc.Name), inferpack.DecodeServiceName(svc.Name)} {
-		if _, keep := desiredPDServices[name]; keep {
-			continue
-		}
-		var existing corev1.Service
-		if getErr := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, &existing); getErr == nil {
-			if metav1.IsControlledBy(&existing, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
-					return delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(getErr) {
-			return getErr
-		}
-	}
-	return nil
-}
-
-func (r *InferenceServiceReconciler) reconcileEPPResources(
-	ctx context.Context,
-	svc *v1.InferenceService,
-) error {
-	switch inferpack.EffectiveEPPMode(svc, r.DefaultEPPMode) {
-	case v1.EPPModeDedicated:
-		for _, obj := range []client.Object{
-			inferpack.RenderEPPServiceAccount(svc),
-			inferpack.RenderEPPRole(svc),
-			inferpack.RenderEPPRoleBinding(svc),
-			inferpack.RenderEPPDeployment(svc),
-			inferpack.RenderEPPService(svc),
-		} {
-			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, obj); err != nil {
-				return err
-			}
-		}
-	case v1.EPPModeShared:
-		if extSvc := inferpack.RenderSharedEPPExternalNameService(svc, r.DefaultEPPMode, r.SharedEPPServiceRef); extSvc != nil {
-			return applyOwnedTyped(ctx, r.Client, r.Scheme, svc, extSvc)
-		}
-	}
-	return nil
-}
-
-func (r *InferenceServiceReconciler) reconcileKEDAAutoscaling(
-	ctx context.Context,
-	svc *v1.InferenceService,
-	topo v1.TopologyMode,
-	now time.Time,
-) error {
-	promAddr := r.DefaultPrometheusAddress
-	kedaRequested := false
-	kedaAbsent := false
-
-	if topo == v1.TopologyDisaggregated {
-		for _, so := range inferpack.RenderDisaggregatedScaledObjects(svc, promAddr, now) {
-			kedaRequested = true
-			applied, kedaErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so)
-			if kedaErr != nil {
-				return kedaErr
-			}
-			if !applied {
-				kedaAbsent = true
-			}
-		}
-	}
-	if so := inferpack.RenderScaledObjectWithOptions(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, promAddr, now); so != nil {
-		kedaRequested = true
-		applied, kedaErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, so)
-		if kedaErr != nil {
-			return kedaErr
-		}
-		if !applied {
-			kedaAbsent = true
-		}
-	}
-	if httpSO := inferpack.RenderHTTPScaledObject(svc, svc.Name, now); httpSO != nil {
-		if _, httpErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, httpSO); httpErr != nil {
-			return httpErr
-		}
-	}
-
-	if !kedaRequested {
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
-		return nil
-	}
-	if kedaAbsent {
-		msg := "KEDA ScaledObject CRD (keda.sh/v1alpha1) is not installed; GPU/KV-cache autoscaling disabled (no CPU HPA fallback)"
-		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-			Type: condAutoscalingReady, Status: metav1.ConditionFalse,
-			Reason: "KEDACRDAbsent", Message: msg, ObservedGeneration: svc.Generation,
-		})
-		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDACRDAbsent", "Autoscaling", msg)
-		return nil
-	}
-	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: condAutoscalingReady, Status: metav1.ConditionTrue,
-		Reason: "ScaledObjectSynced", Message: "KEDA ScaledObject synchronized",
-		ObservedGeneration: svc.Generation,
-	})
-	return nil
-}
-
 func (r *InferenceServiceReconciler) leaderWorkerSetReadyGroups(
 	ctx context.Context,
 	lws *unstructured.Unstructured,
 ) (int32, error) {
 	cur := &unstructured.Unstructured{}
 	cur.SetGroupVersionKind(lws.GroupVersionKind())
-	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(lws), cur); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(lws), cur); err != nil {
 		if isCRDNotInstalled(err) {
 			return 0, nil
 		}
@@ -689,6 +896,9 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 	opts inferpack.RenderOptions,
 ) (bool, error) {
 	if topo == v1.TopologyMultiNode {
+		if r.DisableLWSIntegration {
+			return false, nil
+		}
 		lws, err := inferpack.RenderLeaderWorkerSetWithOptions(svc, mount, opts)
 		if err != nil {
 			return false, err
@@ -754,17 +964,20 @@ func (r *InferenceServiceReconciler) recordRuntimeConditions(
 
 func (r *InferenceServiceReconciler) updateServiceStatus(
 	svc *v1.InferenceService,
+	appliedPlan bool,
 	poolApplied bool,
 	poolErr error,
 	cacheReady bool,
 	cacheReason string,
 	cacheMsg string,
-	readyReplicas, desiredPods int32,
+	w workloadReadiness,
+	desiredPods int32,
 	podHealth PodHealthSummary,
 	autoStopped bool,
 	autoStopReason, autoStopMsg string,
 	now time.Time,
 ) {
+	routerBlocking := w.pdRouterEnabled && !w.pdRouterReady
 	switch {
 	case autoStopped:
 		svc.Status.Phase = v1.ServicePhaseStopped
@@ -788,13 +1001,19 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.ServicePhasePreempting
 		svc.Status.Message = "Workload Pod or host node preemption detected; shifting traffic or replacing replicas"
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "SpotPreemptionDetected", "Preemption", svc.Status.Message)
-	case desiredPods == 0 && readyReplicas == 0 && svc.Spec.Autoscaling != nil:
+	case desiredPods == 0 && w.readyReplicas == 0 && svc.Spec.Autoscaling != nil:
 		svc.Status.Phase = v1.ServicePhaseScaledToZero
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
-	case readyReplicas == 0 && podHealth.FailureCategory != "":
+	case (w.readyReplicas == 0 || routerBlocking) && podHealth.FailureCategory != "":
 		svc.Status.Phase = v1.ServicePhaseDegraded
 		svc.Status.Message = podHealth.FailureMessage
-	case readyReplicas >= desiredPods && desiredPods > 0:
+	case routerBlocking:
+		svc.Status.Phase = v1.ServicePhaseStarting
+		svc.Status.Message = "Waiting for disaggregated P/D router replicas to become ready"
+	case w.rollingOut:
+		svc.Status.Phase = v1.ServicePhaseUpdating
+		svc.Status.Message = "Rolling out updated workload revision"
+	case w.readyReplicas >= desiredPods && desiredPods > 0:
 		svc.Status.Phase = v1.ServicePhaseReady
 		svc.Status.Message = ""
 		if svc.Status.ReadySince == nil {
@@ -825,7 +1044,9 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		Message: cacheMsg, ObservedGeneration: svc.Generation,
 	})
 
-	setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+	if appliedPlan {
+		setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+	}
 }
 
 func setInferencePoolCondition(conds *[]metav1.Condition, generation int64, applied bool, applyErr error) {
@@ -840,8 +1061,9 @@ func setInferencePoolCondition(conds *[]metav1.Condition, generation int64, appl
 		cond.Reason = "InferencePoolApplyFailed"
 		cond.Message = fmt.Sprintf("InferencePool apply failed: %v", applyErr)
 	case !applied:
+		cond.Status = metav1.ConditionFalse
 		cond.Reason = "InferencePoolCRDAbsent"
-		cond.Message = "InferencePool CRD absent; EPP Service ready directly"
+		cond.Message = "InferencePool CRD absent; serving Service ready directly"
 	}
 	meta.SetStatusCondition(conds, cond)
 }
@@ -851,146 +1073,6 @@ func (r *InferenceServiceReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
-}
-
-type modelMountResult struct {
-	Mount   inferpack.ModelMountSpec
-	Ready   bool
-	Reason  string
-	Message string
-}
-
-func (r *InferenceServiceReconciler) resolveModelMount(
-	ctx context.Context,
-	svc *v1.InferenceService,
-) (modelMountResult, error) {
-	mount := inferpack.ModelMountSpec{
-		PVCName:   svc.Spec.ModelRef.PVCName,
-		SubPath:   svc.Spec.ModelRef.SubPath,
-		MountPath: svc.Spec.ModelRef.MountPath,
-	}
-	if mount.MountPath == "" {
-		mount.MountPath = inferpack.DefaultModelMountPath
-	}
-	if svc.Spec.ModelRef.Name == "" {
-		if svc.Spec.ModelRef.StorageURI != "" && mount.PVCName == "" {
-			return modelMountResult{Mount: mount, Ready: true,
-				Message: "Remote storageUri configured via model-fetcher init container"}, nil
-		}
-		return modelMountResult{Mount: mount, Ready: true,
-			Message: "Direct PVC or container model path configured"}, nil
-	}
-
-	if r.DisableModelHubAdapter {
-		if mount.PVCName != "" {
-			return modelMountResult{Mount: mount, Ready: true,
-				Message: "ModelHub adapter disabled; proceeding with direct PVC configuration"}, nil
-		}
-		return modelMountResult{Mount: mount, Ready: false, Reason: modelSourceUnavailableReason,
-			Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve modelRef.name %q",
-				svc.Spec.ModelRef.Name)}, nil
-	}
-
-	refNS := defaultNamespace(svc.Spec.ModelRef.Namespace, svc.Namespace)
-	reader := r.reader()
-
-	art := &unstructured.Unstructured{}
-	art.SetGroupVersionKind(schema.GroupVersionKind{
-		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: "ModelArtifact",
-	})
-	err := reader.Get(ctx, types.NamespacedName{Namespace: refNS, Name: svc.Spec.ModelRef.Name}, art)
-	switch {
-	case meta.IsNoMatchError(err):
-		if mount.PVCName != "" {
-			return modelMountResult{Mount: mount, Ready: true,
-				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration"}, nil
-		}
-		if refNS != svc.Namespace {
-			allowed, authErr := checkReferenceGrants(ctx, reader, svc.Namespace, v1.GroupVersion.Group,
-				"InferenceService", modelDockAPIGroup, "ModelArtifact", refNS, svc.Spec.ModelRef.Name)
-			if authErr != nil {
-				return modelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
-			}
-			if !allowed {
-				return modelMountResult{Mount: mount, Ready: false, Reason: crossNamespaceDeniedReason,
-					Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-						refNS, svc.Spec.ModelRef.Name)}, nil
-			}
-		}
-		return modelMountResult{Mount: mount, Ready: false, Reason: modelSourceUnavailableReason,
-			Message: fmt.Sprintf("ModelHub API %s/%s is not installed and spec.modelRef.pvcName is empty; "+
-				"ModelArtifact %q cannot be resolved, so no model volume can be mounted",
-				modelDockAPIGroup, modelDockAPIVersion, svc.Spec.ModelRef.Name)}, nil
-	case apierrors.IsNotFound(err):
-		if refNS != svc.Namespace {
-			allowed, authErr := checkReferenceGrants(ctx, reader, svc.Namespace, v1.GroupVersion.Group,
-				"InferenceService", modelDockAPIGroup, "ModelArtifact", refNS, svc.Spec.ModelRef.Name)
-			if authErr != nil {
-				return modelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
-			}
-			if !allowed {
-				return modelMountResult{Mount: mount, Ready: false, Reason: crossNamespaceDeniedReason,
-					Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-						refNS, svc.Spec.ModelRef.Name)}, nil
-			}
-		}
-		if mount.PVCName != "" {
-			return modelMountResult{Mount: mount, Ready: true,
-				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration"}, nil
-		}
-		return modelMountResult{Mount: mount, Ready: false, Reason: modelSourceUnavailableReason,
-			Message: fmt.Sprintf("ModelArtifact %s/%s does not exist and spec.modelRef.pvcName is empty; "+
-				"nothing can be mounted for modelRef.name %q",
-				refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name)}, nil
-	case err != nil:
-		return modelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
-	}
-
-	if refNS != svc.Namespace {
-		allowed, authErr := authorizeCrossNamespace(ctx, reader, svc.Namespace, v1.GroupVersion.Group,
-			"InferenceService", art, modelDockAPIGroup, "ModelArtifact", refNS, svc.Spec.ModelRef.Name)
-		if authErr != nil {
-			return modelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
-		}
-		if !allowed {
-			return modelMountResult{Mount: mount, Ready: false, Reason: crossNamespaceDeniedReason,
-				Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-					refNS, svc.Spec.ModelRef.Name)}, nil
-		}
-	}
-
-	digest, _, _ := unstructured.NestedString(art.Object, "spec", "ociDigest")
-	mount.ActiveDigest = digest
-
-	caches := &unstructured.UnstructuredList{}
-	caches.SetGroupVersionKind(schema.GroupVersionKind{
-		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: "ModelCacheList",
-	})
-	if err := reader.List(ctx, caches, client.InNamespace(refNS)); err == nil {
-		for i := range caches.Items {
-			c := &caches.Items[i]
-			artRef, _, _ := unstructured.NestedString(c.Object, "spec", "artifactRef", "name")
-			if artRef != svc.Spec.ModelRef.Name {
-				continue
-			}
-			mount.BoundCache = c.GetName()
-			phase, _, _ := unstructured.NestedString(c.Object, "status", "phase")
-			claimName, _, _ := unstructured.NestedString(c.Object, "status", "mountSpec", "claimName")
-			subPath, _, _ := unstructured.NestedString(c.Object, "status", "mountSpec", "subPath")
-			if claimName == "" {
-				claimName, _, _ = unstructured.NestedString(c.Object, "spec", "sharedFilesystem", "pvcName")
-			}
-			if phase == condReady && claimName != "" {
-				mount.PVCName = claimName
-				mount.SubPath = subPath
-				return modelMountResult{Mount: mount, Ready: true,
-					Message: "Bound ready ModelCache " + c.GetName()}, nil
-			}
-			return modelMountResult{Mount: mount, Ready: false,
-				Message: "Waiting for ModelCache " + c.GetName() + " to become Ready"}, nil
-		}
-	}
-	return modelMountResult{Mount: mount, Ready: true, Message: "ModelArtifact resolved"}, nil
 }
 
 func (r *InferenceServiceReconciler) countActiveLoRAs(ctx context.Context, svc *v1.InferenceService) (int32, error) {
@@ -1028,12 +1110,31 @@ func (r *InferenceServiceReconciler) serviceForLoRABinding(_ context.Context, ob
 		return nil
 	}
 	targetNS := defaultNamespace(b.Spec.TargetBaseServiceRef.Namespace, b.Namespace)
-	if b.Spec.TargetBaseServiceRef.Name == "" {
+	if b.Spec.TargetBaseServiceRef.Name == "" || !OwnsShard(targetNS, b.Spec.TargetBaseServiceRef.Name, r.ShardID, r.TotalShards) {
 		return nil
 	}
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{Namespace: targetNS, Name: b.Spec.TargetBaseServiceRef.Name},
 	}}
+}
+
+func (r *InferenceServiceReconciler) servicesForNode(_ context.Context, obj client.Object) []reconcile.Request {
+	name := nodeObjectName(obj)
+	if name == "" || r.PodIndex == nil {
+		return nil
+	}
+	svcs := r.PodIndex.ServicesOnNode(name)
+	if len(svcs) == 0 {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(svcs))
+	for _, key := range svcs {
+		if !OwnsShard(key.Namespace, key.Name, r.ShardID, r.TotalShards) {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: key})
+	}
+	return reqs
 }
 
 func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
@@ -1090,9 +1191,11 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ensureFieldIndex(mgr, &v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase); err != nil {
 		return err
 	}
+	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podServiceIndex, indexPodService); err != nil {
+		return err
+	}
 
-	// Detect installed gang scheduling provider (Volcano preferred over scheduler-plugins).
-	if r.DetectedGangProvider == "" {
+	if !r.DisableGangIntegration && r.DetectedGangProvider == "" {
 		if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.VolcanoPodGroupGVK.GroupKind(), inferpack.VolcanoPodGroupGVK.Version); err == nil {
 			r.DetectedGangProvider = inferpack.GangProviderVolcano
 		} else if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.SchedulerPluginsPodGroupGVK.GroupKind(), inferpack.SchedulerPluginsPodGroupGVK.Version); err == nil {
@@ -1100,19 +1203,44 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 	}
 
+	if r.PodIndex == nil {
+		r.PodIndex = NewPodHealthIndex()
+	}
+	r.PodIndex.MarkInitialized()
+
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceService{}, builder.WithPredicates(
 			specOrMetaChangedPredicate(),
 			shardPredicate(r.ShardID, r.TotalShards),
 		)).
-		Owns(&appsv1.Deployment{}, builder.WithPredicates(deploymentChangedPredicate())).
-		Owns(&corev1.Service{}, builder.WithPredicates(serviceChangedPredicate())).
+		Owns(&appsv1.Deployment{}, builder.WithPredicates(
+			invalidateFingerprintOnDrift(deploymentChangedPredicate(), r.Fingerprints),
+		)).
+		Owns(&corev1.Service{}, builder.WithPredicates(
+			invalidateFingerprintOnDrift(serviceChangedPredicate(), r.Fingerprints),
+		)).
+		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(
+			invalidateFingerprintOnDrift(specOrMetaChangedPredicate(), r.Fingerprints),
+		)).
+		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(
+			invalidateFingerprintOnDrift(specOrMetaChangedPredicate(), r.Fingerprints),
+		)).
 		Watches(&v1.LoRABinding{},
 			handler.EnqueueRequestsFromMapFunc(r.serviceForLoRABinding),
 			builder.WithPredicates(loRABindingChangedPredicate())).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
-			builder.WithPredicates(workloadPodPredicate()))
+			builder.WithPredicates(workloadPodPredicateWithIndex(r.PodIndex)))
+
+	if !r.DisableHardwareFaultHealing {
+		if r.NodeIndex == nil {
+			r.NodeIndex = NewNodeHealthIndex()
+		}
+		r.NodeIndex.MarkInitialized()
+		bldr = bldr.Watches(&corev1.Node{},
+			handler.EnqueueRequestsFromMapFunc(r.servicesForNode),
+			builder.WithPredicates(nodeHealthPredicate(r.NodeIndex)))
+	}
 
 	if !r.DisableWorkspaceAdapter {
 		if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.InstanceTypeGVK.GroupKind()); err == nil {
@@ -1121,82 +1249,20 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			bldr = bldr.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
 		}
 	}
-	lwsGVK := schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
-	if _, err := mgr.GetRESTMapper().RESTMapping(lwsGVK.GroupKind(), lwsGVK.Version); err == nil {
-		lws := &unstructured.Unstructured{}
-		lws.SetGroupVersionKind(lwsGVK)
-		bldr = bldr.Owns(lws, builder.WithPredicates(lwsChangedPredicate()))
+	if !r.DisableLWSIntegration {
+		lwsGVK := schema.GroupVersionKind{Group: "leaderworkerset.x-k8s.io", Version: "v1", Kind: "LeaderWorkerSet"}
+		if _, err := mgr.GetRESTMapper().RESTMapping(lwsGVK.GroupKind(), lwsGVK.Version); err == nil {
+			lws := &unstructured.Unstructured{}
+			lws.SetGroupVersionKind(lwsGVK)
+			bldr = bldr.Owns(lws, builder.WithPredicates(
+				invalidateFingerprintOnDrift(lwsChangedPredicate(), r.Fingerprints),
+			))
+		}
 	}
 	return bldr.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("inferenceservice").
 		Complete(r)
-}
-
-func (r *InferenceServiceReconciler) reconcileAvailabilityAndNetwork(
-	ctx context.Context,
-	svc *v1.InferenceService,
-) error {
-	desiredPDBs := inferpack.RenderPodDisruptionBudgets(svc)
-	desiredPDBNames := make(map[string]struct{}, len(desiredPDBs))
-	for _, pdb := range desiredPDBs {
-		desiredPDBNames[pdb.Name] = struct{}{}
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb); err != nil {
-			return err
-		}
-	}
-	for _, role := range []string{"serving", "prefill", "decode"} {
-		name := inferpack.PDBName(svc.Name, role)
-		if _, keep := desiredPDBNames[name]; keep {
-			continue
-		}
-		var existing policyv1.PodDisruptionBudget
-		if err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, &existing); err == nil {
-			if metav1.IsControlledBy(&existing, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
-					return delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-
-	if netpol := inferpack.RenderNetworkPolicy(svc); netpol != nil {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, netpol); err != nil {
-			return err
-		}
-	} else {
-		var existing networkingv1.NetworkPolicy
-		if err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: inferpack.NetworkPolicyName(svc.Name)}, &existing); err == nil {
-			if metav1.IsControlledBy(&existing, svc) {
-				if delErr := client.IgnoreNotFound(r.Delete(ctx, &existing)); delErr != nil {
-					return delErr
-				}
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *InferenceServiceReconciler) cleanupAutoscalingAndObjectiveOnStop(ctx context.Context, svc *v1.InferenceService) error {
-	for _, item := range []struct {
-		gvk  schema.GroupVersionKind
-		name string
-	}{
-		{schema.GroupVersionKind{Group: groupKEDA, Version: versionV1Alpha1, Kind: kindScaledObject}, svc.Name + "-keda"},
-		{schema.GroupVersionKind{Group: groupKEDA, Version: versionV1Alpha1, Kind: kindScaledObject}, svc.Name + "-prefill-keda"},
-		{schema.GroupVersionKind{Group: groupKEDA, Version: versionV1Alpha1, Kind: kindScaledObject}, svc.Name + "-decode-keda"},
-		{schema.GroupVersionKind{Group: "http.keda.sh", Version: versionV1Alpha1, Kind: "HTTPScaledObject"}, inferpack.HTTPScaledObjectName(svc.Name)},
-		{schema.GroupVersionKind{Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Kind: "InferenceObjective"}, inferpack.InferenceObjectiveName(svc.Name)},
-	} {
-		if err := r.deleteOwnedUnstructured(ctx, svc, item.gvk, item.name); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (r *InferenceServiceReconciler) deleteOwnedUnstructured(

@@ -18,46 +18,45 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/builtin"
+	"github.com/scclabs/infersvc/internal/adapters/workspace"
+	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
+func (r *InferenceServiceReconciler) effectiveFlavorResolver() ports.FlavorResolver {
+	if r.FlavorResolver != nil {
+		return r.FlavorResolver
+	}
+	if r.DisableWorkspaceAdapter {
+		return builtin.DisabledFlavorResolver{}
+	}
+	return &workspace.FlavorResolver{Reader: r.reader()}
+}
+
 // resolveInstanceType seeds the worker shape and scheduling constraints from
 // spec.instanceTypeRef. The spec is mutated in memory only: the stored object
-// keeps the user's bytes, and status records the applied flavor.
-func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, svc *v1.InferenceService) error {
+// keeps the user's bytes, and status records the applied flavor. Returns the
+// flavor's resourceVersion so desired-state fingerprints invalidate on flavor changes.
+func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, svc *v1.InferenceService) (string, error) {
 	ref := strings.TrimSpace(svc.Spec.InstanceTypeRef)
 	if ref == "" {
 		svc.Status.InstanceType = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionInstanceTypeReady)
-		return nil
+		return "", nil
 	}
-	if r.DisableWorkspaceAdapter {
-		return fmt.Errorf("workspace InstanceType adapter is disabled; clear spec.instanceTypeRef for %s or enable --enable-workspace-adapter", ref)
-	}
-	obj := &unstructured.Unstructured{}
-	obj.SetGroupVersionKind(inferpack.InstanceTypeGVK)
-	err := r.reader().Get(ctx, types.NamespacedName{Name: ref}, obj)
-	if meta.IsNoMatchError(err) {
-		return fmt.Errorf("InstanceType API (workspace.scclabs.dev/v1alpha1) is not installed; "+
-			"install the workspace operator or clear spec.instanceTypeRef for %s", ref)
-	}
+	shape, rv, err := r.effectiveFlavorResolver().ResolveFlavor(ctx, ref)
 	if err != nil {
-		return fmt.Errorf("read InstanceType %s: %w", ref, err)
-	}
-	shape, err := inferpack.ParseInstanceType(obj)
-	if err != nil {
-		return err
+		return "", err
 	}
 	inferpack.ApplyInstanceTypeShape(svc, shape)
 	svc.Status.InstanceType = ref
@@ -66,7 +65,7 @@ func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, sv
 		Reason: "InstanceTypeResolved", Message: "InstanceType " + ref + " applied",
 		ObservedGeneration: svc.Generation,
 	})
-	return nil
+	return rv, nil
 }
 
 // conditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
@@ -100,7 +99,7 @@ func (r *InferenceServiceReconciler) markInstanceTypeFailed(svc *v1.InferenceSer
 }
 
 // servicesForInstanceType maps a flavor change to the InferenceServices that
-// reference it using the spec.instanceTypeRef field index in O(k).
+// reference it using the spec.instanceTypeRef field index in O(k), filtered by shard.
 func (r *InferenceServiceReconciler) servicesForInstanceType(ctx context.Context, obj client.Object) []reconcile.Request {
 	list := &v1.InferenceServiceList{}
 	if err := r.List(ctx, list, client.MatchingFields{instanceTypeIndex: obj.GetName()}); err != nil {
@@ -109,6 +108,12 @@ func (r *InferenceServiceReconciler) servicesForInstanceType(ctx context.Context
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		svc := &list.Items[i]
+		if !OwnsShard(svc.Namespace, svc.Name, r.ShardID, r.TotalShards) {
+			continue
+		}
+		if r.Fingerprints != nil {
+			r.Fingerprints.Invalidate(svc.UID)
+		}
 		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{
 			Namespace: svc.Namespace, Name: svc.Name,
 		}})

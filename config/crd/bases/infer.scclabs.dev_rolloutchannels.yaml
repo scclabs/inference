@@ -241,6 +241,9 @@ spec:
                 description: RolloutChannelPhase tracks atomic weight sync state between
                   RL actors and rollout engines.
                 type: string
+              syncStartedAt:
+                format: date-time
+                type: string
               syncedEndpoints:
                 format: int32
                 type: integer

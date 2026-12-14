@@ -648,10 +648,10 @@ func TestWorkerPodTemplateHonorsRDMAMode(t *testing.T) {
 		wantRDMA        bool
 	}{
 		{
-			name:            "undeclared mode keeps host networking",
+			name:            "undeclared mode defaults securely to IB (no host networking)",
 			rdmaHCA:         1,
-			wantHostNetwork: true,
-			wantDNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+			wantHostNetwork: false,
+			wantDNSPolicy:   "",
 			wantAnnotations: map[string]string{queueAnnotation: "infer-queue"},
 			wantRDMA:        true,
 		},

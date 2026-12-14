@@ -19,12 +19,14 @@ package controller
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"strings"
+	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
@@ -38,7 +40,12 @@ import (
 
 // InferenceServiceDefaulter fills standard enum defaults on InferenceService without
 // touching instanceTypeRef (which is expanded strictly in memory during reconcile).
-type InferenceServiceDefaulter struct{}
+// When TotalShards > 1 and StampShardLabel is true, it also stamps infer.scclabs.dev/shard
+// to support shard-scoped informer filtering at 100k+ scale.
+type InferenceServiceDefaulter struct {
+	TotalShards     int
+	StampShardLabel bool
+}
 
 var _ admission.Defaulter[*v1.InferenceService] = &InferenceServiceDefaulter{}
 
@@ -58,12 +65,25 @@ func (d *InferenceServiceDefaulter) Default(_ context.Context, svc *v1.Inference
 	if svc.Spec.Topology.Mode == "" {
 		svc.Spec.Topology.Mode = v1.TopologyAuto
 	}
+	if d.StampShardLabel && d.TotalShards > 1 && svc.Name != "" {
+		for s := range d.TotalShards {
+			if OwnsShard(svc.Namespace, svc.Name, s, d.TotalShards) {
+				if svc.Labels == nil {
+					svc.Labels = map[string]string{}
+				}
+				svc.Labels[v1.LabelShard] = strconv.Itoa(s)
+				break
+			}
+		}
+	}
 	return nil
 }
 
 // InferenceServiceValidator rejects invalid InferenceService specs at admission time
-// and enforces optional security allowlists for fetcher/EPP images and Prometheus hosts.
+// and enforces the same SecurityPolicy applied in InferenceServiceReconciler.
 type InferenceServiceValidator struct {
+	Reader                      client.Reader
+	SecurityPolicy              inferpack.SecurityPolicy
 	AllowedFetcherImagePrefixes []string
 	AllowedEPPImagePrefixes     []string
 	AllowedPrometheusHosts      []string
@@ -71,33 +91,51 @@ type InferenceServiceValidator struct {
 
 var _ admission.Validator[*v1.InferenceService] = &InferenceServiceValidator{}
 
-func (v *InferenceServiceValidator) ValidateCreate(_ context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
-	return v.validate(svc)
+func (v *InferenceServiceValidator) effectivePolicy() inferpack.SecurityPolicy {
+	p := v.SecurityPolicy
+	if len(p.AllowedFetcherImagePrefixes) == 0 && len(v.AllowedFetcherImagePrefixes) > 0 {
+		p.AllowedFetcherImagePrefixes = v.AllowedFetcherImagePrefixes
+	}
+	if len(p.AllowedEPPImagePrefixes) == 0 && len(v.AllowedEPPImagePrefixes) > 0 {
+		p.AllowedEPPImagePrefixes = v.AllowedEPPImagePrefixes
+	}
+	if len(p.AllowedPrometheusHosts) == 0 && len(v.AllowedPrometheusHosts) > 0 {
+		p.AllowedPrometheusHosts = v.AllowedPrometheusHosts
+	}
+	return p
 }
 
-func (v *InferenceServiceValidator) ValidateUpdate(_ context.Context, _, svc *v1.InferenceService) (admission.Warnings, error) {
-	return v.validate(svc)
+func (v *InferenceServiceValidator) ValidateCreate(ctx context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
+	return v.validate(ctx, svc)
+}
+
+func (v *InferenceServiceValidator) ValidateUpdate(ctx context.Context, _, svc *v1.InferenceService) (admission.Warnings, error) {
+	return v.validate(ctx, svc)
 }
 
 func (v *InferenceServiceValidator) ValidateDelete(_ context.Context, _ *v1.InferenceService) (admission.Warnings, error) {
 	return nil, nil
 }
 
-func (v *InferenceServiceValidator) validate(svc *v1.InferenceService) (admission.Warnings, error) {
-	if err := inferpack.ValidateInferenceService(svc); err != nil {
+func (v *InferenceServiceValidator) validate(ctx context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
+	policy := v.effectivePolicy()
+	if err := inferpack.ValidateInferenceServiceWithPolicy(svc, policy); err != nil {
 		return nil, apierrors.NewInvalid(
 			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},
 			svc.Name,
 			field.ErrorList{field.Invalid(field.NewPath("spec"), svc.Name, err.Error())},
 		)
 	}
-	if err := v.validateSecurityAllowlists(svc); err != nil {
-		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},
-			svc.Name,
-			field.ErrorList{field.Forbidden(field.NewPath("spec"), err.Error())},
-		)
+	if policy.RequireSecretMountLabel && v.Reader != nil {
+		if err := validateReferencedSecretLabels(ctx, v.Reader, svc); err != nil {
+			return nil, apierrors.NewInvalid(
+				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},
+				svc.Name,
+				field.ErrorList{field.Forbidden(field.NewPath("spec"), err.Error())},
+			)
+		}
 	}
+
 	var warnings admission.Warnings
 	if inferpack.EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
 		tp := max(svc.Spec.Topology.TensorParallelSize, 1)
@@ -109,64 +147,32 @@ func (v *InferenceServiceValidator) validate(svc *v1.InferenceService) (admissio
 				tp, pp, tp*pp, groupSize))
 		}
 	}
+	if svc.Spec.NetworkPolicy != nil && svc.Spec.NetworkPolicy.Enabled &&
+		svc.Spec.Topology.ResourcesPerWorker.RDMAMode == v1.RDMAModeHostNetwork {
+		warnings = append(warnings, "HostNetwork RDMA bypasses Kubernetes CNI NetworkPolicy enforcement")
+	}
 	return warnings, nil
 }
 
-func (v *InferenceServiceValidator) validateSecurityAllowlists(svc *v1.InferenceService) error {
-	if img := strings.TrimSpace(svc.Spec.ModelRef.FetcherImage); img != "" && len(v.AllowedFetcherImagePrefixes) > 0 {
-		if !matchesAnyPrefix(img, v.AllowedFetcherImagePrefixes) {
-			return fmt.Errorf("spec.modelRef.fetcherImage %q is not in allowed image prefixes", img)
+// validateReferencedSecretLabels verifies that every Secret mounted by svc carries
+// infer.scclabs.dev/allow-mount=true when strict secret mount opt-in is enabled.
+func validateReferencedSecretLabels(ctx context.Context, reader client.Reader, svc *v1.InferenceService) error {
+	for _, secretName := range inferpack.SecretNamesReferencedByService(svc) {
+		var sec corev1.Secret
+		err := reader.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: secretName}, &sec)
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("referenced Secret %s/%s not found; Secrets must exist and carry %s=true",
+				svc.Namespace, secretName, v1.LabelAllowSecretMount)
 		}
-	}
-	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(v.AllowedEPPImagePrefixes) > 0 {
-		if !matchesAnyPrefix(img, v.AllowedEPPImagePrefixes) {
-			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
+		if err != nil {
+			return fmt.Errorf("read referenced Secret %s/%s: %w", svc.Namespace, secretName, err)
 		}
-	}
-	if len(v.AllowedPrometheusHosts) > 0 {
-		for _, as := range []*v1.AutoscalingSpec{
-			svc.Spec.Autoscaling,
-			func() *v1.AutoscalingSpec {
-				if svc.Spec.Topology.PrefillPool != nil {
-					return svc.Spec.Topology.PrefillPool.Autoscaling
-				}
-				return nil
-			}(),
-			func() *v1.AutoscalingSpec {
-				if svc.Spec.Topology.DecodePool != nil {
-					return svc.Spec.Topology.DecodePool.Autoscaling
-				}
-				return nil
-			}(),
-		} {
-			if as == nil || strings.TrimSpace(as.PrometheusAddress) == "" {
-				continue
-			}
-			u, err := url.Parse(strings.TrimSpace(as.PrometheusAddress))
-			if err != nil || !matchesAnyExact(strings.ToLower(u.Hostname()), v.AllowedPrometheusHosts) {
-				return fmt.Errorf("prometheusAddress %q host is not in allowed Prometheus hosts", as.PrometheusAddress)
-			}
+		if sec.Labels[v1.LabelAllowSecretMount] != labelTrue {
+			return fmt.Errorf("referenced Secret %s/%s is missing opt-in label %s=true",
+				svc.Namespace, secretName, v1.LabelAllowSecretMount)
 		}
 	}
 	return nil
-}
-
-func matchesAnyPrefix(val string, prefixes []string) bool {
-	for _, p := range prefixes {
-		if p = strings.TrimSpace(p); p != "" && strings.HasPrefix(val, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesAnyExact(val string, allowed []string) bool {
-	for _, a := range allowed {
-		if strings.EqualFold(strings.TrimSpace(a), val) {
-			return true
-		}
-	}
-	return false
 }
 
 // ModelRouteValidator rejects malformed ModelRoute specs at admission time.

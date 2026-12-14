@@ -549,6 +549,10 @@ spec:
                   type: object
                 type: array
               instanceType:
+                description: |-
+                  InstanceType is a legacy metadata label field.
+                  Deprecated: use spec.instanceTypeRef (for cluster-scoped InstanceType flavors)
+                  or standard propagated metadata labels instead.
                 type: string
               instanceTypeRef:
                 description: |-
@@ -673,6 +677,31 @@ spec:
                     description: Action accepts "promote" or "rollback" for Canary
                       transitions.
                     type: string
+                  canaryEngineOverrides:
+                    description: |-
+                      CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
+                      independently from the primary Deployment.
+                    properties:
+                      args:
+                        description: Args overrides spec.engine.args for canary pods.
+                        items:
+                          type: string
+                        type: array
+                      checkpointSubPath:
+                        description: CheckpointSubPath overrides spec.modelRef.checkpointSubPath
+                          for canary pods.
+                        type: string
+                      extraArgs:
+                        description: ExtraArgs appends or overrides spec.engine.extraArgs
+                          for canary pods.
+                        items:
+                          type: string
+                        type: array
+                      image:
+                        description: Image overrides spec.engine.image for canary
+                          pods.
+                        type: string
+                    type: object
                   canaryWeight:
                     format: int32
                     maximum: 100
@@ -2064,8 +2093,8 @@ spec:
                             type: integer
                           rdmaMode:
                             description: |-
-                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                               the flavor's rdma.mode when unset.
                             enum:
                             - HostNetwork
@@ -2311,8 +2340,8 @@ spec:
                             type: integer
                           rdmaMode:
                             description: |-
-                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                               the flavor's rdma.mode when unset.
                             enum:
                             - HostNetwork
@@ -2365,8 +2394,8 @@ spec:
                         type: integer
                       rdmaMode:
                         description: |-
-                          RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                          (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                          RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                          (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                           the flavor's rdma.mode when unset.
                         enum:
                         - HostNetwork

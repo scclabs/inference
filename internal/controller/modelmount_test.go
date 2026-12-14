@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 )
 
 // noKindReader reports the ModelHub group as unserved, the way a RESTMapper
@@ -42,7 +43,7 @@ type noKindReader struct{ client.Reader }
 
 func (r noKindReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	gvk := obj.GetObjectKind().GroupVersionKind()
-	if gvk.Group == modelDockAPIGroup {
+	if gvk.Group == modelhub.APIGroup {
 		return &meta.NoKindMatchError{GroupKind: gvk.GroupKind()}
 	}
 	return r.Reader.Get(ctx, key, obj, opts...)
@@ -65,7 +66,7 @@ func modelhubScheme(t *testing.T) *runtime.Scheme {
 // modelCacheObject builds a ModelCache with the given status mountSpec.
 func modelCacheObject(name string, status map[string]any) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+		"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 		"kind":       "ModelCache",
 		"metadata":   map[string]any{"name": name, "namespace": "team-a"},
 		"spec": map[string]any{
@@ -79,7 +80,7 @@ func modelCacheObject(name string, status map[string]any) *unstructured.Unstruct
 
 func inferServicGVK(kind string) schema.GroupVersionKind {
 	return schema.GroupVersionKind{
-		Group: modelDockAPIGroup, Version: modelDockAPIVersion, Kind: kind,
+		Group: modelhub.APIGroup, Version: modelhub.APIVersion, Kind: kind,
 	}
 }
 
@@ -96,7 +97,7 @@ func TestResolveModelMountBindsReadyCacheClaim(t *testing.T) {
 			},
 		}),
 	)
-	res, err := r.resolveModelMount(context.Background(), modelService())
+	res, err := r.effectiveModelResolver().ResolveModel(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
@@ -116,7 +117,7 @@ func TestResolveModelMountFallsBackToSpecPVC(t *testing.T) {
 		"pvcName": "shared-rwx-models",
 	}
 	r := mountReconciler(t, modelArtifact(), cache)
-	res, err := r.resolveModelMount(context.Background(), modelService())
+	res, err := r.effectiveModelResolver().ResolveModel(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
@@ -129,7 +130,7 @@ func TestResolveModelMountFallsBackToSpecPVC(t *testing.T) {
 func TestResolveModelMountWaitsForUnresolvedCache(t *testing.T) {
 	r := mountReconciler(t, modelArtifact(),
 		modelCacheObject("qwen2-cache", map[string]any{"phase": "WarmingUp"}))
-	if res, err := r.resolveModelMount(context.Background(), modelService()); err != nil || res.Ready {
+	if res, err := r.effectiveModelResolver().ResolveModel(context.Background(), modelService()); err != nil || res.Ready {
 		t.Fatalf("ready = %v err = %v, want a pending cache", res.Ready, err)
 	}
 }
@@ -139,7 +140,7 @@ func TestResolveModelMountWaitsForUnresolvedCache(t *testing.T) {
 func TestResolveModelMountFailsWithoutModelHubOrPVC(t *testing.T) {
 	r := mountReconciler(t)
 	r.APIReader = noKindReader{r.Client}
-	res, err := r.resolveModelMount(context.Background(), modelService())
+	res, err := r.effectiveModelResolver().ResolveModel(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
@@ -155,7 +156,7 @@ func TestResolveModelMountFailsWithoutModelHubOrPVC(t *testing.T) {
 // failure from an absent CRD and must be reported as such.
 func TestResolveModelMountFailsWhenArtifactMissing(t *testing.T) {
 	r := mountReconciler(t)
-	res, err := r.resolveModelMount(context.Background(), modelService())
+	res, err := r.effectiveModelResolver().ResolveModel(context.Background(), modelService())
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
@@ -191,7 +192,7 @@ func TestResolveModelMountKeepsConfiguredPVC(t *testing.T) {
 			svc := modelService()
 			svc.Spec.ModelRef.PVCName = "shared-models"
 			svc.Spec.ModelRef.SubPath = "qwen3"
-			res, err := r.resolveModelMount(context.Background(), svc)
+			res, err := r.effectiveModelResolver().ResolveModel(context.Background(), svc)
 			if err != nil {
 				t.Fatalf("resolveModelMount: %v", err)
 			}
@@ -204,7 +205,7 @@ func TestResolveModelMountKeepsConfiguredPVC(t *testing.T) {
 
 func modelArtifact() *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+		"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 		"kind":       "ModelArtifact",
 		"metadata":   map[string]any{"name": "qwen2", "namespace": "team-a"},
 		"spec":       map[string]any{"ociDigest": "sha256:deadbeef"},

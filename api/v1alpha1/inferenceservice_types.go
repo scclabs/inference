@@ -417,6 +417,24 @@ type AutoscalingSpec struct {
 	ScaleToZeroActivatorService string `json:"scaleToZeroActivatorService,omitempty"`
 }
 
+// CanaryEngineOverrides optionally overrides container image, arguments, or model
+// checkpoint subdirectory on the Canary Deployment so canary rollouts can test a
+// new revision side-by-side with the primary serving pool.
+type CanaryEngineOverrides struct {
+	// Image overrides spec.engine.image for canary pods.
+	// +optional
+	Image string `json:"image,omitempty"`
+	// Args overrides spec.engine.args for canary pods.
+	// +optional
+	Args []string `json:"args,omitempty"`
+	// ExtraArgs appends or overrides spec.engine.extraArgs for canary pods.
+	// +optional
+	ExtraArgs []string `json:"extraArgs,omitempty"`
+	// CheckpointSubPath overrides spec.modelRef.checkpointSubPath for canary pods.
+	// +optional
+	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
+}
+
 // RolloutSpec configures staged deployment updates or canary splits.
 type RolloutSpec struct {
 	// +kubebuilder:default=RollingUpdate
@@ -426,6 +444,10 @@ type RolloutSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	CanaryWeight int32 `json:"canaryWeight,omitempty"`
+	// CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
+	// independently from the primary Deployment.
+	// +optional
+	CanaryEngineOverrides *CanaryEngineOverrides `json:"canaryEngineOverrides,omitempty"`
 	// +optional
 	MaxSurge int32 `json:"maxSurge,omitempty"`
 	// +optional
@@ -509,6 +531,9 @@ type InferenceServiceSpec struct {
 	BillingMode BillingMode `json:"billingMode,omitempty"`
 	// +optional
 	QueueName string `json:"queueName,omitempty"`
+	// InstanceType is a legacy metadata label field.
+	// Deprecated: use spec.instanceTypeRef (for cluster-scoped InstanceType flavors)
+	// or standard propagated metadata labels instead.
 	// +optional
 	InstanceType string `json:"instanceType,omitempty"`
 	// InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1

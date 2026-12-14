@@ -16,7 +16,8 @@
 关键特性：
 - **多拓扑与自定义引擎**：支持 `SingleNode`、`MultiNode`（vLLM Ray / SGLang + `LeaderWorkerSet`）、`Disaggregated`（Prefill + Decode 独立池与可选 `pd-router` 数据面协调器）、`Auto` 自动推导，以及 `vllm`/`sglang`/`triton`/`custom`（自定义 `command`/`args`/`workingDir`/`servingPort` 与标准 `INFERSVC_*`/RDMA 环境变量自动注入）。
 - **大规模调度与韧性自愈**：原生支持 Volcano / scheduler-plugins Gang Scheduling `PodGroup`、Spot 抢占感知与先扩后缩（Surge-before-Evict）及 `ModelRoute` 自动故障转移、GPU/RDMA 节点故障检测自动摘流与驱逐自愈（`hardwareFaultHealing`）、结构化 Pod 失败根因诊断（`status.failureDiagnosis`），以及 `ttlSecondsAfterReady`/`idleStopSeconds` 自动关停。
-- **灵活模型源与多类型存储挂载**：支持直挂 `PVC`（含 `checkpointSubPath` 训练检查点热切换）、`storageUri` 远端拉取、`ModelHub` 可插拔适配器，以及 `emptyDir`（编译缓存盘）/`configMap`/`secret`/`csi` 多样化卷挂载。
+- **零外部私有 CRD 强依赖与灵活模型源**：开箱即用原生支持直挂 `PVC`（含 `checkpointSubPath` 训练检查点热切换）、`storageUri` 远端拉取、独立 `LoRABinding.spec.adapterSource`（无需 ModelHub）以及 `emptyDir`（编译缓存盘）/`configMap`/`secret`/`csi` 多样化卷挂载；`ModelHub` 与 `Workspace InstanceType` 以端口/适配器（`internal/ports` + `internal/adapters`）按需开启（默认关闭）。
+- **默认零信任安全与万级规模控制面**：Webhook 与 Reconciler 共用 `pkg/inferpack.SecurityPolicy`（SSRF/PromQL 跨租户防注入、镜像与 CSI 白名单、默认 RDMA `IB` 禁用隐式 `HostNetwork`、Rollout 仅允许 IP Pod Endpoint 与可选 mTLS/Bearer Token）；内置 `FingerprintCache` + `SpecHash` 稳态零写、`PodHealthIndex`/`NodeHealthIndex` O(1) 索引与四控制器统一三层分片（StatefulSet 自动序号感知）。
 - **llm-d InferencePool、InferenceObjective 与 KEDA**：支持 Dedicated/Shared/Disabled EPP 模式与 GAIE `InferenceObjective` 优先级/SLO 映射；KEDA 缺失时清晰上报 `KEDACRDAbsent`，绝不错误回退至 CPU HPA。
 
 ## 快速开始
@@ -49,7 +50,7 @@ kubectl get isvc,lora,rchan,mroute -A
 本地校验：
 
 ```bash
-make manifests generate fmt vet && make check-consistency && make test && make lint && make helm-lint
+make manifests generate fmt vet && make check-consistency && make test-race && make fuzz && make lint && make helm-lint
 ```
 
 ## 文档索引

@@ -84,7 +84,7 @@ spec:
 
 ## LoRABinding
 
-将 LoRA 适配器挂载至 `SharedMultiLoRA` 基座池：
+将 LoRA 适配器挂载至 `SharedMultiLoRA` 基座池（支持通过 `adapterSource` 直挂 PVC/URI 零依赖运行，或开启 `ModelHub` 后通过 `adapterArtifactRef` 绑定）：
 
 ```yaml
 apiVersion: infer.scclabs.dev/v1alpha1
@@ -94,9 +94,12 @@ metadata:
   namespace: forge-acme
 spec:
   exposedModelName: "acme/finance-copilot:v1.2"
-  adapterArtifactRef:
-    namespace: forge-acme
-    name: finance-qwen3-lora-r32
+  adapterSource:                         # 独立集群推荐：无需 ModelHub
+    pvcName: lora-adapters-pvc
+    subPath: finance-v1.2
+  # adapterArtifactRef:                  # 开启 ModelHub 适配器时可选
+  #   namespace: forge-acme
+  #   name: finance-qwen3-lora-r32
   targetBaseServiceRef:
     namespace: infer-shared
     name: qwen3-32b-shared-base

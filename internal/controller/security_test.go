@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -105,7 +106,7 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 	ctx := context.Background()
 
 	secretArt := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+		"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 		"kind":       "ModelArtifact",
 		"metadata":   map[string]any{"name": "private-weights", "namespace": "tenant-victim"},
 		"spec":       map[string]any{"ociDigest": "sha256:topsecret"},
@@ -123,7 +124,7 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(secretArt, attackerSvc).Build()
 	r := &InferenceServiceReconciler{Client: c, APIReader: c, Scheme: s, Now: time.Now}
 
-	res, err := r.resolveModelMount(ctx, attackerSvc)
+	res, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
 		t.Fatalf("resolveModelMount: %v", err)
 	}
@@ -136,7 +137,7 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 
 	// Missing artifact in another namespace must also fail with CrossNamespaceDenied, not reveal existence.
 	attackerSvc.Spec.ModelRef.Name = "nonexistent-secret"
-	resMissing, err := r.resolveModelMount(ctx, attackerSvc)
+	resMissing, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
 		t.Fatalf("resolveModelMount missing: %v", err)
 	}
@@ -150,7 +151,7 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	attackerSvc.Spec.ModelRef.Name = "private-weights"
-	resAllowed, err := r.resolveModelMount(ctx, attackerSvc)
+	resAllowed, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
 		t.Fatalf("resolveModelMount allowed: %v", err)
 	}

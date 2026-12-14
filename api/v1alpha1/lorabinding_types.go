@@ -33,12 +33,35 @@ const (
 	LoRAPhaseFailed       LoRABindingPhase = "Failed"
 )
 
-// LoRABindingSpec binds a LoRA adapter ModelArtifact onto a SharedMultiLoRA base InferenceService.
+// LoRAAdapterSource locates a LoRA adapter directly via a PVC or remote storage URI
+// without requiring ModelHub CRDs.
+type LoRAAdapterSource struct {
+	// PVCName mounts or references an existing PVC in the base service namespace.
+	// +optional
+	PVCName string `json:"pvcName,omitempty"`
+	// SubPath selects the adapter directory inside the PVC.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// StorageURI specifies a remote LoRA adapter URI (e.g. s3://..., hf://..., gs://...).
+	// +optional
+	StorageURI string `json:"storageUri,omitempty"`
+}
+
+// LoRABindingSpec binds a LoRA adapter onto a SharedMultiLoRA base InferenceService,
+// sourced either from a ModelHub ModelArtifact (adapterArtifactRef) or directly from
+// a PVC/storageUri (adapterSource).
 type LoRABindingSpec struct {
 	// +kubebuilder:validation:MinLength=1
-	ExposedModelName     string    `json:"exposedModelName"`
-	AdapterArtifactRef   ObjectRef `json:"adapterArtifactRef"`
-	TargetBaseServiceRef ObjectRef `json:"targetBaseServiceRef"`
+	ExposedModelName string `json:"exposedModelName"`
+	// AdapterArtifactRef optionally references a ModelHub ModelArtifact when the ModelHub
+	// adapter is enabled.
+	// +optional
+	AdapterArtifactRef ObjectRef `json:"adapterArtifactRef,omitempty"`
+	// AdapterSource optionally locates the LoRA adapter directly via PVC or storageUri
+	// without requiring ModelHub.
+	// +optional
+	AdapterSource        *LoRAAdapterSource `json:"adapterSource,omitempty"`
+	TargetBaseServiceRef ObjectRef          `json:"targetBaseServiceRef"`
 }
 
 // LoRABindingStatus reports validation, loaded replica count, and EPP registration.

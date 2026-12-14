@@ -36,6 +36,15 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: test-race
+test-race: manifests generate fmt vet setup-envtest ## Run tests with the Go race detector.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+
+.PHONY: fuzz
+fuzz: ## Run native Go fuzz smoke tests on input validators.
+	go test -fuzz=FuzzValidatorsNeverPanic -fuzztime=5s ./pkg/inferpack/...
+	go test -fuzz=FuzzSecurityAndRouteValidators -fuzztime=5s ./pkg/inferpack/...
+
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
 	"$(GOLANGCI_LINT)" run

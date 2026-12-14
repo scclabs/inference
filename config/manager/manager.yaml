@@ -22,6 +22,11 @@ spec:
       control-plane: controller-manager
       app.kubernetes.io/name: infersvc
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   template:
     metadata:
       annotations:
@@ -39,8 +44,17 @@ spec:
       - command:
         - /manager
         args:
-          - --leader-elect
+          - --leader-elect=true
           - --health-probe-bind-address=:8081
+          - --default-rdma-mode=IB
+          - --allow-tenant-host-network=false
+          - --enable-modelhub-adapter=false
+          - --enable-workspace-adapter=false
+        env:
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
         image: controller:latest
         name: manager
         ports:
