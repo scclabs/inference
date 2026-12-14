@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 )
 
 // adapterArtifact builds a ModelArtifact fixture. An empty baseDigest omits
@@ -43,7 +44,7 @@ func adapterArtifact(name string, rank int64, baseDigest string) *unstructured.U
 		spec["baseModelRef"] = map[string]any{"ociDigest": baseDigest}
 	}
 	obj := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+		"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 		"kind":       "ModelArtifact",
 		"metadata":   map[string]any{"name": name, "namespace": "team-a"},
 		"spec":       spec,

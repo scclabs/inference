@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   generated:
-    name: Generated files are up to date
+    name: Generated files and consistency checks
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,8 +26,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v4.0.1
+
       - name: Regenerate CRDs, RBAC, and DeepCopy methods
         run: make manifests generate
+
+      - name: Run consistency checks
+        run: make check-consistency
 
       - name: Fail if regeneration changed tracked or new files
         run: |
@@ -58,8 +66,27 @@ jobs:
       - name: Run golangci-lint
         run: make lint
 
+  security:
+    name: Vulnerability scan (govulncheck)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up latest patched Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   test:
-    name: Unit and envtest integration tests
+    name: Unit, race, fuzz, and envtest integration tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -74,11 +101,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run tests with envtest
-        run: make test
+      - name: Run tests with envtest and race detector
+        run: make test-race
+
+      - name: Run native fuzz smoke tests
+        run: make fuzz
 
   helm:
-    name: Helm chart lint and render
+    name: Helm chart lint and render matrix
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,5 +123,19 @@ jobs:
         with:
           version: v4.0.1
 
-      - name: Lint and render the chart
-        run: make helm-lint helm-template
+      - name: Lint and render the chart across deployment profiles
+        run: |
+          make helm-lint helm-template
+          helm template infersvc charts/infersvc --namespace infersvc-system \
+            --set webhook.enabled=true \
+            --set epp.defaultMode=Shared --set epp.shared.enabled=true \
+            --set sharding.totalShards=4 --set sharding.useStatefulSet=true \
+            --set integrations.modelhub.enabled=true --set integrations.workspace.enabled=true \
+            --set metrics.secureServing=true --set pdb.enabled=true >/dev/null
+          helm template infersvc charts/infersvc --namespace infersvc-system \
+            --set epp.defaultMode=Disabled \
+            --set features.hardwareFaultHealing.enabled=false \
+            --set integrations.keda.enabled=false \
+            --set integrations.lws.enabled=false \
+            --set integrations.gateway.enabled=false \
+            --set integrations.gang.enabled=false >/dev/null

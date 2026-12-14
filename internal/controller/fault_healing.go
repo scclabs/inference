@@ -42,13 +42,28 @@ var defaultUnhealthyNodeConditions = []string{
 	"DCGMHealthError",
 }
 
-func inspectNodeHealth(node *corev1.Node, customUnhealthyConds []string) (faultReason string, spotPreempting bool) {
+// DefaultUnhealthyNodeTaints lists node taint key[=value] pairs recognized as fatal hardware faults.
+var DefaultUnhealthyNodeTaints = []string{
+	"nvidia.com/gpu=unhealthy",
+	"nodehealth.scclabs.dev/unhealthy",
+	"node.kubernetes.io/out-of-service",
+}
+
+func inspectNodeHealthWithTaints(
+	node *corev1.Node,
+	customUnhealthyConds []string,
+	customUnhealthyTaints []string,
+) (faultReason string, spotPreempting bool) {
 	if node == nil {
 		return "", false
 	}
 	unhealthySet := defaultUnhealthyNodeConditions
 	if len(customUnhealthyConds) > 0 {
 		unhealthySet = customUnhealthyConds
+	}
+	taintRules := DefaultUnhealthyNodeTaints
+	if len(customUnhealthyTaints) > 0 {
+		taintRules = customUnhealthyTaints
 	}
 
 	for _, cond := range node.Status.Conditions {
@@ -65,12 +80,8 @@ func inspectNodeHealth(node *corev1.Node, customUnhealthyConds []string) (faultR
 	for _, taint := range node.Spec.Taints {
 		keyLower := strings.ToLower(taint.Key)
 		valLower := strings.ToLower(taint.Value)
-		if faultReason == "" {
-			if (keyLower == "nvidia.com/gpu" && valLower == "unhealthy") ||
-				keyLower == "nodehealth.scclabs.dev/unhealthy" ||
-				keyLower == "node.kubernetes.io/out-of-service" {
-				faultReason = fmt.Sprintf("NodeTaint %s=%s", taint.Key, taint.Value)
-			}
+		if faultReason == "" && matchesUnhealthyTaint(keyLower, valLower, taintRules) {
+			faultReason = fmt.Sprintf("NodeTaint %s=%s", taint.Key, taint.Value)
 		}
 		if strings.Contains(keyLower, "spot-preempt") ||
 			strings.Contains(keyLower, "preempting") ||
@@ -84,11 +95,31 @@ func inspectNodeHealth(node *corev1.Node, customUnhealthyConds []string) (faultR
 	return faultReason, spotPreempting
 }
 
+func matchesUnhealthyTaint(keyLower, valLower string, rules []string) bool {
+	for _, rule := range rules {
+		r := strings.ToLower(strings.TrimSpace(rule))
+		if r == "" {
+			continue
+		}
+		if k, v, hasVal := strings.Cut(r, "="); hasVal {
+			if keyLower == k && valLower == v {
+				return true
+			}
+		} else if keyLower == r {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
 	ctx context.Context,
 	svc *v1.InferenceService,
 	pods []corev1.Pod,
 ) (isolatedCount int32, nodePreempting bool, faultSummary string, err error) {
+	if r.DisableHardwareFaultHealing {
+		return 0, false, "", nil
+	}
 	healCfg := hardwareHealingConfig(svc)
 	healingEnabled := healCfg != nil && healCfg.Enabled
 	checkSpot := svc.Spec.BillingMode == v1.BillingModeSpot
@@ -112,7 +143,7 @@ func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
 			continue
 		}
 
-		faultReason, spotPreempt := inspectNodeHealth(node, customConds)
+		faultReason, spotPreempt := inspectNodeHealthWithTaints(node, customConds, r.UnhealthyNodeTaints)
 		if checkSpot && spotPreempt {
 			nodePreempting = true
 		}
@@ -131,6 +162,44 @@ func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
 		}
 	}
 	return isolatedCount, nodePreempting, faultSummary, nil
+}
+
+// inspectHostNodesFast checks host node health in O(1) via NodeHealthIndex.
+// Returns (needsPodHealing, spotPreempting) so steady-state reconciles skip
+// listing Pods entirely when all host nodes are healthy.
+func (r *InferenceServiceReconciler) inspectHostNodesFast(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	hostNodes []string,
+) (needsPodHealing bool, nodePreempting bool, err error) {
+	if r.DisableHardwareFaultHealing || len(hostNodes) == 0 {
+		return false, false, nil
+	}
+	healCfg := hardwareHealingConfig(svc)
+	healingEnabled := healCfg != nil && healCfg.Enabled
+	checkSpot := svc.Spec.BillingMode == v1.BillingModeSpot
+	if !healingEnabled && !checkSpot {
+		return false, false, nil
+	}
+	_, _, customConds := resolveHealingOptions(healCfg)
+	nodeCache := make(map[string]*corev1.Node, len(hostNodes))
+	for _, nodeName := range hostNodes {
+		node, ok, getErr := r.lookupNodeCached(ctx, nodeName, nodeCache)
+		if getErr != nil {
+			return false, false, getErr
+		}
+		if !ok || node == nil {
+			continue
+		}
+		faultReason, spotPreempt := inspectNodeHealthWithTaints(node, customConds, r.UnhealthyNodeTaints)
+		if checkSpot && spotPreempt {
+			nodePreempting = true
+		}
+		if healingEnabled && faultReason != "" {
+			needsPodHealing = true
+		}
+	}
+	return needsPodHealing, nodePreempting, nil
 }
 
 func hardwareHealingConfig(svc *v1.InferenceService) *v1.InferHardwareFaultHealingSpec {
@@ -164,10 +233,20 @@ func (r *InferenceServiceReconciler) lookupNodeCached(
 	cache map[string]*corev1.Node,
 ) (*corev1.Node, bool, error) {
 	if node, cached := cache[nodeName]; cached {
-		return node, true, nil
+		return node, node != nil, nil
 	}
+	// Fast path: O(1) memory lookup from NodeHealthIndex (zero APIServer I/O).
+	if r.NodeIndex != nil && r.NodeIndex.IsInitialized() {
+		if node, ok := r.NodeIndex.Get(nodeName); ok {
+			cache[nodeName] = node
+			return node, true, nil
+		}
+		cache[nodeName] = nil
+		return nil, false, nil
+	}
+	// Cache-backed client Get (uses Node informer when registered, falls back cleanly in fake/envtest).
 	var n corev1.Node
-	err := r.reader().Get(ctx, types.NamespacedName{Name: nodeName}, &n)
+	err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &n)
 	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 		cache[nodeName] = nil
 		return nil, false, nil

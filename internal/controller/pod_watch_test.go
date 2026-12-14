@@ -144,7 +144,13 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 
 		It("leaves CRD objects unfiltered by label selector", func() {
 			opts := CacheOptions()
-			Expect(opts.ByObject).To(HaveLen(4), "only Pod, Deployment, Service, ConfigMap are label-filtered")
+			for obj := range opts.ByObject {
+				switch obj.(type) {
+				case *v1.InferenceService, *v1.LoRABinding, *v1.ModelRoute, *v1.RolloutChannel:
+					Fail("CRD objects must not be filtered by label selector in default CacheOptions")
+				}
+			}
+			Expect(opts.ByObject).To(HaveLen(8), "Pod, Deployment, Service, ConfigMap, PDB, NetworkPolicy, EndpointSlice, and stripped Node are configured")
 		})
 	})
 })

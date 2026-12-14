@@ -24,7 +24,7 @@ rules:
     resources: ["deployments"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
-    resources: ["services", "configmaps"{{ if ne .Values.epp.defaultMode "Shared" }}, "serviceaccounts"{{ end }}]
+    resources: ["services", "configmaps"{{ if eq .Values.epp.defaultMode "Dedicated" }}, "serviceaccounts"{{ end }}]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
     resources: ["events"]
@@ -38,23 +38,38 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-  {{- if ne .Values.epp.defaultMode "Shared" }}
+  {{- if eq .Values.epp.defaultMode "Dedicated" }}
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   {{- end }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gateway")) "true" }}
   - apiGroups: ["inference.networking.x-k8s.io"]
     resources: ["inferenceobjectives"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: ["inference.networking.x-k8s.io"]
     resources: ["inferencemodelrewrites"]
     verbs: ["get", "list", "watch"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "patch", "delete"]
+    verbs: ["get", "list", "watch"{{ if .Values.features.hardwareFaultHealing.enabled }}, "patch", "delete"{{ end }}]
   - apiGroups: [""]
-    resources: ["nodes", "namespaces"]
+    resources: ["namespaces"{{ if .Values.features.hardwareFaultHealing.enabled }}, "nodes"{{ end }}]
     verbs: ["get", "list", "watch"]
+  {{- if .Values.security.requireSecretMountLabel }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  {{- end }}
+  {{- if .Values.metrics.secureServing }}
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+  {{- end }}
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]

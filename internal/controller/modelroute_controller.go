@@ -51,16 +51,24 @@ const (
 )
 
 // ModelRouteReconciler compiles ModelRoute resources into Gateway API HTTPRoutes
-// with automatic failover to FallbackServiceRef on primary Spot preemption or outage.
+// with automatic failover to FallbackServiceRef on primary Spot preemption or outage
+// and dynamic target ServingPort resolution.
 type ModelRouteReconciler struct {
 	client.Client
-	APIReader               client.Reader
-	Scheme                  *runtime.Scheme
-	Recorder                events.EventRecorder
-	MaxConcurrentReconciles int
+	APIReader                 client.Reader
+	Scheme                    *runtime.Scheme
+	Recorder                  events.EventRecorder
+	MaxConcurrentReconciles   int
+	ShardID                   int
+	TotalShards               int
+	DisableGatewayIntegration bool
 }
 
 func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if !OwnsShard(req.Namespace, req.Name, r.ShardID, r.TotalShards) {
+		return ctrl.Result{}, nil
+	}
+
 	var route v1.ModelRoute
 	if err := r.Get(ctx, req.NamespacedName, &route); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -111,7 +119,7 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, nil
 	}
 
-	failoverActive, failoverReason, err := r.evaluateAutoFailover(ctx, &route)
+	failoverActive, failoverReason, backendPorts, fallbackPort, err := r.evaluateBackendsAndFailover(ctx, &route)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -133,10 +141,17 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
-	httpRoute := inferpack.RenderHTTPRouteWithFailover(&route, failoverActive)
-	applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
-	if err != nil {
-		return ctrl.Result{}, err
+	applied := false
+	if !r.DisableGatewayIntegration {
+		httpRoute := inferpack.RenderHTTPRouteWithOptions(&route, inferpack.HTTPRouteOptions{
+			FailoverActive: failoverActive,
+			BackendPorts:   backendPorts,
+			FallbackPort:   fallbackPort,
+		})
+		applied, err = serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	route.Status.Phase = v1.ModelRouteReady
@@ -146,7 +161,10 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	reason := "HTTPRouteSynced"
 	msg := "Gateway HTTPRoute synchronized"
-	if !applied {
+	if r.DisableGatewayIntegration {
+		reason = "GatewayIntegrationDisabled"
+		msg = "Gateway API integration disabled; route metadata validated"
+	} else if !applied {
 		reason = "GatewayAPIAbsent"
 		msg = "Gateway API HTTPRoute CRD absent; route metadata validated"
 	}
@@ -160,29 +178,28 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
-func (r *ModelRouteReconciler) evaluateAutoFailover(ctx context.Context, route *v1.ModelRoute) (bool, string, error) {
-	if route.Spec.FallbackServiceRef == nil || route.Spec.FallbackServiceRef.Name == "" {
-		return false, "", nil
-	}
-	if route.Spec.AutoFailover != nil && !*route.Spec.AutoFailover {
-		return false, "", nil
-	}
+func (r *ModelRouteReconciler) evaluateBackendsAndFailover(
+	ctx context.Context,
+	route *v1.ModelRoute,
+) (failoverActive bool, failoverReason string, backendPorts map[string]int32, fallbackPort int32, err error) {
+	backendPorts = make(map[string]int32, len(route.Spec.Backends)+1)
 
 	var observedPrimary int
 	var healthyPrimary int
 	var unhealthyReasons []string
 	for _, b := range route.Spec.Backends {
-		if b.Weight == 0 {
-			continue
-		}
 		ns := defaultNamespace(b.ServiceRef.Namespace, route.Namespace)
 		var svc v1.InferenceService
-		err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: b.ServiceRef.Name}, &svc)
-		if apierrors.IsNotFound(err) {
+		getErr := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: b.ServiceRef.Name}, &svc)
+		if apierrors.IsNotFound(getErr) {
 			continue
 		}
-		if err != nil {
-			return false, "", err
+		if getErr != nil {
+			return false, "", nil, 0, getErr
+		}
+		backendPorts[ns+"/"+b.ServiceRef.Name] = inferpack.EffectiveServingPort(&svc)
+		if b.Weight == 0 {
+			continue
 		}
 		observedPrimary++
 		if isServiceHealthyForTraffic(&svc) {
@@ -191,23 +208,33 @@ func (r *ModelRouteReconciler) evaluateAutoFailover(ctx context.Context, route *
 			unhealthyReasons = append(unhealthyReasons, fmt.Sprintf("%s/%s=%s", ns, svc.Name, svc.Status.Phase))
 		}
 	}
-	if observedPrimary == 0 || healthyPrimary > 0 {
-		return false, "", nil
+
+	if route.Spec.FallbackServiceRef == nil || route.Spec.FallbackServiceRef.Name == "" {
+		return false, "", backendPorts, 0, nil
 	}
 
 	fbNS := defaultNamespace(route.Spec.FallbackServiceRef.Namespace, route.Namespace)
 	var fbSvc v1.InferenceService
-	if err := r.Get(ctx, types.NamespacedName{Namespace: fbNS, Name: route.Spec.FallbackServiceRef.Name}, &fbSvc); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, "", nil
+	if getErr := r.Get(ctx, types.NamespacedName{Namespace: fbNS, Name: route.Spec.FallbackServiceRef.Name}, &fbSvc); getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			return false, "", backendPorts, 0, nil
 		}
-		return false, "", err
+		return false, "", nil, 0, getErr
+	}
+	fallbackPort = inferpack.EffectiveServingPort(&fbSvc)
+	backendPorts[fbNS+"/"+fbSvc.Name] = fallbackPort
+
+	if route.Spec.AutoFailover != nil && !*route.Spec.AutoFailover {
+		return false, "", backendPorts, fallbackPort, nil
+	}
+	if observedPrimary == 0 || healthyPrimary > 0 {
+		return false, "", backendPorts, fallbackPort, nil
 	}
 	if !isServiceHealthyForTraffic(&fbSvc) {
-		return false, "", nil
+		return false, "", backendPorts, fallbackPort, nil
 	}
 	return true, fmt.Sprintf("Shifted traffic to fallback %s/%s (primary backends unavailable: %v)",
-		fbNS, fbSvc.Name, unhealthyReasons), nil
+		fbNS, fbSvc.Name, unhealthyReasons), backendPorts, fallbackPort, nil
 }
 
 func isServiceHealthyForTraffic(svc *v1.InferenceService) bool {
@@ -275,6 +302,9 @@ func (r *ModelRouteReconciler) validateCrossNamespaceBackends(ctx context.Contex
 }
 
 func (r *ModelRouteReconciler) deleteOwnedHTTPRoute(ctx context.Context, route *v1.ModelRoute) error {
+	if r.DisableGatewayIntegration {
+		return nil
+	}
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(schema.GroupVersionKind{
 		Group: gatewayAPIGroup, Version: "v1", Kind: "HTTPRoute",
@@ -364,7 +394,7 @@ func (r *ModelRouteReconciler) routesForIndex(ctx context.Context, field, value 
 			Namespace: routes.Items[i].Namespace, Name: routes.Items[i].Name,
 		}})
 	}
-	return reqs
+	return filterRequestsByShard(reqs, r.ShardID, r.TotalShards)
 }
 
 func (r *ModelRouteReconciler) routesForService(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -406,11 +436,16 @@ func (r *ModelRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	bldr := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.ModelRoute{}, builder.WithPredicates(specOrMetaChangedPredicate())).
+		For(&v1.ModelRoute{}, builder.WithPredicates(
+			specOrMetaChangedPredicate(),
+			shardPredicate(r.ShardID, r.TotalShards),
+		)).
 		Watches(&v1.InferenceService{},
 			handler.EnqueueRequestsFromMapFunc(r.routesForService),
 			builder.WithPredicates(serviceHealthForRoutePredicate()))
-	bldr = watchFirstInstalledGVK(mgr, bldr, referenceGrantObjectGVKs, r.routesForReferenceGrant)
+	if !r.DisableGatewayIntegration {
+		bldr = watchFirstInstalledGVK(mgr, bldr, referenceGrantObjectGVKs, r.routesForReferenceGrant)
+	}
 	return bldr.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("modelroute").

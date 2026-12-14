@@ -30,10 +30,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/controller"
+	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/internal/rollout"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -50,6 +52,8 @@ func init() {
 
 func main() {
 	var metricsAddr string
+	var secureMetrics bool
+	var enablePerServiceMetrics bool
 	var probeAddr string
 	var enableLeaderElection bool
 	var enableHTTP2 bool
@@ -59,17 +63,47 @@ func main() {
 	var maxConcurrentReconciles int
 	var prometheusAddress string
 	var enableRolloutHTTP bool
+	var rolloutTLSCAFile string
+	var rolloutClientCertFile string
+	var rolloutClientKeyFile string
+	var rolloutBearerTokenFile string
+	var rolloutMaxConcurrency int
 	var defaultEPPMode string
 	var sharedEPPService string
 	var shardID int
 	var totalShards int
+	var enableShardLabelFilter bool
+	var watchNamespaces string
 	var enableModelHubAdapter bool
 	var enableWorkspaceAdapter bool
+	var enableGangIntegration bool
+	var enableLWSIntegration bool
+	var enableGatewayIntegration bool
+	var enableKEDAIntegration bool
+	var enableHardwareFaultHealing bool
 	var propagateLabelPrefixes string
+	var propagateAnnotationPrefixes string
+	var tenantLabelKey string
+	var spotTolerationKey string
+	var defaultRDMAMode string
+	var unhealthyNodeTaints string
+	var defaultTrainTaskGroup string
+	var defaultTrainTaskKind string
 	var allowedFetcherPrefixes string
 	var allowedEPPPrefixes string
 	var allowedPromHosts string
+	var allowedCSIDrivers string
+	var enforceCSIDriverAllowlist bool
+	var allowCustomPromAddr bool
+	var allowCustomMetricQueries bool
+	var allowTenantHostNetwork bool
+	var requireSecretMountLabel bool
+
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to.")
+	flag.BoolVar(&secureMetrics, "metrics-secure", false,
+		"Serve metrics over HTTPS with Kubernetes TokenReview/SubjectAccessReview auth.")
+	flag.BoolVar(&enablePerServiceMetrics, "enable-per-service-metrics", true,
+		"Emit high-cardinality per-service Prometheus gauges alongside aggregated infersvc_services_by_phase.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server.")
@@ -81,30 +115,87 @@ func main() {
 		"Default Prometheus server address for KEDA autoscaling triggers.")
 	flag.BoolVar(&enableRolloutHTTP, "enable-rollout-http-control", false,
 		"Enable direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.")
+	flag.StringVar(&rolloutTLSCAFile, "rollout-tls-ca-file", "",
+		"Optional CA bundle file enabling HTTPS for RolloutChannel control calls.")
+	flag.StringVar(&rolloutClientCertFile, "rollout-client-cert-file", "",
+		"Optional mTLS client certificate file for RolloutChannel control calls.")
+	flag.StringVar(&rolloutClientKeyFile, "rollout-client-key-file", "",
+		"Optional mTLS client key file for RolloutChannel control calls.")
+	flag.StringVar(&rolloutBearerTokenFile, "rollout-bearer-token-file", "",
+		"Optional file containing a Bearer token for RolloutChannel control calls.")
+	flag.IntVar(&rolloutMaxConcurrency, "rollout-max-concurrency", rollout.DefaultMaxBroadcastConcurrency,
+		"Maximum concurrent HTTP control requests per RolloutChannel broadcast.")
 	flag.StringVar(&defaultEPPMode, "default-epp-mode", string(v1.EPPModeDedicated),
 		"Default EPP mode for InferenceServices: Dedicated, Shared, or Disabled.")
 	flag.StringVar(&sharedEPPService, "shared-epp-service", "infersvc-system/infersvc-shared-epp",
 		"Namespace/Name of the shared EPP Service when default-epp-mode or eppMode is Shared.")
-	flag.IntVar(&shardID, "shard-id", 0, "Zero-based shard index for horizontally sharded managers.")
+	flag.IntVar(&shardID, "shard-id", 0,
+		"Zero-based shard index for horizontally sharded managers (-1 parses StatefulSet POD_NAME ordinal).")
 	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
-	flag.BoolVar(&enableModelHubAdapter, "enable-modelhub-adapter", true,
+	flag.BoolVar(&enableShardLabelFilter, "enable-shard-label-filter", false,
+		"Scope CRD informer caches to infer.scclabs.dev/shard=<shard-id> for linear 100k+ memory scaling.")
+	flag.StringVar(&watchNamespaces, "watch-namespaces", "",
+		"Optional comma-separated list of namespaces to watch (empty watches all namespaces).")
+	flag.BoolVar(&enableModelHubAdapter, "enable-modelhub-adapter", false,
 		"Enable optional ModelHub ModelArtifact/ModelCache resolution adapter.")
-	flag.BoolVar(&enableWorkspaceAdapter, "enable-workspace-adapter", true,
+	flag.BoolVar(&enableWorkspaceAdapter, "enable-workspace-adapter", false,
 		"Enable optional Workspace cluster-scoped InstanceType resolution adapter.")
+	flag.BoolVar(&enableGangIntegration, "enable-gang-integration", true,
+		"Enable Volcano / scheduler-plugins PodGroup gang scheduling integration.")
+	flag.BoolVar(&enableLWSIntegration, "enable-lws-integration", true,
+		"Enable LeaderWorkerSet multi-node workload integration.")
+	flag.BoolVar(&enableGatewayIntegration, "enable-gateway-integration", true,
+		"Enable Gateway API HTTPRoute and GAIE InferencePool integration.")
+	flag.BoolVar(&enableKEDAIntegration, "enable-keda-integration", true,
+		"Enable KEDA ScaledObject / HTTPScaledObject autoscaling integration.")
+	flag.BoolVar(&enableHardwareFaultHealing, "enable-hardware-fault-healing", true,
+		"Enable Node health watching for GPU/RDMA hardware fault isolation and Spot preemption detection.")
 	flag.StringVar(&propagateLabelPrefixes, "propagate-label-prefixes",
 		strings.Join(inferpack.DefaultPropagateLabelPrefixes, ","),
 		"Comma-separated label prefixes propagated from InferenceService metadata to workload Pods.")
+	flag.StringVar(&propagateAnnotationPrefixes, "propagate-annotation-prefixes",
+		strings.Join(inferpack.DefaultPropagateAnnotationPrefixes, ","),
+		"Comma-separated annotation prefixes propagated from InferenceService metadata to workload Pods.")
+	flag.StringVar(&tenantLabelKey, "tenant-label-key", v1.LabelWorkspaceName,
+		"Optional metadata label key used for TenantCacheSalt before falling back to namespace.")
+	flag.StringVar(&spotTolerationKey, "spot-toleration-key", inferpack.DefaultSpotTolerationKey,
+		"Node taint key automatically tolerated by billingMode=Spot InferenceServices.")
+	flag.StringVar(&defaultRDMAMode, "default-rdma-mode", v1.RDMAModeIB,
+		"Default RDMA networking mode when WorkerResources.RDMAMode is omitted (IB, Multus, or HostNetwork).")
+	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
+		strings.Join(controller.DefaultUnhealthyNodeTaints, ","),
+		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
+	flag.StringVar(&defaultTrainTaskGroup, "default-traintask-group", "trainjob.scclabs.dev",
+		"Default upstream API group for RolloutChannel.spec.trainTaskRef when omitted.")
+	flag.StringVar(&defaultTrainTaskKind, "default-traintask-kind", "TrainTask",
+		"Default upstream Kind for RolloutChannel.spec.trainTaskRef when omitted.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
 	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.routingAndCache.eppImage.")
 	flag.StringVar(&allowedPromHosts, "allowed-prometheus-hosts", "",
 		"Comma-separated allowlist of hostnames allowed in spec.autoscaling.prometheusAddress.")
+	flag.StringVar(&allowedCSIDrivers, "allowed-csi-drivers", "",
+		"Comma-separated allowlist of inline CSI drivers permitted in spec.volumes[].csi.driver.")
+	flag.BoolVar(&enforceCSIDriverAllowlist, "enforce-csi-driver-allowlist", false,
+		"Reject inline CSI volumes unless their driver is listed in --allowed-csi-drivers.")
+	flag.BoolVar(&allowCustomPromAddr, "allow-custom-prometheus-address", true,
+		"Allow InferenceServices to override spec.autoscaling.prometheusAddress.")
+	flag.BoolVar(&allowCustomMetricQueries, "allow-custom-metric-queries", true,
+		"Allow InferenceServices to supply custom PromQL in spec.autoscaling.customMetricQueries.")
+	flag.BoolVar(&allowTenantHostNetwork, "allow-tenant-host-network", false,
+		"Allow tenant InferenceServices to request rdmaMode=HostNetwork without a cluster-scoped instanceTypeRef.")
+	flag.BoolVar(&requireSecretMountLabel, "require-secret-mount-label", false,
+		"Require Secrets mounted by InferenceService to carry infer.scclabs.dev/allow-mount=true.")
+
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	metrics.SetPerServiceMetricsEnabled(enablePerServiceMetrics)
+
+	resolvedShardID := controller.ResolveShardID(shardID, os.Getenv("POD_NAME"))
 
 	var tlsOpts []func(*tls.Config)
 	if !enableHTTP2 {
@@ -113,30 +204,68 @@ func main() {
 		})
 	}
 
+	metricsOpts := metricsserver.Options{
+		BindAddress:   metricsAddr,
+		SecureServing: secureMetrics,
+		TLSOpts:       tlsOpts,
+	}
+	if secureMetrics {
+		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+
 	restCfg := ctrl.GetConfigOrDie()
 	restCfg.QPS = float32(kubeAPIQPS)
 	restCfg.Burst = kubeAPIBurst
 
+	leaderElectionID := "infer.scclabs.dev"
+	if totalShards > 1 {
+		leaderElectionID = "infer.scclabs.dev-shard-" + strings.TrimSpace(os.Getenv("POD_NAME"))
+		if leaderElectionID == "infer.scclabs.dev-shard-" {
+			leaderElectionID = "infer.scclabs.dev-shard"
+		}
+	}
+
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
-		Cache:  controller.CacheOptions(),
-		Metrics: metricsserver.Options{
-			BindAddress: metricsAddr,
-			TLSOpts:     tlsOpts,
-		},
+		Cache: controller.CacheOptionsWithConfig(controller.CacheConfig{
+			EnableNodeCache:        enableHardwareFaultHealing,
+			WatchNamespaces:        splitCSV(watchNamespaces),
+			ShardID:                resolvedShardID,
+			TotalShards:            totalShards,
+			EnableShardLabelFilter: enableShardLabelFilter,
+		}),
+		Metrics:                metricsOpts,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "infer.scclabs.dev",
+		LeaderElectionID:       leaderElectionID,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
 		os.Exit(1)
 	}
 
+	secPolicy := inferpack.SecurityPolicy{
+		AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
+		AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
+		AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
+		AllowedCSIDrivers:           splitCSV(allowedCSIDrivers),
+		EnforceCSIDriverAllowlist:   enforceCSIDriverAllowlist || len(splitCSV(allowedCSIDrivers)) > 0,
+		DenyCustomPrometheusAddress: !allowCustomPromAddr,
+		DenyCustomMetricQueries:     !allowCustomMetricQueries,
+		DenyTenantHostNetwork:       !allowTenantHostNetwork,
+		RequireSecretMountLabel:     requireSecretMountLabel,
+	}
+
 	recorder := mgr.GetEventRecorder("infersvc")
 	var rolloutCoord rollout.Coordinator = rollout.NoopCoordinator{}
 	if enableRolloutHTTP {
-		rolloutCoord = &rollout.HTTPCoordinator{}
+		rolloutCoord = &rollout.HTTPCoordinator{
+			BearerTokenFile: rolloutBearerTokenFile,
+			TLSCAFile:       rolloutTLSCAFile,
+			TLSClientCert:   rolloutClientCertFile,
+			TLSClientKey:    rolloutClientKeyFile,
+			MaxConcurrency:  rolloutMaxConcurrency,
+		}
 	}
 
 	var sharedEPPRef *v1.ObjectRef
@@ -145,20 +274,33 @@ func main() {
 	}
 
 	if err := (&controller.InferenceServiceReconciler{
-		Client:                   mgr.GetClient(),
-		APIReader:                mgr.GetAPIReader(),
-		Scheme:                   mgr.GetScheme(),
-		Recorder:                 recorder,
-		MaxConcurrentReconciles:  maxConcurrentReconciles,
-		DefaultPrometheusAddress: prometheusAddress,
-		DefaultEPPMode:           v1.EPPMode(defaultEPPMode),
-		SharedEPPServiceRef:      sharedEPPRef,
-		Fingerprints:             controller.NewFingerprintCache(),
-		ShardID:                  shardID,
-		TotalShards:              totalShards,
-		DisableModelHubAdapter:   !enableModelHubAdapter,
-		DisableWorkspaceAdapter:  !enableWorkspaceAdapter,
-		PropagateLabelPrefixes:   splitCSV(propagateLabelPrefixes),
+		Client:                      mgr.GetClient(),
+		APIReader:                   mgr.GetAPIReader(),
+		Scheme:                      mgr.GetScheme(),
+		Recorder:                    recorder,
+		MaxConcurrentReconciles:     maxConcurrentReconciles,
+		DefaultPrometheusAddress:    prometheusAddress,
+		DefaultEPPMode:              v1.EPPMode(defaultEPPMode),
+		SharedEPPServiceRef:         sharedEPPRef,
+		Fingerprints:                controller.NewFingerprintCache(),
+		PodIndex:                    controller.NewPodHealthIndex(),
+		NodeIndex:                   controller.NewNodeHealthIndex(),
+		ShardID:                     resolvedShardID,
+		TotalShards:                 totalShards,
+		DisableModelHubAdapter:      !enableModelHubAdapter,
+		DisableWorkspaceAdapter:     !enableWorkspaceAdapter,
+		DisableGangIntegration:      !enableGangIntegration,
+		DisableLWSIntegration:       !enableLWSIntegration,
+		DisableGatewayIntegration:   !enableGatewayIntegration,
+		DisableKEDAIntegration:      !enableKEDAIntegration,
+		DisableHardwareFaultHealing: !enableHardwareFaultHealing,
+		SecurityPolicy:              secPolicy,
+		PropagateLabelPrefixes:      splitCSV(propagateLabelPrefixes),
+		PropagateAnnotationPrefixes: splitCSV(propagateAnnotationPrefixes),
+		TenantLabelKey:              tenantLabelKey,
+		SpotTolerationKey:           spotTolerationKey,
+		DefaultRDMAMode:             defaultRDMAMode,
+		UnhealthyNodeTaints:         splitCSV(unhealthyNodeTaints),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "inferenceservice")
 		os.Exit(1)
@@ -168,6 +310,9 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		Scheme:                  mgr.GetScheme(),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
+		ShardID:                 resolvedShardID,
+		TotalShards:             totalShards,
+		DisableModelHubAdapter:  !enableModelHubAdapter,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "lorabinding")
 		os.Exit(1)
@@ -179,16 +324,24 @@ func main() {
 		Recorder:                recorder,
 		Coordinator:             rolloutCoord,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
+		ShardID:                 resolvedShardID,
+		TotalShards:             totalShards,
+		DefaultTrainTaskGroup:   defaultTrainTaskGroup,
+		DefaultTrainTaskKind:    defaultTrainTaskKind,
+		UseTLS:                  rolloutTLSCAFile != "",
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "rolloutchannel")
 		os.Exit(1)
 	}
 	if err := (&controller.ModelRouteReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		Recorder:                recorder,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
+		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(),
+		Scheme:                    mgr.GetScheme(),
+		Recorder:                  recorder,
+		MaxConcurrentReconciles:   maxConcurrentReconciles,
+		ShardID:                   resolvedShardID,
+		TotalShards:               totalShards,
+		DisableGatewayIntegration: !enableGatewayIntegration,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "modelroute")
 		os.Exit(1)
@@ -196,17 +349,22 @@ func main() {
 
 	if enableWebhooks {
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
-			WithValidator(&controller.LoRABindingValidator{Reader: mgr.GetAPIReader()}).
+			WithValidator(&controller.LoRABindingValidator{
+				Reader:                 mgr.GetAPIReader(),
+				DisableModelHubAdapter: !enableModelHubAdapter,
+			}).
 			Complete(); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "lorabinding")
 			os.Exit(1)
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
-			WithDefaulter(&controller.InferenceServiceDefaulter{}).
+			WithDefaulter(&controller.InferenceServiceDefaulter{
+				TotalShards:     totalShards,
+				StampShardLabel: enableShardLabelFilter,
+			}).
 			WithValidator(&controller.InferenceServiceValidator{
-				AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
-				AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
-				AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
+				Reader:         mgr.GetAPIReader(),
+				SecurityPolicy: secPolicy,
 			}).
 			Complete(); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "inferenceservice")
@@ -235,7 +393,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager")
+	setupLog.Info("Starting manager", "shardID", resolvedShardID, "totalShards", totalShards)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)

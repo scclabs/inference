@@ -20,6 +20,7 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 | `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 或 `idleStopSeconds` 自动关停；更新 spec（如延长 TTL 或移除 lifecycle）即可恢复运行 |
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
 | `AutoscalingReady=False`（`KEDACRDAbsent`） | 集群未安装 KEDA `ScaledObject` CRD，算子不会回退到无效的 CPU HPA |
+| `InferencePoolReady=False`（`InferencePoolCRDAbsent`） | 集群未安装 GAIE `InferencePool` CRD；主 `Service` 仍可直接提供推理流量，安装 GAIE CRD 后自动同步 |
 | `phase=Degraded` 且 `InstanceTypeReady=False` | 检查 `spec.instanceTypeRef` 是否存在、Workspace API 是否安装或 `--enable-workspace-adapter` 是否启用 |
 | `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable`） | 检查 `modelRef.name` 对应的 `ModelArtifact`，或改用 `modelRef.pvcName` / `storageUri` |
 | `CrossNamespaceDenied` | 在目标对象加 `infer.scclabs.dev/allow-cross-namespace: "true"` 或配置 Gateway API `ReferenceGrant` |

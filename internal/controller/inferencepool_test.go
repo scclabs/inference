@@ -86,13 +86,13 @@ func TestInferencePoolConditionReportsRealApplyError(t *testing.T) {
 	}
 }
 
-func TestInferencePoolConditionCRDAbsentStaysTrueWithFallbackReason(t *testing.T) {
+func TestInferencePoolConditionCRDAbsentReportsFalseWithFallbackReason(t *testing.T) {
 	conds := []metav1.Condition{}
 	setInferencePoolCondition(&conds, 3, false, nil)
 
 	c := findCondition(t, conds, "InferencePoolReady")
-	if c.Status != metav1.ConditionTrue || c.Reason != "InferencePoolCRDAbsent" {
-		t.Errorf("got %s/%s, want True/InferencePoolCRDAbsent", c.Status, c.Reason)
+	if c.Status != metav1.ConditionFalse || c.Reason != "InferencePoolCRDAbsent" {
+		t.Errorf("got %s/%s, want False/InferencePoolCRDAbsent", c.Status, c.Reason)
 	}
 }
 

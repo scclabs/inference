@@ -24,6 +24,14 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+{{- if .Values.epp.shared.metricsEndpointAuth }}
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -74,8 +82,11 @@ spec:
             - --pool-group=inference.networking.k8s.io
             - --grpc-port=9002
             - --grpc-health-port=9003
-            - --metrics-endpoint-auth=false
+            - --metrics-endpoint-auth={{ .Values.epp.shared.metricsEndpointAuth | default false }}
             - --tracing=false
+            {{- with .Values.epp.shared.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -92,6 +103,19 @@ spec:
             - name: grpc-health
               containerPort: 9003
               protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          livenessProbe:
+            tcpSocket:
+              port: grpc-health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 5
+            periodSeconds: 5
           resources:
             {{- toYaml .Values.epp.shared.resources | nindent 12 }}
           securityContext:
@@ -118,4 +142,42 @@ spec:
       port: 9002
       targetPort: grpc
       protocol: TCP
+{{- if and .Values.epp.shared.networkPolicy .Values.epp.shared.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.epp.shared.serviceName }}-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shared-epp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "infersvc.name" . }}
+      app.kubernetes.io/component: shared-epp
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        {{- range .Values.epp.shared.networkPolicy.allowedIngressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9002
+    {{- if .Values.epp.shared.networkPolicy.monitoringNamespace }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.epp.shared.networkPolicy.monitoringNamespace }}
+      ports:
+        - protocol: TCP
+          port: 9090
+    {{- end }}
+{{- end }}
 {{- end }}

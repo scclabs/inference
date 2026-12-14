@@ -51,7 +51,7 @@ var (
 	}
 	// SchedulerPluginsPodGroupGVK identifies Kubernetes scheduler-plugins PodGroup resources.
 	SchedulerPluginsPodGroupGVK = schema.GroupVersionKind{
-		Group: "scheduling.x-k8s.io", Version: "v1alpha1", Kind: "PodGroup",
+		Group: "scheduling.x-k8s.io", Version: apiVersionV1Alpha1, Kind: "PodGroup",
 	}
 )
 

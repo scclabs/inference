@@ -61,7 +61,17 @@ const (
 	LabelRevision = "infer.scclabs.dev/revision"
 	// LabelIsolate marks a Pod isolated from serving traffic (e.g. due to hardware fault).
 	LabelIsolate = "infer.scclabs.dev/isolated"
+	// LabelAllowSecretMount opts a Secret into being mounted by InferenceService
+	// credentialsSecretRef or volumes[].secretName when strict secret mount labels are enforced.
+	LabelAllowSecretMount = "infer.scclabs.dev/allow-mount"
+	// LabelShard tags resources with their deterministic shard index for shard-scoped informer filtering.
+	LabelShard = "infer.scclabs.dev/shard"
 
+	// AnnotationSpecHash records a deterministic content hash on managed resources so controllers
+	// can skip redundant APIServer applies and reflection in steady state.
+	AnnotationSpecHash = "infer.scclabs.dev/spec-hash"
+	// AnnotationVisibility records the declared ModelRoute visibility onto the rendered HTTPRoute.
+	AnnotationVisibility = "infer.scclabs.dev/visibility"
 	// AnnotationAllowCrossNamespace opts a target InferenceService or ModelArtifact
 	// into cross-namespace references when set to "true".
 	AnnotationAllowCrossNamespace = "infer.scclabs.dev/allow-cross-namespace"
@@ -119,8 +129,8 @@ type ModelRef struct {
 // RDMAMode values select how worker Pods attach the RDMA fabric. The names
 // match workspace InstanceType spec.rdma.mode.
 const (
-	// RDMAModeHostNetwork shares the host network namespace, the workspace
-	// default when spec.rdma.mode is omitted.
+	// RDMAModeHostNetwork shares the host network namespace (opt-in only; denied for direct tenant
+	// specs by default unless allowed by SecurityPolicy or expanded via a cluster-scoped InstanceType).
 	RDMAModeHostNetwork = "HostNetwork"
 	// RDMAModeMultus attaches a secondary CNI through pod annotations.
 	RDMAModeMultus = "Multus"
@@ -139,8 +149,8 @@ type WorkerResources struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	RDMAHCA int32 `json:"rdmaHCA,omitempty"`
-	// RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-	// (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+	// RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+	// (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
 	// the flavor's rdma.mode when unset.
 	// +optional
 	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB

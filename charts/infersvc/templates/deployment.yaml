@@ -1,3 +1,21 @@
+{{- $useStatefulSet := and (gt (int .Values.sharding.totalShards) 1) .Values.sharding.useStatefulSet }}
+{{- if $useStatefulSet }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "infersvc.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+    control-plane: controller-manager
+spec:
+  serviceName: {{ include "infersvc.fullname" . }}-headless
+  replicas: {{ .Values.sharding.totalShards }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "infersvc.selectorLabels" . | nindent 6 }}
+{{- else }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,7 +30,17 @@ spec:
     matchLabels:
       {{- include "infersvc.selectorLabels" . | nindent 6 }}
   strategy:
+    {{- if .Values.strategy }}
+    {{- toYaml .Values.strategy | nindent 4 }}
+    {{- else if or .Values.webhook.enabled (gt (int .Values.replicas) 1) }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- else }}
     type: Recreate
+    {{- end }}
+{{- end }}
   template:
     metadata:
       labels:
@@ -39,31 +67,77 @@ spec:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           args:
             {{- if or .Values.metrics.enabled .Values.monitoring.serviceMonitor.enabled }}
             - --metrics-bind-address=:{{ .Values.metrics.port }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
+            - --metrics-secure={{ .Values.metrics.secureServing }}
+            - --enable-per-service-metrics={{ .Values.metrics.perServiceMetrics }}
             - --health-probe-bind-address=:8081
-            - --leader-elect={{ .Values.leaderElection }}
+            - --leader-elect={{ or .Values.leaderElection (and (not $useStatefulSet) (or .Values.webhook.enabled (gt (int .Values.replicas) 1))) }}
             {{- if .Values.prometheusAddress }}
             - --prometheus-address={{ .Values.prometheusAddress }}
             {{- end }}
             {{- if .Values.rolloutHTTPControl }}
             - --enable-rollout-http-control=true
             {{- end }}
+            - --rollout-max-concurrency={{ .Values.rollout.maxConcurrency | default 32 }}
+            - --default-traintask-group={{ .Values.rollout.defaultTrainTaskGroup | default "trainjob.scclabs.dev" }}
+            - --default-traintask-kind={{ .Values.rollout.defaultTrainTaskKind | default "TrainTask" }}
+            {{- if .Values.rollout.tlsSecretName }}
+            - --rollout-tls-ca-file=/etc/infersvc/rollout-tls/ca.crt
+            - --rollout-client-cert-file=/etc/infersvc/rollout-tls/tls.crt
+            - --rollout-client-key-file=/etc/infersvc/rollout-tls/tls.key
+            {{- end }}
+            {{- if .Values.rollout.bearerTokenSecretName }}
+            - --rollout-bearer-token-file=/etc/infersvc/rollout-token/token
+            {{- end }}
             {{- if .Values.webhook.enabled }}
             - --enable-webhooks=true
             {{- end }}
             - --default-epp-mode={{ .Values.epp.defaultMode }}
             - --shared-epp-service={{ .Release.Namespace }}/{{ .Values.epp.shared.serviceName }}
+            {{- if $useStatefulSet }}
+            - --shard-id=-1
+            {{- else }}
             - --shard-id={{ .Values.sharding.shardID }}
+            {{- end }}
             - --total-shards={{ .Values.sharding.totalShards }}
+            - --enable-shard-label-filter={{ .Values.sharding.enableShardLabelFilter }}
+            {{- if .Values.watchNamespaces }}
+            - --watch-namespaces={{ join "," .Values.watchNamespaces }}
+            {{- end }}
             - --enable-modelhub-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub") }}
             - --enable-workspace-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "workspace") }}
+            - --enable-gang-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gang") }}
+            - --enable-lws-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "lws") }}
+            - --enable-gateway-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gateway") }}
+            - --enable-keda-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "keda") }}
+            - --enable-hardware-fault-healing={{ .Values.features.hardwareFaultHealing.enabled }}
+            {{- if .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
+            - --unhealthy-node-taints={{ join "," .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
+            {{- end }}
             {{- if .Values.propagateLabelPrefixes }}
             - --propagate-label-prefixes={{ join "," .Values.propagateLabelPrefixes }}
+            {{- end }}
+            {{- if .Values.propagateAnnotationPrefixes }}
+            - --propagate-annotation-prefixes={{ join "," .Values.propagateAnnotationPrefixes }}
+            {{- end }}
+            {{- if .Values.tenantLabelKey }}
+            - --tenant-label-key={{ .Values.tenantLabelKey }}
+            {{- end }}
+            {{- if .Values.spotTolerationKey }}
+            - --spot-toleration-key={{ .Values.spotTolerationKey }}
+            {{- end }}
+            {{- if .Values.defaultRDMAMode }}
+            - --default-rdma-mode={{ .Values.defaultRDMAMode }}
             {{- end }}
             {{- if .Values.security.allowedFetcherImagePrefixes }}
             - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
@@ -74,6 +148,14 @@ spec:
             {{- if .Values.security.allowedPrometheusHosts }}
             - --allowed-prometheus-hosts={{ join "," .Values.security.allowedPrometheusHosts }}
             {{- end }}
+            {{- if .Values.security.allowedCSIDrivers }}
+            - --allowed-csi-drivers={{ join "," .Values.security.allowedCSIDrivers }}
+            {{- end }}
+            - --enforce-csi-driver-allowlist={{ .Values.security.enforceCSIDriverAllowlist }}
+            - --allow-custom-prometheus-address={{ .Values.security.allowCustomPrometheusAddress }}
+            - --allow-custom-metric-queries={{ .Values.security.allowCustomMetricQueries }}
+            - --allow-tenant-host-network={{ .Values.security.allowTenantHostNetwork }}
+            - --require-secret-mount-label={{ .Values.security.requireSecretMountLabel }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -111,18 +193,44 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- if .Values.webhook.enabled }}
+          {{- if or .Values.webhook.enabled .Values.rollout.tlsSecretName .Values.rollout.bearerTokenSecretName }}
           volumeMounts:
+            {{- if .Values.webhook.enabled }}
             - name: webhook-certs
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+            {{- end }}
+            {{- if .Values.rollout.tlsSecretName }}
+            - name: rollout-tls
+              mountPath: /etc/infersvc/rollout-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.rollout.bearerTokenSecretName }}
+            - name: rollout-token
+              mountPath: /etc/infersvc/rollout-token
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.webhook.enabled }}
+      {{- if or .Values.webhook.enabled .Values.rollout.tlsSecretName .Values.rollout.bearerTokenSecretName }}
       volumes:
+        {{- if .Values.webhook.enabled }}
         - name: webhook-certs
           secret:
             secretName: {{ include "infersvc.fullname" . }}-webhook-server-cert
             defaultMode: 420
+        {{- end }}
+        {{- if .Values.rollout.tlsSecretName }}
+        - name: rollout-tls
+          secret:
+            secretName: {{ .Values.rollout.tlsSecretName }}
+            defaultMode: 256
+        {{- end }}
+        {{- if .Values.rollout.bearerTokenSecretName }}
+        - name: rollout-token
+          secret:
+            secretName: {{ .Values.rollout.bearerTokenSecretName }}
+            defaultMode: 256
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -136,3 +244,32 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- if $useStatefulSet }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "infersvc.fullname" . }}-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "infersvc.selectorLabels" . | nindent 4 }}
+{{- end }}
+{{- if .Values.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "infersvc.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "infersvc.selectorLabels" . | nindent 6 }}
+{{- end }}

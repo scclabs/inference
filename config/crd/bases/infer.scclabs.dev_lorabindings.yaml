@@ -53,11 +53,15 @@ spec:
           metadata:
             type: object
           spec:
-            description: LoRABindingSpec binds a LoRA adapter ModelArtifact onto a
-              SharedMultiLoRA base InferenceService.
+            description: |-
+              LoRABindingSpec binds a LoRA adapter onto a SharedMultiLoRA base InferenceService,
+              sourced either from a ModelHub ModelArtifact (adapterArtifactRef) or directly from
+              a PVC/storageUri (adapterSource).
             properties:
               adapterArtifactRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
+                description: |-
+                  AdapterArtifactRef optionally references a ModelHub ModelArtifact when the ModelHub
+                  adapter is enabled.
                 properties:
                   name:
                     description: Name of the target resource.
@@ -69,6 +73,24 @@ spec:
                     type: string
                 required:
                 - name
+                type: object
+              adapterSource:
+                description: |-
+                  AdapterSource optionally locates the LoRA adapter directly via PVC or storageUri
+                  without requiring ModelHub.
+                properties:
+                  pvcName:
+                    description: PVCName mounts or references an existing PVC in the
+                      base service namespace.
+                    type: string
+                  storageUri:
+                    description: StorageURI specifies a remote LoRA adapter URI (e.g.
+                      s3://..., hf://..., gs://...).
+                    type: string
+                  subPath:
+                    description: SubPath selects the adapter directory inside the
+                      PVC.
+                    type: string
                 type: object
               exposedModelName:
                 minLength: 1
@@ -88,7 +110,6 @@ spec:
                 - name
                 type: object
             required:
-            - adapterArtifactRef
             - exposedModelName
             - targetBaseServiceRef
             type: object

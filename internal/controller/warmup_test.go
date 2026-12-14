@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 )
 
 // Issue #24: while the ModelCache is not Ready the service is in WarmingCache
@@ -27,7 +28,7 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 
 	It("renders no workload while a ModelCache is not Ready", func() {
 		artifact := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 			"kind":       "ModelArtifact",
 			"metadata":   map[string]any{"name": warmArtifact, "namespace": warmNS},
 			"spec":       map[string]any{"ociDigest": "sha256:0123456789abcdef"},
@@ -37,7 +38,7 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, artifact) })
 
 		cache := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 			"kind":       "ModelCache",
 			"metadata":   map[string]any{"name": warmCache, "namespace": warmNS},
 			"spec": map[string]any{
@@ -90,7 +91,7 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 			liveSvcName  = "live-llm"
 		)
 		artifact := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 			"kind":       "ModelArtifact",
 			"metadata":   map[string]any{"name": liveArtifact, "namespace": warmNS},
 			"spec":       map[string]any{"ociDigest": "sha256:fedcba9876543210"},
@@ -100,7 +101,7 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, artifact) })
 
 		cache := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": modelDockAPIGroup + "/" + modelDockAPIVersion,
+			"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
 			"kind":       "ModelCache",
 			"metadata":   map[string]any{"name": liveCache, "namespace": warmNS},
 			"spec": map[string]any{

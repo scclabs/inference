@@ -21,6 +21,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -212,8 +213,8 @@ func TestCanaryCleanupSkipsUnownedDeployment(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, foreignCanary).Build()
 	r := &InferenceServiceReconciler{Client: cl, Scheme: s}
 
-	if _, err := r.reconcileWorkloads(context.Background(), svc, v1.TopologySingleNode, inferpack.ModelMountSpec{}, inferpack.RenderOptions{}); err != nil {
-		t.Fatalf("reconcileWorkloads: %v", err)
+	if _, err := r.reconcileCompiledPlan(context.Background(), svc, v1.TopologySingleNode, inferpack.ModelMountSpec{}, true, time.Now()); err != nil {
+		t.Fatalf("reconcileCompiledPlan: %v", err)
 	}
 	var stillThere appsv1.Deployment
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "llm-canary"}, &stillThere); err != nil {

@@ -35,7 +35,7 @@ import (
 // InstanceTypeGVK identifies the cluster-scoped workspace flavor read by
 // spec.instanceTypeRef.
 var InstanceTypeGVK = schema.GroupVersionKind{
-	Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "InstanceType",
+	Group: "workspace.scclabs.dev", Version: apiVersionV1Alpha1, Kind: "InstanceType",
 }
 
 // InstanceTypeShape is the subset of a workspace InstanceType that an

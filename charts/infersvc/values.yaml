@@ -10,6 +10,15 @@ replicas: 1
 leaderElection: false
 extraArgs: []
 
+# Upgrade strategy override. When empty, defaults to RollingUpdate (maxUnavailable: 0, maxSurge: 1)
+# whenever webhook.enabled=true or replicas>1 to prevent admission outages, and Recreate otherwise.
+strategy: {}
+
+# Optional PodDisruptionBudget for the controller-manager Deployment/StatefulSet.
+pdb:
+  enabled: false
+  minAvailable: 1
+
 crds:
   install: true
   keep: true
@@ -21,6 +30,7 @@ webhook:
   failurePolicy: Fail
 
 # Endpoint Picker (EPP) deployment mode: Dedicated (per-service), Shared (cluster-wide HA), or Disabled.
+# Setting Disabled or Shared removes cluster-wide roles/rolebindings/serviceaccounts write RBAC.
 epp:
   defaultMode: Dedicated
   shared:
@@ -28,6 +38,12 @@ epp:
     replicas: 2
     image: registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0
     serviceName: infersvc-shared-epp
+    metricsEndpointAuth: false
+    extraArgs: []
+    networkPolicy:
+      enabled: false
+      allowedIngressNamespaces: []
+      monitoringNamespace: ""
     resources:
       requests:
         cpu: 100m
@@ -36,17 +52,27 @@ epp:
         cpu: 1000m
         memory: 1Gi
 
-# Horizontal sharding for 10,000+ InferenceService scale.
+# Horizontal sharding for 100,000+ InferenceService scale.
+# When totalShards > 1 and useStatefulSet is true, deploys a StatefulSet with automatic
+# POD_NAME ordinal shard detection (--shard-id=-1).
 sharding:
   shardID: 0
   totalShards: 1
+  useStatefulSet: true
+  enableShardLabelFilter: false
 
-# Optional external platform integrations (disable to remove unnecessary RBAC and runtime lookups).
+# Optional namespace-scoped mode (empty watches cluster-wide). When non-empty,
+# creates per-namespace Roles instead of a cluster-wide ClusterRole for namespaced resources.
+watchNamespaces: []
+
+# Optional external platform integrations.
+# modelhub and workspace default to false so standalone Kubernetes clusters require zero
+# proprietary CRDs or RBAC; enable explicitly when integrated with those platforms.
 integrations:
   modelhub:
-    enabled: true
+    enabled: false
   workspace:
-    enabled: true
+    enabled: false
   keda:
     enabled: true
   lws:
@@ -56,26 +82,56 @@ integrations:
   gang:
     enabled: true
 
-# Label prefixes copied from InferenceService metadata onto rendered workload Pods.
+# Optional runtime feature flags controlling both runtime watches and minimal RBAC.
+features:
+  hardwareFaultHealing:
+    enabled: true
+    unhealthyNodeTaints:
+      - nvidia.com/gpu=unhealthy
+      - nodehealth.scclabs.dev/unhealthy
+      - node.kubernetes.io/out-of-service
+
+# Label and annotation prefixes copied from InferenceService metadata onto rendered workload Pods.
 propagateLabelPrefixes:
   - workspace.scclabs.dev/
   - kueue.x-k8s.io/
+propagateAnnotationPrefixes:
+  - kueue.x-k8s.io/
 
-# Security allowlists enforced by validating webhooks.
+# Decoupled runtime defaults (override to integrate with non-default cloud/platform conventions).
+tenantLabelKey: "workspace.scclabs.dev/name"
+spotTolerationKey: "scclabs.dev/spot"
+defaultRDMAMode: "IB"
+
+# Security policies enforced identically in BOTH admission webhooks and controllers.
 security:
   allowedFetcherImagePrefixes: []
   allowedEPPImagePrefixes: []
   allowedPrometheusHosts: []
+  allowedCSIDrivers: []
+  enforceCSIDriverAllowlist: false
+  allowCustomPrometheusAddress: true
+  allowCustomMetricQueries: true
+  allowTenantHostNetwork: false
+  requireSecretMountLabel: false
 
 # Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
 
-# Enable direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.
+# Direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.
 rolloutHTTPControl: false
+rollout:
+  maxConcurrency: 32
+  defaultTrainTaskGroup: "trainjob.scclabs.dev"
+  defaultTrainTaskKind: "TrainTask"
+  tlsSecretName: ""
+  bearerTokenSecretName: ""
 
 metrics:
   enabled: true
   port: 8080
+  secureServing: false
+  perServiceMetrics: true
 
 monitoring:
   serviceMonitor:

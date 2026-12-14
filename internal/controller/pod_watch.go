@@ -18,9 +18,13 @@ package controller
 
 import (
 	"context"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -37,35 +41,95 @@ import (
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
-const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+const (
+	lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+	podServiceIndex             = "metadata.labels.service"
+)
+
+// CacheConfig tunes controller-runtime informer cache scope and memory stripping.
+type CacheConfig struct {
+	// EnableNodeCache attaches a heavily stripped Node informer (<500B/node)
+	// for instant O(1) hardware fault healing and Spot preemption detection.
+	EnableNodeCache bool
+	// WatchNamespaces restricts informer caches to these namespaces when non-empty
+	// (enabling least-privilege namespace-scoped Role deployments).
+	WatchNamespaces []string
+	// ShardID / TotalShards / EnableShardLabelFilter optionally scope CRD informers
+	// to objects carrying infer.scclabs.dev/shard=<shardID> for 100k+ linear scaling.
+	ShardID                int
+	TotalShards            int
+	EnableShardLabelFilter bool
+}
 
 // CacheOptions restricts the manager's informers to operator-managed workload
-// objects (Pods, Deployments, Services, ConfigMaps) and strips ManagedFields,
-// last-applied-configuration annotations, and heavy unused Pod/Deployment fields
-// to minimize cluster-scale RSS.
+// objects (Pods, Deployments, Services, ConfigMaps, PDBs, NetworkPolicies, Nodes)
+// and strips ManagedFields, last-applied-configuration annotations, and heavy
+// unused Pod/Deployment/Node fields to minimize cluster-scale RSS.
 func CacheOptions() cache.Options {
+	return CacheOptionsWithConfig(CacheConfig{EnableNodeCache: true})
+}
+
+// CacheOptionsWithConfig builds CacheOptions parameterized by CacheConfig.
+func CacheOptionsWithConfig(cfg CacheConfig) cache.Options {
 	managedSelector := managedPodSelector()
-	return cache.Options{
-		DefaultTransform: stripCacheMetadata,
-		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {
-				Label:     managedSelector,
-				Transform: transformCachedPod,
-			},
-			&appsv1.Deployment{}: {
-				Label:     managedSelector,
-				Transform: transformCachedDeployment,
-			},
-			&corev1.Service{}: {
-				Label:     managedSelector,
-				Transform: stripCacheMetadata,
-			},
-			&corev1.ConfigMap{}: {
-				Label:     managedSelector,
-				Transform: stripCacheMetadata,
-			},
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {
+			Label:     managedSelector,
+			Transform: transformCachedPod,
+		},
+		&appsv1.Deployment{}: {
+			Label:     managedSelector,
+			Transform: transformCachedDeployment,
+		},
+		&corev1.Service{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&corev1.ConfigMap{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&policyv1.PodDisruptionBudget{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&networkingv1.NetworkPolicy{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&discoveryv1.EndpointSlice{}: {
+			Label:     serviceEndpointSliceSelector(),
+			Transform: stripCacheMetadata,
 		},
 	}
+	if cfg.EnableNodeCache {
+		byObject[&corev1.Node{}] = cache.ByObject{
+			Transform: transformCachedNode,
+		}
+	}
+	if cfg.EnableShardLabelFilter && cfg.TotalShards > 1 {
+		req, err := labels.NewRequirement(v1.LabelShard, selection.Equals, []string{strconv.Itoa(cfg.ShardID)})
+		if err == nil {
+			shardSel := labels.NewSelector().Add(*req)
+			byObject[&v1.InferenceService{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+			byObject[&v1.LoRABinding{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+			byObject[&v1.ModelRoute{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+			byObject[&v1.RolloutChannel{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+		}
+	}
+
+	opts := cache.Options{
+		DefaultTransform: stripCacheMetadata,
+		ByObject:         byObject,
+	}
+	if len(cfg.WatchNamespaces) > 0 {
+		nsMap := make(map[string]cache.Config, len(cfg.WatchNamespaces))
+		for _, ns := range cfg.WatchNamespaces {
+			nsMap[ns] = cache.Config{}
+		}
+		opts.DefaultNamespaces = nsMap
+	}
+	return opts
 }
 
 func stripCacheMetadata(obj any) (any, error) {
@@ -135,7 +199,7 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 }
 
 // transformCachedDeployment discards the heavy PodTemplateSpec from cached
-// Deployments, keeping only metadata, Replicas, and Status.ReadyReplicas.
+// Deployments, keeping metadata (including AnnotationSpecHash), Replicas, and Status.
 func transformCachedDeployment(obj any) (any, error) {
 	dep, ok := obj.(*appsv1.Deployment)
 	if !ok {
@@ -154,14 +218,53 @@ func managedPodSelector() labels.Selector {
 	return labels.NewSelector().Add(*requirement)
 }
 
+func serviceEndpointSliceSelector() labels.Selector {
+	requirement, err := labels.NewRequirement(v1.LabelService, selection.Exists, nil)
+	if err != nil {
+		panic("build EndpointSlice selector: " + err.Error())
+	}
+	return labels.NewSelector().Add(*requirement)
+}
+
+func indexPodService(obj client.Object) []string {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return nil
+	}
+	svcName := pod.Labels[v1.LabelService]
+	if svcName == "" {
+		return nil
+	}
+	return []string{pod.Namespace + "/" + svcName}
+}
+
 // workloadPodPredicate keeps Pod event noise out of the reconcile queue while waking
 // the InferenceService when workload Pods change phase, fail/crash, get disrupted,
 // or are isolated for hardware faults.
 func workloadPodPredicate() predicate.Predicate {
+	return workloadPodPredicateWithIndex(nil)
+}
+
+// workloadPodPredicateWithIndex keeps PodHealthIndex continuously updated in O(1)
+// while filtering reconcile wakeups to meaningful Pod health transitions.
+func workloadPodPredicateWithIndex(idx *PodHealthIndex) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return isWorkloadPod(e.Object) },
-		DeleteFunc: func(e event.DeleteEvent) bool { return isWorkloadPod(e.Object) },
+		CreateFunc: func(e event.CreateEvent) bool {
+			if pod, ok := e.Object.(*corev1.Pod); ok {
+				idx.Upsert(pod)
+			}
+			return isWorkloadPod(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if pod, ok := e.Object.(*corev1.Pod); ok {
+				idx.Delete(pod)
+			}
+			return isWorkloadPod(e.Object)
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
+			if pod, ok := e.ObjectNew.(*corev1.Pod); ok {
+				idx.Upsert(pod)
+			}
 			return isWorkloadPod(e.ObjectNew) && podHealthChanged(e.ObjectOld, e.ObjectNew)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -205,10 +308,13 @@ func podDisruptionTarget(pod *corev1.Pod) bool {
 }
 
 // servicesForPod maps a Pod back to the InferenceService in its namespace that
-// carries its name in LabelService.
+// carries its name in LabelService, filtered by horizontal shard ownership.
 func (r *InferenceServiceReconciler) servicesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	name := obj.GetLabels()[v1.LabelService]
 	if name == "" {
+		return nil
+	}
+	if !OwnsShard(obj.GetNamespace(), name, r.ShardID, r.TotalShards) {
 		return nil
 	}
 	log := logf.FromContext(ctx)

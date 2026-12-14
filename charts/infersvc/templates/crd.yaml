@@ -554,6 +554,10 @@ spec:
                   type: object
                 type: array
               instanceType:
+                description: |-
+                  InstanceType is a legacy metadata label field.
+                  Deprecated: use spec.instanceTypeRef (for cluster-scoped InstanceType flavors)
+                  or standard propagated metadata labels instead.
                 type: string
               instanceTypeRef:
                 description: |-
@@ -678,6 +682,31 @@ spec:
                     description: Action accepts "promote" or "rollback" for Canary
                       transitions.
                     type: string
+                  canaryEngineOverrides:
+                    description: |-
+                      CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
+                      independently from the primary Deployment.
+                    properties:
+                      args:
+                        description: Args overrides spec.engine.args for canary pods.
+                        items:
+                          type: string
+                        type: array
+                      checkpointSubPath:
+                        description: CheckpointSubPath overrides spec.modelRef.checkpointSubPath
+                          for canary pods.
+                        type: string
+                      extraArgs:
+                        description: ExtraArgs appends or overrides spec.engine.extraArgs
+                          for canary pods.
+                        items:
+                          type: string
+                        type: array
+                      image:
+                        description: Image overrides spec.engine.image for canary
+                          pods.
+                        type: string
+                    type: object
                   canaryWeight:
                     format: int32
                     maximum: 100
@@ -2069,8 +2098,8 @@ spec:
                             type: integer
                           rdmaMode:
                             description: |-
-                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                               the flavor's rdma.mode when unset.
                             enum:
                             - HostNetwork
@@ -2316,8 +2345,8 @@ spec:
                             type: integer
                           rdmaMode:
                             description: |-
-                              RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                              (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                              RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                               the flavor's rdma.mode when unset.
                             enum:
                             - HostNetwork
@@ -2370,8 +2399,8 @@ spec:
                         type: integer
                       rdmaMode:
                         description: |-
-                          RDMAMode selects how the RDMA fabric reaches worker Pods: HostNetwork
-                          (default when empty), Multus, or IB. spec.instanceTypeRef fills it from
+                          RDMAMode selects how the RDMA fabric reaches worker Pods: IB
+                          (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
                           the flavor's rdma.mode when unset.
                         enum:
                         - HostNetwork
@@ -2680,11 +2709,15 @@ spec:
           metadata:
             type: object
           spec:
-            description: LoRABindingSpec binds a LoRA adapter ModelArtifact onto a
-              SharedMultiLoRA base InferenceService.
+            description: |-
+              LoRABindingSpec binds a LoRA adapter onto a SharedMultiLoRA base InferenceService,
+              sourced either from a ModelHub ModelArtifact (adapterArtifactRef) or directly from
+              a PVC/storageUri (adapterSource).
             properties:
               adapterArtifactRef:
-                description: ObjectRef identifies a namespaced Kubernetes object.
+                description: |-
+                  AdapterArtifactRef optionally references a ModelHub ModelArtifact when the ModelHub
+                  adapter is enabled.
                 properties:
                   name:
                     description: Name of the target resource.
@@ -2696,6 +2729,24 @@ spec:
                     type: string
                 required:
                 - name
+                type: object
+              adapterSource:
+                description: |-
+                  AdapterSource optionally locates the LoRA adapter directly via PVC or storageUri
+                  without requiring ModelHub.
+                properties:
+                  pvcName:
+                    description: PVCName mounts or references an existing PVC in the
+                      base service namespace.
+                    type: string
+                  storageUri:
+                    description: StorageURI specifies a remote LoRA adapter URI (e.g.
+                      s3://..., hf://..., gs://...).
+                    type: string
+                  subPath:
+                    description: SubPath selects the adapter directory inside the
+                      PVC.
+                    type: string
                 type: object
               exposedModelName:
                 minLength: 1
@@ -2715,7 +2766,6 @@ spec:
                 - name
                 type: object
             required:
-            - adapterArtifactRef
             - exposedModelName
             - targetBaseServiceRef
             type: object
@@ -3314,6 +3364,9 @@ spec:
               phase:
                 description: RolloutChannelPhase tracks atomic weight sync state between
                   RL actors and rollout engines.
+                type: string
+              syncStartedAt:
+                format: date-time
                 type: string
               syncedEndpoints:
                 format: int32

@@ -31,6 +31,12 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
+      {{- if .Values.metrics.secureServing }}
+      scheme: https
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: true
+      {{- end }}
       interval: {{ .Values.monitoring.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
   selector:

@@ -1,0 +1,13 @@
+# Standalone LoRABinding using a direct PVC adapterSource without requiring ModelHub.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: LoRABinding
+metadata:
+  name: standalone-finance-lora
+  namespace: default
+spec:
+  exposedModelName: "finance-copilot:v2"
+  adapterSource:
+    pvcName: lora-adapters-pvc
+    subPath: finance-v2
+  targetBaseServiceRef:
+    name: qwen3-32b-minimal

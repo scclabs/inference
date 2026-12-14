@@ -3,10 +3,14 @@
 ## 目录结构
 
 ```text
-cmd/main.go                    Manager 入口（5 个控制器、可选 Webhook 与健康检查）
-api/v1alpha1/*_types.go        5 个 CRD Schema 与 common_types.go
-internal/controller/           控制器调谐器、伴生资源同步、InstanceType 解析、LoRABinding Webhook 与 envtest
-pkg/inferpack/                 无 I/O 编译器（拓扑、llm-d/EPP、探针、Gateway、KEDA、计费段、InstanceType）
+cmd/main.go                    Manager 入口（4 个控制器、可选 Webhook、分片与健康检查）
+api/v1alpha1/*_types.go        4 个 CRD Schema 与 common_types.go
+pkg/inferpack/                 无 I/O 纯函数编译器（Compile 统一管线、拓扑、llm-d/EPP、Gang、探针、Gateway、KEDA、安全策略、InstanceType）
+internal/ports/                外部平台可插拔抽象接口（ModelSourceResolver、AdapterArtifactResolver、FlavorResolver）
+internal/adapters/             内置无依赖实现（builtin）与可选外部适配器（modelhub、workspace）
+internal/controller/           4 个控制器调谐器、O(1) Pod/Node 内存索引、有界指纹缓存、水平分片与 4 组准入 Webhook
+internal/rollout/              RL 训推协同并发 HTTP/mTLS 屏障执行器（连接池与并发限流）
+internal/metrics/              低基数聚合 Prometheus 指标与可选单服务明细指标
 config/                        Kustomize CRD、RBAC、Webhook 与 samples/ 清单
 charts/infersvc/               Helm Chart（CRD 通过 hack/sync-helm-crd.sh 自动同步）
 test/samples/                  envtest 样例校验测试
@@ -24,8 +28,10 @@ test/samples/                  envtest 样例校验测试
 
 ```bash
 make manifests generate fmt vet
+make check-consistency
 make lint
-make test                      # 单元测试与 envtest（纯单元测试可离线运行 go test ./pkg/inferpack/...）
+make test-race                 # 含竞态检测的单元测试与 envtest
+make fuzz                      # 原生模糊测试冒烟校验
 make helm-lint helm-template
 ```
 

@@ -64,6 +64,7 @@ func multiNodeMount() ModelMountSpec {
 // hostNetwork, so multi-node pods requested no GPU and mounted no model.
 func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 	svc := multiNodeService()
+	svc.Spec.Topology.ResourcesPerWorker.RDMAMode = v1.RDMAModeHostNetwork
 	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 
 	for _, template := range []string{"leaderTemplate", "workerTemplate"} {
@@ -115,6 +116,7 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 			for name, want := range map[string]string{
 				"HF_HOME":                        "/models/.hf",
 				"VLLM_CACHE_SALT":                "platform",
+				"INFERSVC_KV_TRANSFER_BACKEND":   "nixl-rdma",
 				"INFERPILOT_KV_TRANSFER_BACKEND": "nixl-rdma",
 			} {
 				env := itemNamed(t, container["env"], name)
