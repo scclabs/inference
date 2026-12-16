@@ -55,7 +55,7 @@ func PDRouterName(svcName string) string {
 }
 
 // EffectiveEPPMode resolves the active EPP mode for svc, falling back to defaultMode
-// and finally Dedicated for backwards compatibility.
+// and finally Dedicated when both are unset.
 func EffectiveEPPMode(svc *v1.InferenceService, defaultMode v1.EPPMode) v1.EPPMode {
 	if svc.Spec.RoutingAndCache.EPPMode != "" {
 		return svc.Spec.RoutingAndCache.EPPMode
@@ -66,13 +66,8 @@ func EffectiveEPPMode(svc *v1.InferenceService, defaultMode v1.EPPMode) v1.EPPMo
 	return v1.EPPModeDedicated
 }
 
-// EPPServiceEndpoint returns the cluster DNS endpoint exposed by a dedicated EPP.
-func EPPServiceEndpoint(svc *v1.InferenceService) string {
-	return EPPServiceEndpointWithMode(svc, v1.EPPModeDedicated, nil)
-}
-
-// EPPServiceEndpointWithMode returns the cluster DNS endpoint for svc's active EPP mode.
-func EPPServiceEndpointWithMode(svc *v1.InferenceService, defaultMode v1.EPPMode, sharedEPP *v1.ObjectRef) string {
+// EPPServiceEndpoint returns the cluster DNS endpoint for svc's active EPP mode.
+func EPPServiceEndpoint(svc *v1.InferenceService, defaultMode v1.EPPMode, sharedEPP *v1.ObjectRef) string {
 	switch EffectiveEPPMode(svc, defaultMode) {
 	case v1.EPPModeDisabled:
 		return ""
@@ -465,14 +460,8 @@ func RenderSharedEPPExternalNameService(
 }
 
 // RenderInferencePool emits an unstructured Gateway API Inference Extension InferencePool
-// targeting a dedicated per-service EPP.
-func RenderInferencePool(svc *v1.InferenceService) *unstructured.Unstructured {
-	return RenderInferencePoolWithMode(svc, v1.EPPModeDedicated, nil)
-}
-
-// RenderInferencePoolWithMode emits an InferencePool configured for Dedicated or Shared EPP,
-// or returns nil when EPPMode is Disabled.
-func RenderInferencePoolWithMode(
+// configured for Dedicated or Shared EPP, or returns nil when EPPMode is Disabled.
+func RenderInferencePool(
 	svc *v1.InferenceService,
 	defaultMode v1.EPPMode,
 	sharedEPP *v1.ObjectRef,

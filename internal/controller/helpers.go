@@ -183,21 +183,8 @@ func applyConfigMapIfChanged(
 	owner client.Object,
 	cm *corev1.ConfigMap,
 ) error {
-	return applyConfigMapIfChangedWithReader(ctx, c, c, scheme, owner, cm)
-}
-
-// applyConfigMapIfChangedWithReader uses reader (which may bypass informer cache)
-// to verify current ConfigMap state before deciding to skip server-side apply.
-func applyConfigMapIfChangedWithReader(
-	ctx context.Context,
-	c client.Client,
-	reader client.Reader,
-	scheme *runtime.Scheme,
-	owner client.Object,
-	cm *corev1.ConfigMap,
-) error {
 	var existing corev1.ConfigMap
-	err := reader.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
+	err := c.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
 	if err == nil &&
 		metav1.IsControlledBy(&existing, owner) &&
 		maps.Equal(existing.Data, cm.Data) &&

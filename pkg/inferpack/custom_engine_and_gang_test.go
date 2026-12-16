@@ -63,7 +63,7 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 		PVCName:   svc.Spec.ModelRef.PVCName,
 		SubPath:   svc.Spec.ModelRef.SubPath,
 		MountPath: svc.Spec.ModelRef.MountPath,
-	})[0]
+	}, RenderOptions{})[0]
 	c := dep.Spec.Template.Spec.Containers[0]
 
 	if !slices.Equal(c.Command, []string{"python3", "-m", "vla.serve"}) {
@@ -115,7 +115,7 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 	if s := RenderServingService(svc); s.Spec.Ports[0].Port != 9090 {
 		t.Errorf("Service port = %d, want 9090", s.Spec.Ports[0].Port)
 	}
-	pool := RenderInferencePool(svc)
+	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
 	ports, _, _ := unstructured.NestedSlice(pool.Object, "spec", "targetPorts")
 	if ports[0].(map[string]any)["number"] != int64(9090) {
 		t.Errorf("InferencePool targetPort = %v, want 9090", ports)
@@ -149,7 +149,7 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 	// SingleNode deployment with Volcano gang scheduling stamps schedulerName and annotation.
 	sn := baseService()
 	sn.Spec.Scheduling.GangScheduling = &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano", MinMember: 2}
-	dep := RenderDeploymentsWithOptions(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderVolcano})[0]
+	dep := RenderDeployments(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderVolcano})[0]
 	if dep.Spec.Template.Spec.SchedulerName != VolcanoSchedulerName {
 		t.Errorf("schedulerName = %q, want %q", dep.Spec.Template.Spec.SchedulerName, VolcanoSchedulerName)
 	}
@@ -163,7 +163,7 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 	if spPG == nil || spPG.GetAPIVersion() != "scheduling.x-k8s.io/v1alpha1" {
 		t.Fatalf("unexpected scheduler-plugins PodGroup: %+v", spPG)
 	}
-	spDep := RenderDeploymentsWithOptions(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderSchedulerPlugins})[0]
+	spDep := RenderDeployments(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderSchedulerPlugins})[0]
 	if spDep.Spec.Template.Labels[SchedulerPluginsGroupLabel] != PodGroupName(sn.Name) {
 		t.Errorf("scheduler-plugins label = %q, want %q", spDep.Spec.Template.Labels[SchedulerPluginsGroupLabel], PodGroupName(sn.Name))
 	}
@@ -177,7 +177,7 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1, TensorParallelSize: 4}
 	svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 2}
 
-	deps := RenderDeployments(svc, ModelMountSpec{})
+	deps := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) != 3 {
 		t.Fatalf("expected 3 deployments (prefill, decode, pd-router), got %d", len(deps))
 	}
@@ -238,7 +238,7 @@ func TestModelRouteFailoverAndPriorityObjective(t *testing.T) {
 			FallbackServiceRef: &v1.ObjectRef{Name: "ondemand-fallback"},
 		},
 	}
-	hr := RenderHTTPRouteWithFailover(route, true)
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{FailoverActive: true})
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
 	if brefs[0].(map[string]any)["weight"] != int64(0) || brefs[1].(map[string]any)["weight"] != int64(100) {

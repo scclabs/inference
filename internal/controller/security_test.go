@@ -273,7 +273,7 @@ func TestCrossNamespaceLoRABindingAndConfigMapBypassBlocked(t *testing.T) {
 	}
 }
 
-func TestCrossNamespaceRolloutChannelAndRateLimitBlocked(t *testing.T) {
+func TestCrossNamespaceRolloutChannelBlocked(t *testing.T) {
 	s := modelhubScheme(t)
 	ctx := context.Background()
 
@@ -367,7 +367,7 @@ func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
 }
 
 func TestCacheTransformStripsHeavyFields(t *testing.T) {
-	opts := CacheOptions()
+	opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 	pod := makeHeavyPod(42)
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{

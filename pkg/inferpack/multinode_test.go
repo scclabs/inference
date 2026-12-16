@@ -160,7 +160,7 @@ func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 // multi-node flags or the Ray wrapper.
 func TestSingleNodeKeepsReplicaArgs(t *testing.T) {
 	svc := baseService()
-	c := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec.Containers[0]
+	c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 	if c.Command != nil {
 		t.Errorf("SingleNode command = %v, want none", c.Command)
 	}
@@ -205,7 +205,7 @@ func TestMultiNodeLabelsSelectOnlyTheLeader(t *testing.T) {
 		t.Errorf("serving Service selector %v must not match worker %v", serviceSel, worker)
 	}
 
-	poolLabels, found, err := unstructured.NestedStringMap(RenderInferencePool(svc).Object, "spec", "selector", "matchLabels")
+	poolLabels, found, err := unstructured.NestedStringMap(RenderInferencePool(svc, v1.EPPModeDedicated, nil).Object, "spec", "selector", "matchLabels")
 	if err != nil || !found {
 		t.Fatalf("InferencePool matchLabels: found=%v err=%v", found, err)
 	}

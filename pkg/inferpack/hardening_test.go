@@ -130,7 +130,7 @@ func TestCanaryOverridesProduceDistinctImageAndRevision(t *testing.T) {
 			ExtraArgs:         []string{"--enable-chunked-prefill"},
 		},
 	}
-	deps := RenderDeployments(svc, ModelMountSpec{PVCName: "pvc", SubPath: "run-1"})
+	deps := RenderDeployments(svc, ModelMountSpec{PVCName: "pvc", SubPath: "run-1"}, RenderOptions{})
 	if len(deps) != 2 {
 		t.Fatalf("expected 2 deployments (primary + canary), got %d", len(deps))
 	}
@@ -166,7 +166,7 @@ func TestModelRouteDynamicPortsZeroLeakFallbackAndVisibility(t *testing.T) {
 			FallbackBackendKind: v1.RouteBackendService,
 		},
 	}
-	hr := RenderHTTPRouteWithOptions(route, HTTPRouteOptions{
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{
 		FailoverActive: false,
 		BackendPorts:   map[string]int32{"ai/svc-a": 8080},
 		FallbackPort:   9000,

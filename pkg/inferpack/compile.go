@@ -119,14 +119,14 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	if in.IncludeWorkloads {
 		if topo == v1.TopologyMultiNode {
 			if in.EnableLWS {
-				lws, err := RenderLeaderWorkerSetWithOptions(svc, in.ModelMount, in.RenderOptions)
+				lws, err := RenderLeaderWorkerSet(svc, in.ModelMount, in.RenderOptions)
 				if err != nil {
 					return nil, err
 				}
 				plan.LeaderWorkerSet = lws
 			}
 		} else {
-			plan.Deployments = RenderDeploymentsWithOptions(svc, in.ModelMount, in.RenderOptions)
+			plan.Deployments = RenderDeployments(svc, in.ModelMount, in.RenderOptions)
 			for _, d := range plan.Deployments {
 				StampSpecHash(d)
 			}
@@ -181,7 +181,7 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	}
 
 	if in.EnableGateway {
-		plan.InferencePool = RenderInferencePoolWithMode(svc, in.DefaultEPPMode, in.SharedEPPServiceRef)
+		plan.InferencePool = RenderInferencePool(svc, in.DefaultEPPMode, in.SharedEPPServiceRef)
 		if svc.Spec.DesiredState != v1.DesiredStateStopped {
 			plan.InferenceObjective = RenderInferenceObjective(svc)
 		}
@@ -200,7 +200,7 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 			plan.ScaledObjects = append(plan.ScaledObjects,
 				RenderDisaggregatedScaledObjects(svc, in.DefaultPrometheusAddress, in.Now)...)
 		}
-		if so := RenderScaledObjectWithOptions(
+		if so := RenderScaledObject(
 			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, in.DefaultPrometheusAddress, in.Now,
 		); so != nil {
 			plan.ScaledObjects = append(plan.ScaledObjects, so)

@@ -41,7 +41,6 @@ func baseService() *v1.InferenceService {
 			DesiredState: v1.DesiredStateRunning,
 			PoolMode:     v1.PoolModeSharedMultiLoRA,
 			BillingMode:  v1.BillingModeOnDemand,
-			InstanceType: "gpu.h800.2x",
 			QueueName:    "infer-queue",
 			ModelRef: v1.ModelRef{
 				PVCName:   "model-cache-pvc",
@@ -91,6 +90,7 @@ func baseService() *v1.InferenceService {
 
 func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 	svc := baseService()
+	svc.Spec.InstanceTypeRef = "gpu.h800.2x"
 	minRep := int32(2)
 	svc.Spec.Autoscaling.MinReplicas = &minRep
 	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
@@ -102,7 +102,7 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 		PVCName:   "model-cache-pvc",
 		SubPath:   "sha256/abc",
 		MountPath: "/models",
-	})
+	}, RenderOptions{})
 	if len(deps) != 2 {
 		t.Fatalf("deployments = %d, want 2 (primary + canary)", len(deps))
 	}
@@ -119,9 +119,9 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 	if primary.Labels[v1.LabelInstanceType] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
 		t.Errorf("labels = %+v", primary.Labels)
 	}
-	pool := RenderInferencePool(svc)
-	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc) != "qwen3-32b-epp.infer-shared.svc:9002" {
-		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc))
+	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
+	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc, v1.EPPModeDedicated, nil) != "qwen3-32b-epp.infer-shared.svc:9002" {
+		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc, v1.EPPModeDedicated, nil))
 	}
 }
 
@@ -148,7 +148,7 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 		Replicas: 2, TensorParallelSize: 4,
 		ResourcesPerWorker: v1.WorkerResources{GPUs: 4, RDMAHCA: 1, CPU: "32", Memory: "128Gi"},
 	}
-	disagg := RenderDeployments(svc, ModelMountSpec{})
+	disagg := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
 	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
 		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
 	}
@@ -161,7 +161,7 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	}
 	// Explicit HostNetwork mode enables host networking when requested.
 	svc.Spec.Topology.PrefillPool.ResourcesPerWorker.RDMAMode = v1.RDMAModeHostNetwork
-	disaggHostNet := RenderDeployments(svc, ModelMountSpec{})
+	disaggHostNet := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
 	if !disaggHostNet[0].Spec.Template.Spec.HostNetwork {
 		t.Error("expected HostNetwork enabled when RDMAMode=HostNetwork is explicitly set")
 	}
@@ -173,7 +173,10 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
 		Name: "night-scale-zero", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &nightMin,
 	}}
-	so := RenderScaledObject(svc, svc.Name, time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC))
+	so := RenderScaledObject(
+		svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress,
+		time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC),
+	)
 	if so == nil || so.Object["spec"].(map[string]any)["minReplicaCount"] != int64(0) {
 		t.Fatalf("expected minReplicaCount=0 in wrap-around night window: %+v", so)
 	}
@@ -188,7 +191,7 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 			},
 			FallbackServiceRef: &v1.ObjectRef{Name: "backup"},
 		},
-	})
+	}, HTTPRouteOptions{})
 	if route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
 		t.Fatalf("unexpected HTTPRoute: %s/%s", route.GetKind(), route.GetName())
 	}
@@ -199,7 +202,7 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 // endpointPickerRef). Rendering v1alpha2 makes apply fail with no kind match.
 func TestRenderInferencePoolUsesServedV1Schema(t *testing.T) {
 	svc := baseService()
-	pool := RenderInferencePool(svc)
+	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
 
 	if got := pool.GetAPIVersion(); got != "inference.networking.k8s.io/v1" {
 		t.Fatalf("apiVersion = %q, want inference.networking.k8s.io/v1", got)

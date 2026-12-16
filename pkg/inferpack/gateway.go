@@ -64,7 +64,7 @@ func ValidateModelRoute(route *v1.ModelRoute) error {
 	return nil
 }
 
-// HTTPRouteOptions configures dynamic port resolution and automatic failover for RenderHTTPRouteWithOptions.
+// HTTPRouteOptions configures dynamic port resolution and automatic failover for RenderHTTPRoute.
 type HTTPRouteOptions struct {
 	FailoverActive bool
 	// BackendPorts maps "<namespace>/<serviceName>" to the target InferenceService's EffectiveServingPort.
@@ -74,21 +74,9 @@ type HTTPRouteOptions struct {
 	FallbackPort int32
 }
 
-// RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute unstructured object.
-func RenderHTTPRoute(route *v1.ModelRoute) *unstructured.Unstructured {
-	return RenderHTTPRouteWithOptions(route, HTTPRouteOptions{})
-}
-
-// RenderHTTPRouteWithFailover compiles a ModelRoute into a Gateway API v1 HTTPRoute.
-// When failoverActive is true and FallbackServiceRef is configured, primary backends
-// are drained to weight 0 and 100% of traffic is shifted to the fallback service.
-func RenderHTTPRouteWithFailover(route *v1.ModelRoute, failoverActive bool) *unstructured.Unstructured {
-	return RenderHTTPRouteWithOptions(route, HTTPRouteOptions{FailoverActive: failoverActive})
-}
-
-// RenderHTTPRouteWithOptions compiles a ModelRoute into a Gateway API v1 HTTPRoute with
+// RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute with
 // resolved per-backend ports, zero-leak fallback weights, and visibility annotations.
-func RenderHTTPRouteWithOptions(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
+func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
 	gwName := "infersvc-ai-gateway"
 	gwNS := route.Namespace
 	if route.Spec.GatewayRef != nil && route.Spec.GatewayRef.Name != "" {

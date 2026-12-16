@@ -125,30 +125,6 @@ func (f *FingerprintCache) Len() int {
 	return n
 }
 
-// computeDesiredFingerprint hashes all core inputs that affect rendered child resources
-// using zero-allocation FNV-1a 128-bit hashing.
-func computeDesiredFingerprint(
-	generation int64,
-	modelPVC, modelSubPath, modelDigest string,
-	instanceType string,
-	canaryReady int32,
-	cronMin, cronMax int32,
-	eppMode string,
-) string {
-	return computeFullServiceFingerprint(serviceFingerprintInput{
-		Generation:     generation,
-		ModelPVC:       modelPVC,
-		ModelSubPath:   modelSubPath,
-		ModelDigest:    modelDigest,
-		InstanceType:   instanceType,
-		CanaryReady:    canaryReady,
-		CronMin:        cronMin,
-		CronMax:        cronMax,
-		EPPMode:        eppMode,
-		IncludeOutputs: true,
-	})
-}
-
 type serviceFingerprintInput struct {
 	Generation      int64
 	Labels          map[string]string
@@ -159,19 +135,19 @@ type serviceFingerprintInput struct {
 	ModelDigest     string
 	InstanceType    string
 	InstanceTypeRV  string
-	CanaryReady     int32
 	CronMin         int32
 	CronMax         int32
 	EPPMode         string
 	SharedEPP       string
 	GangProvider    string
 	AutoStopped     bool
-	IncludeOutputs  bool
 	CacheReady      bool
 	DefaultPromAddr string
 }
 
-func computeFullServiceFingerprint(in serviceFingerprintInput) string {
+// computeServiceFingerprint hashes all inputs that affect rendered child resources
+// using FNV-1a 128-bit hashing.
+func computeServiceFingerprint(in serviceFingerprintInput) string {
 	h := fnv.New128a()
 	var buf [32]byte
 	writeSep := func() { _, _ = h.Write([]byte{'|'}) }
@@ -199,7 +175,6 @@ func computeFullServiceFingerprint(in serviceFingerprintInput) string {
 	writeStr(in.ModelDigest)
 	writeStr(in.InstanceType)
 	writeStr(in.InstanceTypeRV)
-	writeInt(int64(in.CanaryReady))
 	writeInt(int64(in.CronMin))
 	writeInt(int64(in.CronMax))
 	writeStr(in.EPPMode)
@@ -207,7 +182,6 @@ func computeFullServiceFingerprint(in serviceFingerprintInput) string {
 	writeStr(in.GangProvider)
 	writeStr(in.DefaultPromAddr)
 	writeBool(in.AutoStopped)
-	writeBool(in.IncludeOutputs)
 	writeBool(in.CacheReady)
 
 	writeSortedMap := func(m map[string]string) {

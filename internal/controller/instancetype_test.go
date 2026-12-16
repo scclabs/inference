@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/internal/adapters/workspace"
 )
 
 // instanceTypeFixture is the cluster-scoped flavor the specs below reference.
@@ -62,7 +62,7 @@ func instanceTypeFixture(name, cpu string, gpu int64) *unstructured.Unstructured
 			},
 		},
 	}}
-	obj.SetGroupVersionKind(inferpack.InstanceTypeGVK)
+	obj.SetGroupVersionKind(workspace.InstanceTypeGVK)
 	return obj
 }
 

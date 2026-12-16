@@ -44,6 +44,7 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
+	"github.com/scclabs/infersvc/internal/adapters/workspace"
 	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
@@ -306,7 +307,7 @@ func (r *InferenceServiceReconciler) populateBaseStatus(
 	} else {
 		svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
 	}
-	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpointWithMode(svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
+	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpoint(svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
 	svc.Status.CurrentRevision = inferpack.RevisionHash(svc)
 	svc.Status.DesiredReplicas = desiredPods
 }
@@ -323,7 +324,7 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 	if r.SharedEPPServiceRef != nil {
 		sharedEPP = r.SharedEPPServiceRef.Namespace + "/" + r.SharedEPPServiceRef.Name
 	}
-	return computeFullServiceFingerprint(serviceFingerprintInput{
+	return computeServiceFingerprint(serviceFingerprintInput{
 		Generation:      svc.Generation,
 		Labels:          svc.Labels,
 		Annotations:     svc.Annotations,
@@ -340,7 +341,6 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 		GangProvider:    r.DetectedGangProvider,
 		AutoStopped:     autoStopped,
 		CacheReady:      cacheReady,
-		IncludeOutputs:  true,
 		DefaultPromAddr: r.DefaultPrometheusAddress,
 	})
 }
@@ -899,7 +899,7 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 		if r.DisableLWSIntegration {
 			return false, nil
 		}
-		lws, err := inferpack.RenderLeaderWorkerSetWithOptions(svc, mount, opts)
+		lws, err := inferpack.RenderLeaderWorkerSet(svc, mount, opts)
 		if err != nil {
 			return false, err
 		}
@@ -914,7 +914,7 @@ func (r *InferenceServiceReconciler) hasServingWorkloads(
 		}
 		return false, err
 	}
-	for _, dep := range inferpack.RenderDeploymentsWithOptions(svc, mount, opts) {
+	for _, dep := range inferpack.RenderDeployments(svc, mount, opts) {
 		var cur appsv1.Deployment
 		err := r.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &cur)
 		if err == nil {
@@ -1230,7 +1230,7 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(loRABindingChangedPredicate())).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
-			builder.WithPredicates(workloadPodPredicateWithIndex(r.PodIndex)))
+			builder.WithPredicates(workloadPodPredicate(r.PodIndex)))
 
 	if !r.DisableHardwareFaultHealing {
 		if r.NodeIndex == nil {
@@ -1243,9 +1243,9 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	if !r.DisableWorkspaceAdapter {
-		if _, err := mgr.GetRESTMapper().RESTMapping(inferpack.InstanceTypeGVK.GroupKind()); err == nil {
+		if _, err := mgr.GetRESTMapper().RESTMapping(workspace.InstanceTypeGVK.GroupKind()); err == nil {
 			flavor := &unstructured.Unstructured{}
-			flavor.SetGroupVersionKind(inferpack.InstanceTypeGVK)
+			flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
 			bldr = bldr.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
 		}
 	}

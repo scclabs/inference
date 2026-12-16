@@ -227,7 +227,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
-		Cache: controller.CacheOptionsWithConfig(controller.CacheConfig{
+		Cache: controller.CacheOptions(controller.CacheConfig{
 			EnableNodeCache:        enableHardwareFaultHealing,
 			WatchNamespaces:        splitCSV(watchNamespaces),
 			ShardID:                resolvedShardID,

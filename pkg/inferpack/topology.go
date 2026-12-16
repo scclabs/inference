@@ -709,13 +709,9 @@ func applyMultiNodeCommand(svc *v1.InferenceService, mn multiNodeRole, container
 	return nil
 }
 
-// RenderDeployments compiles SingleNode (+ optional Canary) or Disaggregated Deployments.
-func RenderDeployments(svc *v1.InferenceService, mount ModelMountSpec) []*appsv1.Deployment {
-	return RenderDeploymentsWithOptions(svc, mount, RenderOptions{})
-}
-
-// RenderDeploymentsWithOptions compiles Deployments using cluster-resolved render options.
-func RenderDeploymentsWithOptions(
+// RenderDeployments compiles SingleNode (+ optional Canary) or Disaggregated Deployments
+// using cluster-resolved render options.
+func RenderDeployments(
 	svc *v1.InferenceService,
 	mount ModelMountSpec,
 	opts RenderOptions,
@@ -933,13 +929,9 @@ func LeaderWorkerSetName(svcName string) string {
 	return svcName + "-lws"
 }
 
-// RenderLeaderWorkerSet builds a leaderworkerset.x-k8s.io/v1 object for MultiNode serving.
-func RenderLeaderWorkerSet(svc *v1.InferenceService, mount ModelMountSpec) (*unstructured.Unstructured, error) {
-	return RenderLeaderWorkerSetWithOptions(svc, mount, RenderOptions{})
-}
-
-// RenderLeaderWorkerSetWithOptions builds a LeaderWorkerSet with cluster-resolved options.
-func RenderLeaderWorkerSetWithOptions(
+// RenderLeaderWorkerSet builds a leaderworkerset.x-k8s.io/v1 object for MultiNode serving
+// with cluster-resolved options.
+func RenderLeaderWorkerSet(
 	svc *v1.InferenceService,
 	mount ModelMountSpec,
 	opts RenderOptions,
@@ -1289,8 +1281,7 @@ func buildEngineEnvWithOptions(
 		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && ev.Name == "VLLM_CACHE_SALT" {
 			continue
 		}
-		if svc.Spec.Topology.KVTransferBackend != "" &&
-			(ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" || ev.Name == "INFERPILOT_KV_TRANSFER_BACKEND") {
+		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" {
 			continue
 		}
 		userNames[ev.Name] = struct{}{}
@@ -1318,20 +1309,13 @@ func buildEngineEnvWithOptions(
 	}
 
 	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt {
-		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: TenantCacheSaltWithKey(svc, opts.TenantLabelKey)})
+		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: TenantCacheSalt(svc, opts.TenantLabelKey)})
 	}
 	if svc.Spec.Topology.KVTransferBackend != "" {
-		env = append(env,
-			corev1.EnvVar{
-				Name:  "INFERSVC_KV_TRANSFER_BACKEND",
-				Value: svc.Spec.Topology.KVTransferBackend,
-			},
-			// Legacy compatibility alias retained across transition releases.
-			corev1.EnvVar{
-				Name:  "INFERPILOT_KV_TRANSFER_BACKEND",
-				Value: svc.Spec.Topology.KVTransferBackend,
-			},
-		)
+		env = append(env, corev1.EnvVar{
+			Name:  "INFERSVC_KV_TRANSFER_BACKEND",
+			Value: svc.Spec.Topology.KVTransferBackend,
+		})
 	}
 	return env
 }
@@ -1370,9 +1354,7 @@ func workloadLabelsWithOptions(svc *v1.InferenceService, role, rev string, prefi
 			}
 		}
 	}
-	if svc.Spec.InstanceType != "" {
-		out[v1.LabelInstanceType] = svc.Spec.InstanceType
-	} else if svc.Spec.InstanceTypeRef != "" {
+	if svc.Spec.InstanceTypeRef != "" {
 		out[v1.LabelInstanceType] = svc.Spec.InstanceTypeRef
 	}
 	if svc.Spec.QueueName != "" {
@@ -1387,14 +1369,9 @@ func workloadLabelsWithOptions(svc *v1.InferenceService, role, rev string, prefi
 	return out
 }
 
-// TenantCacheSalt derives a per-tenant Prefix Cache hash salt to isolate KV reuse.
-func TenantCacheSalt(svc *v1.InferenceService) string {
-	return TenantCacheSaltWithKey(svc, v1.LabelWorkspaceName)
-}
-
-// TenantCacheSaltWithKey derives a per-tenant Prefix Cache salt from labelKey,
+// TenantCacheSalt derives a per-tenant Prefix Cache salt from labelKey,
 // falling back to svc.Namespace so decoupled clusters require no private tenant labels.
-func TenantCacheSaltWithKey(svc *v1.InferenceService, labelKey string) string {
+func TenantCacheSalt(svc *v1.InferenceService, labelKey string) string {
 	if labelKey == "" {
 		labelKey = v1.LabelWorkspaceName
 	}

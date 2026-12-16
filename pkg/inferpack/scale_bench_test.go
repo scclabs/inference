@@ -70,14 +70,14 @@ func benchmarkRenderFullServiceStack(b *testing.B, n int) {
 	b.ResetTimer()
 	for b.Loop() {
 		for _, svc := range svcs {
-			_ = RenderDeployments(svc, mount)
+			_ = RenderDeployments(svc, mount, RenderOptions{})
 			_ = RenderServingService(svc)
 			_ = RenderEPPServiceAccount(svc)
 			_ = RenderEPPRole(svc)
 			_ = RenderEPPRoleBinding(svc)
 			_ = RenderEPPDeployment(svc)
 			_ = RenderEPPService(svc)
-			_ = RenderInferencePool(svc)
+			_ = RenderInferencePool(svc, v1.EPPModeDedicated, nil)
 		}
 	}
 }
@@ -97,7 +97,7 @@ func benchmarkRenderLeaderWorkerSet(b *testing.B, n int) {
 	b.ResetTimer()
 	for b.Loop() {
 		for _, svc := range svcs {
-			lws, err := RenderLeaderWorkerSet(svc, mount)
+			lws, err := RenderLeaderWorkerSet(svc, mount, RenderOptions{})
 			if err != nil {
 				b.Fatal(err)
 			}

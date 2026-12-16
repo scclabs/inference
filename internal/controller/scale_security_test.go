@@ -28,12 +28,22 @@ import (
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/metrics"
+	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
 func TestFingerprintCacheLifecycle(t *testing.T) {
 	fc := NewFingerprintCache()
 	uid := types.UID("uid-1")
-	fp := computeDesiredFingerprint(1, "pvc", "sub", "sha256:abc", "h800", 0, 1, 4, "Shared")
+	fp := computeServiceFingerprint(serviceFingerprintInput{
+		Generation:   1,
+		ModelPVC:     "pvc",
+		ModelSubPath: "sub",
+		ModelDigest:  "sha256:abc",
+		InstanceType: "h800",
+		CronMin:      1,
+		CronMax:      4,
+		EPPMode:      "Shared",
+	})
 	if fc.Matches(uid, fp) {
 		t.Fatalf("empty cache should not match")
 	}
@@ -73,9 +83,11 @@ func TestHorizontalShardingUniformDistribution(t *testing.T) {
 
 func TestSecurityAllowlistsInValidator(t *testing.T) {
 	v := &InferenceServiceValidator{
-		AllowedFetcherImagePrefixes: []string{"ghcr.io/scclabs/"},
-		AllowedEPPImagePrefixes:     []string{"registry.k8s.io/gateway-api-inference-extension/"},
-		AllowedPrometheusHosts:      []string{"mrm-prom-server.mon.svc"},
+		SecurityPolicy: inferpack.SecurityPolicy{
+			AllowedFetcherImagePrefixes: []string{"ghcr.io/scclabs/"},
+			AllowedEPPImagePrefixes:     []string{"registry.k8s.io/gateway-api-inference-extension/"},
+			AllowedPrometheusHosts:      []string{"mrm-prom-server.mon.svc"},
+		},
 	}
 	ctx := context.Background()
 

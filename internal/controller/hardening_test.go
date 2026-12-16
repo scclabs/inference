@@ -47,7 +47,7 @@ import (
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
-func v06TestScheme(t *testing.T) *runtime.Scheme {
+func hardeningTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
@@ -64,7 +64,7 @@ func v06TestScheme(t *testing.T) *runtime.Scheme {
 }
 
 func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
-	s := v06TestScheme(t)
+	s := hardeningTestScheme(t)
 	svc := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "fp-svc",
@@ -123,7 +123,7 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 }
 
 func TestLoRABindingWorksWhenModelHubAdapterDisabled(t *testing.T) {
-	s := v06TestScheme(t)
+	s := hardeningTestScheme(t)
 	base := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "base-pool", Namespace: "team-a", UID: "uid-base"},
 		Spec: v1.InferenceServiceSpec{
@@ -186,7 +186,7 @@ func TestLoRABindingWorksWhenModelHubAdapterDisabled(t *testing.T) {
 }
 
 func TestCanaryReadinessDoesNotPollutePrimaryAndPDRouterGatesReady(t *testing.T) {
-	s := v06TestScheme(t)
+	s := hardeningTestScheme(t)
 
 	t.Run("BUG-04 canary ready replicas never mark 0-ready primary as Ready", func(t *testing.T) {
 		svc := &v1.InferenceService{
@@ -287,7 +287,7 @@ func TestCanaryReadinessDoesNotPollutePrimaryAndPDRouterGatesReady(t *testing.T)
 }
 
 func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) {
-	s := v06TestScheme(t)
+	s := hardeningTestScheme(t)
 	primary := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "custom-8080", Namespace: "ai"},
 		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8080}},
@@ -332,7 +332,7 @@ func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) 
 }
 
 func TestRolloutChannelRejectsFQDNAndPreservesConfigMapOnTransientFault(t *testing.T) {
-	s := v06TestScheme(t)
+	s := hardeningTestScheme(t)
 	pool := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "rl-pool", Namespace: "rl"},
 		Spec:       v1.InferenceServiceSpec{PoolMode: v1.PoolModeRLRollout, Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8000}},

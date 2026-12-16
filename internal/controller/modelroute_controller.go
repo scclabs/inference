@@ -143,7 +143,7 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	applied := false
 	if !r.DisableGatewayIntegration {
-		httpRoute := inferpack.RenderHTTPRouteWithOptions(&route, inferpack.HTTPRouteOptions{
+		httpRoute := inferpack.RenderHTTPRoute(&route, inferpack.HTTPRouteOptions{
 			FailoverActive: failoverActive,
 			BackendPorts:   backendPorts,
 			FallbackPort:   fallbackPort,

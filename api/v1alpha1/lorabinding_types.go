@@ -25,12 +25,8 @@ import (
 type LoRABindingPhase string
 
 const (
-	LoRAPhasePending      LoRABindingPhase = "Pending"
-	LoRAPhaseWarmingCache LoRABindingPhase = "WarmingCache"
-	LoRAPhaseLoading      LoRABindingPhase = "Loading"
-	LoRAPhaseActive       LoRABindingPhase = "Active"
-	LoRAPhaseUnloading    LoRABindingPhase = "Unloading"
-	LoRAPhaseFailed       LoRABindingPhase = "Failed"
+	LoRAPhaseActive LoRABindingPhase = "Active"
+	LoRAPhaseFailed LoRABindingPhase = "Failed"
 )
 
 // LoRAAdapterSource locates a LoRA adapter directly via a PVC or remote storage URI
