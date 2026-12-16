@@ -114,12 +114,12 @@ spec:
             {{- if .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," .Values.watchNamespaces }}
             {{- end }}
-            - --enable-modelhub-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub") }}
-            - --enable-workspace-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "workspace") }}
-            - --enable-gang-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gang") }}
-            - --enable-lws-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "lws") }}
-            - --enable-gateway-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gateway") }}
-            - --enable-keda-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "keda") }}
+            - --enable-modelhub-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub" "default" "false") }}
+            - --enable-workspace-adapter={{ include "infersvc.integrationEnabled" (dict "root" . "name" "workspace" "default" "false") }}
+            - --enable-gang-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gang" "default" "true") }}
+            - --enable-lws-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "lws" "default" "true") }}
+            - --enable-gateway-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "gateway" "default" "true") }}
+            - --enable-keda-integration={{ include "infersvc.integrationEnabled" (dict "root" . "name" "keda" "default" "true") }}
             - --enable-hardware-fault-healing={{ .Values.features.hardwareFaultHealing.enabled }}
             {{- if .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
             - --unhealthy-node-taints={{ join "," .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}

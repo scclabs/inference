@@ -531,11 +531,6 @@ type InferenceServiceSpec struct {
 	BillingMode BillingMode `json:"billingMode,omitempty"`
 	// +optional
 	QueueName string `json:"queueName,omitempty"`
-	// InstanceType is a legacy metadata label field.
-	// Deprecated: use spec.instanceTypeRef (for cluster-scoped InstanceType flavors)
-	// or standard propagated metadata labels instead.
-	// +optional
-	InstanceType string `json:"instanceType,omitempty"`
 	// InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
 	// InstanceType flavor. When set, the flavor seeds
 	// topology.resourcesPerWorker (and each disaggregated pool that leaves them

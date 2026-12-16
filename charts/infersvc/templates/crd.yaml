@@ -553,12 +553,6 @@ spec:
                   - port
                   type: object
                 type: array
-              instanceType:
-                description: |-
-                  InstanceType is a legacy metadata label field.
-                  Deprecated: use spec.instanceTypeRef (for cluster-scoped InstanceType flavors)
-                  or standard propagated metadata labels instead.
-                type: string
               instanceTypeRef:
                 description: |-
                   InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1

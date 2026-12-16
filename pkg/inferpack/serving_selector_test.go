@@ -51,7 +51,7 @@ func renderedPodTemplates(t *testing.T, svc *v1.InferenceService) []podTemplate 
 	t.Helper()
 	mount := ModelMountSpec{PVCName: "model-cache-pvc", MountPath: "/models"}
 	var out []podTemplate
-	for _, d := range RenderDeployments(svc, mount) {
+	for _, d := range RenderDeployments(svc, mount, RenderOptions{}) {
 		wantServing := d.Name == svc.Name || d.Name == PDRouterName(svc.Name) ||
 			(d.Name == svc.Name+"-decode" && !IsDisaggregatedRouterEnabled(svc))
 		out = append(out, podTemplate{
@@ -173,7 +173,7 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 			c.mutate(svc)
 
 			serviceSel := RenderServingService(svc).Spec.Selector
-			poolSel, _, err := unstructured.NestedStringMap(RenderInferencePool(svc).Object, "spec", "selector", "matchLabels")
+			poolSel, _, err := unstructured.NestedStringMap(RenderInferencePool(svc, v1.EPPModeDedicated, nil).Object, "spec", "selector", "matchLabels")
 			if err != nil {
 				t.Fatalf("InferencePool matchLabels: %v", err)
 			}

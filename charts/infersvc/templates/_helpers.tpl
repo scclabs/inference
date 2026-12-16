@@ -39,13 +39,13 @@ control-plane: controller-manager
 {{- end }}
 {{- end }}
 
-{{/* Safely read .Values.integrations.<name>.enabled, defaulting to true for upgrade compatibility. */}}
+{{/* Safely read .Values.integrations.<name>.enabled with an explicit default ("true" or "false"). */}}
 {{- define "infersvc.integrationEnabled" -}}
 {{- $integrations := .root.Values.integrations | default dict -}}
 {{- $entry := index $integrations .name | default dict -}}
 {{- if hasKey $entry "enabled" -}}
 {{- $entry.enabled -}}
 {{- else -}}
-true
+{{- default "false" .default -}}
 {{- end -}}
 {{- end }}

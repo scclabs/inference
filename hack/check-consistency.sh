@@ -105,8 +105,8 @@ if ! diff -u "$TMP_CRD" charts/infersvc/templates/crd.yaml >/dev/null 2>&1; then
 fi
 
 # 4. Verify legacy project names/removed CRDs do not leak back into core docs or production code.
-if grep -rn "modelDockAPI" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
-  echo "ERROR: legacy symbol modelDockAPI found in Go source" >&2
+if grep -rn -iE "modelDockAPI|inferpilot|TokenRateLimitPolicy" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: legacy project symbol (modelDockAPI / inferpilot / TokenRateLimitPolicy) found in Go source" >&2
   exit 1
 fi
 if grep -rn "5 个控制器\|5 个 CRD" README.md docs/architecture.md docs/crd.md docs/deployment.md docs/development.md docs/operations.md docs/quickstart.md >/dev/null 2>&1; then

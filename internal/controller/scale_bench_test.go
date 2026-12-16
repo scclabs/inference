@@ -329,7 +329,7 @@ func makeHeavyPod(i int) *corev1.Pod {
 }
 
 func benchmarkCacheTransformPods(b *testing.B, n int) {
-	opts := CacheOptions()
+	opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 	transform := opts.DefaultTransform
 	wantType := reflect.TypeFor[*corev1.Pod]()
 	for obj, byObj := range opts.ByObject {

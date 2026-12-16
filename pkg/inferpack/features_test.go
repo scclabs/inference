@@ -50,7 +50,7 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		t.Errorf("unexpected pdb: %+v", pdbs[0])
 	}
 
-	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
 	if dep.Spec.Template.Spec.TerminationGracePeriodSeconds == nil ||
 		*dep.Spec.Template.Spec.TerminationGracePeriodSeconds != 180 {
 		t.Errorf("terminationGracePeriodSeconds = %v, want 180", dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
@@ -82,7 +82,7 @@ func TestF2CustomProbesAndValidation(t *testing.T) {
 		Startup:  &v1.InferProbeSpec{Path: "/ready", PeriodSeconds: 5, FailureThreshold: 60},
 		Liveness: &v1.InferProbeSpec{Enabled: &disabled},
 	}
-	c := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec.Containers[0]
+	c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 	if c.StartupProbe == nil || c.StartupProbe.HTTPGet.Path != "/ready" || c.StartupProbe.FailureThreshold != 60 {
 		t.Errorf("unexpected custom startupProbe: %+v", c.StartupProbe)
 	}
@@ -105,7 +105,7 @@ func TestF3AdvancedScheduling(t *testing.T) {
 			NodeAffinity: &corev1.NodeAffinity{},
 		},
 	}
-	podSpec := RenderDeployments(svc, ModelMountSpec{})[0].Spec.Template.Spec
+	podSpec := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec
 	if podSpec.PriorityClassName != "infer-high" {
 		t.Errorf("priorityClassName = %q, want infer-high", podSpec.PriorityClassName)
 	}
@@ -134,7 +134,7 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 		},
 	}
 	now := time.Date(2026, 6, 1, 8, 15, 0, 0, time.UTC)
-	so := RenderScaledObjectWithOptions(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress, now)
+	so := RenderScaledObject(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress, now)
 	if so == nil {
 		t.Fatalf("expected ScaledObject")
 	}
@@ -179,7 +179,7 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 	if err := ValidateModelRoute(route); err != nil {
 		t.Fatalf("ValidateModelRoute unexpected error: %v", err)
 	}
-	hr := RenderHTTPRoute(route)
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{})
 	hosts, _, _ := unstructured.NestedStringSlice(hr.Object, "spec", "hostnames")
 	if !slices.Equal(hosts, []string{"api.example.com"}) {
 		t.Errorf("hostnames = %v", hosts)
@@ -310,7 +310,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if err := ValidateInferenceService(svc); err != nil {
 		t.Fatalf("ValidateInferenceService unexpected error: %v", err)
 	}
-	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
 	podSpec := dep.Spec.Template.Spec
 	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != "model-fetcher" {
 		t.Fatalf("expected model-fetcher initContainer, got %+v", podSpec.InitContainers)

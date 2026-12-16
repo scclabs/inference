@@ -82,28 +82,11 @@ func (d *InferenceServiceDefaulter) Default(_ context.Context, svc *v1.Inference
 // InferenceServiceValidator rejects invalid InferenceService specs at admission time
 // and enforces the same SecurityPolicy applied in InferenceServiceReconciler.
 type InferenceServiceValidator struct {
-	Reader                      client.Reader
-	SecurityPolicy              inferpack.SecurityPolicy
-	AllowedFetcherImagePrefixes []string
-	AllowedEPPImagePrefixes     []string
-	AllowedPrometheusHosts      []string
+	Reader         client.Reader
+	SecurityPolicy inferpack.SecurityPolicy
 }
 
 var _ admission.Validator[*v1.InferenceService] = &InferenceServiceValidator{}
-
-func (v *InferenceServiceValidator) effectivePolicy() inferpack.SecurityPolicy {
-	p := v.SecurityPolicy
-	if len(p.AllowedFetcherImagePrefixes) == 0 && len(v.AllowedFetcherImagePrefixes) > 0 {
-		p.AllowedFetcherImagePrefixes = v.AllowedFetcherImagePrefixes
-	}
-	if len(p.AllowedEPPImagePrefixes) == 0 && len(v.AllowedEPPImagePrefixes) > 0 {
-		p.AllowedEPPImagePrefixes = v.AllowedEPPImagePrefixes
-	}
-	if len(p.AllowedPrometheusHosts) == 0 && len(v.AllowedPrometheusHosts) > 0 {
-		p.AllowedPrometheusHosts = v.AllowedPrometheusHosts
-	}
-	return p
-}
 
 func (v *InferenceServiceValidator) ValidateCreate(ctx context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
 	return v.validate(ctx, svc)
@@ -118,7 +101,7 @@ func (v *InferenceServiceValidator) ValidateDelete(_ context.Context, _ *v1.Infe
 }
 
 func (v *InferenceServiceValidator) validate(ctx context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
-	policy := v.effectivePolicy()
+	policy := v.SecurityPolicy
 	if err := inferpack.ValidateInferenceServiceWithPolicy(svc, policy); err != nil {
 		return nil, apierrors.NewInvalid(
 			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},

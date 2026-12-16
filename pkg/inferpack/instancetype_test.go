@@ -618,7 +618,7 @@ func TestWorkerPodsCarryScheduling(t *testing.T) {
 		},
 	}
 	svc.Spec.Topology.ResourcesPerWorker.GPUModel = "NVIDIA-H100-80GB-HBM3"
-	deps := RenderDeployments(svc, ModelMountSpec{})
+	deps := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) == 0 {
 		t.Fatal("no deployments rendered")
 	}

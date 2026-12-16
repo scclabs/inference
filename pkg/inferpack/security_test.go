@@ -36,7 +36,7 @@ func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
 			"--baz`whoami`",
 			"--qux='test'",
 		}
-		lws, err := RenderLeaderWorkerSet(svc, multiNodeMount())
+		lws, err := RenderLeaderWorkerSet(svc, multiNodeMount(), RenderOptions{})
 		if err != nil {
 			t.Fatalf("RenderLeaderWorkerSet unexpected err: %v", err)
 		}
@@ -61,7 +61,7 @@ func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
 		for _, bad := range []string{"$(SECRET_TOKEN)", "foo\nrm -rf /", "bar\x00baz"} {
 			svc := multiNodeVLLMService()
 			svc.Spec.Engine.ExtraArgs = []string{bad}
-			if _, err := RenderLeaderWorkerSet(svc, multiNodeMount()); err == nil {
+			if _, err := RenderLeaderWorkerSet(svc, multiNodeMount(), RenderOptions{}); err == nil {
 				t.Errorf("expected RenderLeaderWorkerSet to reject unsafe extraArg %q", bad)
 			}
 			if err := ValidateInferenceService(svc); err == nil {
@@ -169,12 +169,12 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Engine.Env = []corev1.EnvVar{
 		{Name: "VLLM_CACHE_SALT", Value: "spoofed-tenant"},
-		{Name: "INFERPILOT_KV_TRANSFER_BACKEND", Value: "spoofed"},
+		{Name: "INFERSVC_KV_TRANSFER_BACKEND", Value: "spoofed"},
 		{Name: "HF_HOME", Value: "/models/.hf"},
 	}
 	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
 
-	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
 	podSpec := dep.Spec.Template.Spec
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
 		t.Fatalf("worker pod must disable automountServiceAccountToken, got %v", podSpec.AutomountServiceAccountToken)
@@ -192,8 +192,9 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 		t.Fatalf("worker container must drop ALL capabilities: %+v", c.SecurityContext.Capabilities)
 	}
 
-	// User-supplied VLLM_CACHE_SALT must be stripped when EnforceTenantCacheSalt is enabled.
-	saltCount := 0
+	// User-supplied VLLM_CACHE_SALT and INFERSVC_KV_TRANSFER_BACKEND must be stripped
+	// when controlled by operator spec fields.
+	saltCount, kvCount := 0, 0
 	for _, ev := range c.Env {
 		if ev.Name == "VLLM_CACHE_SALT" {
 			saltCount++
@@ -201,9 +202,18 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'platform'", ev.Value)
 			}
 		}
+		if ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" {
+			kvCount++
+			if ev.Value != "nixl-rdma" {
+				t.Fatalf("INFERSVC_KV_TRANSFER_BACKEND = %q, want operator-enforced 'nixl-rdma'", ev.Value)
+			}
+		}
 	}
 	if saltCount != 1 {
 		t.Fatalf("expected exactly 1 VLLM_CACHE_SALT env entry, got %d", saltCount)
+	}
+	if kvCount != 1 {
+		t.Fatalf("expected exactly 1 INFERSVC_KV_TRANSFER_BACKEND env entry, got %d", kvCount)
 	}
 
 	// EPP deployment must be non-root, read-only rootfs, drop ALL capabilities.

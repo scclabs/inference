@@ -33,8 +33,8 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
-// Issue #70: only Pod events that can change a billing base reach the queue.
-var _ = Describe("Pod watch filtering (issue #70)", func() {
+// Only Pod events that reflect workload health, fault isolation, or disruption reach the queue.
+var _ = Describe("Pod watch filtering", func() {
 	podWith := func(service, role string, phase corev1.PodPhase) *corev1.Pod {
 		labels := map[string]string{v1.LabelRole: role}
 		if service != "" {
@@ -47,7 +47,7 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 	}
 
 	Describe("predicate", func() {
-		p := workloadPodPredicate()
+		p := workloadPodPredicate(nil)
 
 		It("admits workload-role Pods on create and delete", func() {
 			for _, role := range []string{"serving", "canary", "prefill", "decode", "pd-router"} {
@@ -105,7 +105,7 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 
 	Describe("cache configuration", func() {
 		It("limits managed workload informers by managed-by label and strips heavy fields", func() {
-			opts := CacheOptions()
+			opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 			Expect(opts.DefaultTransform).NotTo(BeNil())
 
 			findByType := func(target client.Object) (cache.ByObject, bool) {
@@ -143,7 +143,7 @@ var _ = Describe("Pod watch filtering (issue #70)", func() {
 		})
 
 		It("leaves CRD objects unfiltered by label selector", func() {
-			opts := CacheOptions()
+			opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 			for obj := range opts.ByObject {
 				switch obj.(type) {
 				case *v1.InferenceService, *v1.LoRABinding, *v1.ModelRoute, *v1.RolloutChannel:

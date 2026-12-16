@@ -101,21 +101,9 @@ func hourInWindow(hour, start, end int32) bool {
 	return hour >= start || hour < end
 }
 
-// RenderScaledObject compiles AutoscalingSpec into a KEDA ScaledObject unstructured object
-// using DefaultPrometheusAddress when no override is configured.
-func RenderScaledObject(
-	svc *v1.InferenceService,
-	targetName string,
-	now time.Time,
-) *unstructured.Unstructured {
-	return RenderScaledObjectWithOptions(
-		svc, targetName, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress, now,
-	)
-}
-
-// RenderScaledObjectWithOptions compiles an AutoscalingSpec into a KEDA ScaledObject
+// RenderScaledObject compiles an AutoscalingSpec into a KEDA ScaledObject
 // targeting targetName with a configurable default Prometheus server address.
-func RenderScaledObjectWithOptions(
+func RenderScaledObject(
 	svc *v1.InferenceService,
 	targetName string,
 	objectName string,
@@ -165,7 +153,7 @@ func RenderDisaggregatedScaledObjects(
 	}
 	var out []*unstructured.Unstructured
 	if p := svc.Spec.Topology.PrefillPool; p != nil && p.Autoscaling != nil {
-		so := RenderScaledObjectWithOptions(
+		so := RenderScaledObject(
 			svc, svc.Name+"-prefill", svc.Name+"-prefill-keda", p.Autoscaling, defaultPromAddr, now,
 		)
 		if so != nil {
@@ -173,7 +161,7 @@ func RenderDisaggregatedScaledObjects(
 		}
 	}
 	if d := svc.Spec.Topology.DecodePool; d != nil && d.Autoscaling != nil {
-		so := RenderScaledObjectWithOptions(
+		so := RenderScaledObject(
 			svc, svc.Name+"-decode", svc.Name+"-decode-keda", d.Autoscaling, defaultPromAddr, now,
 		)
 		if so != nil {

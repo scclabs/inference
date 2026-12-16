@@ -89,8 +89,8 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
-		// Mirror cmd/main.go: the Pod informer only holds managed Pods (#70).
-		Cache:   CacheOptions(),
+		// Mirror cmd/main.go: the Pod informer only holds managed Pods.
+		Cache:   CacheOptions(CacheConfig{EnableNodeCache: true}),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Host:    testEnv.WebhookInstallOptions.LocalServingHost,

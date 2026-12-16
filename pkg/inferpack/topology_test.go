@@ -114,10 +114,9 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 
 			// env from spec, tenant cache salt and the KV transfer backend.
 			for name, want := range map[string]string{
-				"HF_HOME":                        "/models/.hf",
-				"VLLM_CACHE_SALT":                "platform",
-				"INFERSVC_KV_TRANSFER_BACKEND":   "nixl-rdma",
-				"INFERPILOT_KV_TRANSFER_BACKEND": "nixl-rdma",
+				"HF_HOME":                      "/models/.hf",
+				"VLLM_CACHE_SALT":              "platform",
+				"INFERSVC_KV_TRANSFER_BACKEND": "nixl-rdma",
 			} {
 				env := itemNamed(t, container["env"], name)
 				if env["value"] != want {
@@ -281,7 +280,7 @@ func TestRenderLeaderWorkerSetWithoutModelPVC(t *testing.T) {
 
 func mustRenderLeaderWorkerSet(t *testing.T, svc *v1.InferenceService, mount ModelMountSpec) *unstructured.Unstructured {
 	t.Helper()
-	lws, err := RenderLeaderWorkerSet(svc, mount)
+	lws, err := RenderLeaderWorkerSet(svc, mount, RenderOptions{})
 	if err != nil {
 		t.Fatalf("RenderLeaderWorkerSet: %v", err)
 	}
@@ -449,7 +448,7 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 		}
 	}
 
-	dep := RenderDeployments(svc, ModelMountSpec{})[0]
+	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
 	wantSelector := map[string]string{v1.LabelService: svc.Name, v1.LabelRole: roleServing}
 	if !reflect.DeepEqual(dep.Spec.Selector.MatchLabels, wantSelector) {
 		t.Errorf("deployment selector = %#v, want %#v", dep.Spec.Selector.MatchLabels, wantSelector)

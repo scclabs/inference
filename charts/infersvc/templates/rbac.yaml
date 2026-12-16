@@ -43,7 +43,7 @@ rules:
     resources: ["roles", "rolebindings"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gateway")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true" }}
   - apiGroups: ["inference.networking.x-k8s.io"]
     resources: ["inferenceobjectives"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -73,17 +73,17 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gang")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gang" "default" "true")) "true" }}
   - apiGroups: ["scheduling.volcano.sh", "scheduling.x-k8s.io"]
     resources: ["podgroups"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "lws")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "lws" "default" "true")) "true" }}
   - apiGroups: ["leaderworkerset.x-k8s.io"]
     resources: ["leaderworkersets"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gateway")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true" }}
   - apiGroups: ["inference.networking.k8s.io"]
     resources: ["inferencepools"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -94,7 +94,7 @@ rules:
     resources: ["gateways", "referencegrants"]
     verbs: ["get", "list", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "keda")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "keda" "default" "true")) "true" }}
   - apiGroups: ["keda.sh"]
     resources: ["scaledobjects"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -102,12 +102,12 @@ rules:
     resources: ["httpscaledobjects"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub" "default" "false")) "true" }}
   - apiGroups: ["modelhub.scclabs.dev"]
     resources: ["modelartifacts", "modelcaches"]
     verbs: ["get", "list", "watch"]
   {{- end }}
-  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "workspace")) "true" }}
+  {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "workspace" "default" "false")) "true" }}
   - apiGroups: ["workspace.scclabs.dev"]
     resources: ["instancetypes"]
     verbs: ["get", "list", "watch"]

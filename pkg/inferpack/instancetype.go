@@ -27,16 +27,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
-
-// InstanceTypeGVK identifies the cluster-scoped workspace flavor read by
-// spec.instanceTypeRef.
-var InstanceTypeGVK = schema.GroupVersionKind{
-	Group: "workspace.scclabs.dev", Version: apiVersionV1Alpha1, Kind: "InstanceType",
-}
 
 // InstanceTypeShape is the subset of a workspace InstanceType that an
 // InferenceService inherits. A zero field means the flavor does not constrain

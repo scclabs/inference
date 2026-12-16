@@ -65,12 +65,7 @@ type CacheConfig struct {
 // objects (Pods, Deployments, Services, ConfigMaps, PDBs, NetworkPolicies, Nodes)
 // and strips ManagedFields, last-applied-configuration annotations, and heavy
 // unused Pod/Deployment/Node fields to minimize cluster-scale RSS.
-func CacheOptions() cache.Options {
-	return CacheOptionsWithConfig(CacheConfig{EnableNodeCache: true})
-}
-
-// CacheOptionsWithConfig builds CacheOptions parameterized by CacheConfig.
-func CacheOptionsWithConfig(cfg CacheConfig) cache.Options {
+func CacheOptions(cfg CacheConfig) cache.Options {
 	managedSelector := managedPodSelector()
 	byObject := map[client.Object]cache.ByObject{
 		&corev1.Pod{}: {
@@ -238,16 +233,9 @@ func indexPodService(obj client.Object) []string {
 	return []string{pod.Namespace + "/" + svcName}
 }
 
-// workloadPodPredicate keeps Pod event noise out of the reconcile queue while waking
-// the InferenceService when workload Pods change phase, fail/crash, get disrupted,
-// or are isolated for hardware faults.
-func workloadPodPredicate() predicate.Predicate {
-	return workloadPodPredicateWithIndex(nil)
-}
-
-// workloadPodPredicateWithIndex keeps PodHealthIndex continuously updated in O(1)
+// workloadPodPredicate keeps PodHealthIndex continuously updated in O(1) (when non-nil)
 // while filtering reconcile wakeups to meaningful Pod health transitions.
-func workloadPodPredicateWithIndex(idx *PodHealthIndex) predicate.Predicate {
+func workloadPodPredicate(idx *PodHealthIndex) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			if pod, ok := e.Object.(*corev1.Pod); ok {

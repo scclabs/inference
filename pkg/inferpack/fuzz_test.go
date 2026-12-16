@@ -58,7 +58,7 @@ func TestSharedAndDisabledEPPMode(t *testing.T) {
 	svc := baseService()
 	sharedRef := &v1.ObjectRef{Namespace: "infersvc-system", Name: "infersvc-shared-epp"}
 
-	pool := RenderInferencePoolWithMode(svc, v1.EPPModeShared, sharedRef)
+	pool := RenderInferencePool(svc, v1.EPPModeShared, sharedRef)
 	if pool == nil {
 		t.Fatalf("expected InferencePool in Shared EPP mode")
 	}
@@ -73,15 +73,15 @@ func TestSharedAndDisabledEPPMode(t *testing.T) {
 	if extSvc == nil || extSvc.Spec.ExternalName != "infersvc-shared-epp.infersvc-system.svc.cluster.local" {
 		t.Errorf("unexpected ExternalName bridge service: %+v", extSvc)
 	}
-	if ep := EPPServiceEndpointWithMode(svc, v1.EPPModeShared, sharedRef); ep != "infersvc-shared-epp.infersvc-system.svc:9002" {
+	if ep := EPPServiceEndpoint(svc, v1.EPPModeShared, sharedRef); ep != "infersvc-shared-epp.infersvc-system.svc:9002" {
 		t.Errorf("shared EPP endpoint = %q", ep)
 	}
 
 	// Disabled mode emits no pool and empty endpoint.
-	if p := RenderInferencePoolWithMode(svc, v1.EPPModeDisabled, sharedRef); p != nil {
+	if p := RenderInferencePool(svc, v1.EPPModeDisabled, sharedRef); p != nil {
 		t.Errorf("expected nil InferencePool when EPPMode=Disabled, got %+v", p)
 	}
-	if ep := EPPServiceEndpointWithMode(svc, v1.EPPModeDisabled, sharedRef); ep != "" {
+	if ep := EPPServiceEndpoint(svc, v1.EPPModeDisabled, sharedRef); ep != "" {
 		t.Errorf("expected empty endpoint when EPPMode=Disabled, got %q", ep)
 	}
 }
@@ -96,7 +96,7 @@ func TestFallbackBackendKindService(t *testing.T) {
 			FallbackBackendKind: v1.RouteBackendService,
 		},
 	}
-	hr := RenderHTTPRoute(route)
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{})
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
 	fb := brefs[1].(map[string]any)
