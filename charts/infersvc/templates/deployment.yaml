@@ -104,6 +104,17 @@ spec:
             {{- end }}
             - --default-epp-mode={{ .Values.epp.defaultMode }}
             - --shared-epp-service={{ .Release.Namespace }}/{{ .Values.epp.shared.serviceName }}
+            {{- with .Values.gateway }}
+            {{- if .defaultName }}
+            - --default-gateway-name={{ .defaultName }}
+            {{- end }}
+            {{- if .defaultNamespace }}
+            - --default-gateway-namespace={{ .defaultNamespace }}
+            {{- end }}
+            {{- if .defaultSectionName }}
+            - --default-gateway-section-name={{ .defaultSectionName }}
+            {{- end }}
+            {{- end }}
             {{- if $useStatefulSet }}
             - --shard-id=-1
             {{- else }}

@@ -70,6 +70,9 @@ func main() {
 	var rolloutMaxConcurrency int
 	var defaultEPPMode string
 	var sharedEPPService string
+	var defaultGatewayName string
+	var defaultGatewayNamespace string
+	var defaultGatewaySectionName string
 	var shardID int
 	var totalShards int
 	var enableShardLabelFilter bool
@@ -129,6 +132,12 @@ func main() {
 		"Default EPP mode for InferenceServices: Dedicated, Shared, or Disabled.")
 	flag.StringVar(&sharedEPPService, "shared-epp-service", "infersvc-system/infersvc-shared-epp",
 		"Namespace/Name of the shared EPP Service when default-epp-mode or eppMode is Shared.")
+	flag.StringVar(&defaultGatewayName, "default-gateway-name", "",
+		"Default Gateway name for ModelRoute HTTPRoutes when spec.gatewayRef.name is omitted.")
+	flag.StringVar(&defaultGatewayNamespace, "default-gateway-namespace", "",
+		"Default Gateway namespace for ModelRoute HTTPRoutes when spec.gatewayRef is omitted.")
+	flag.StringVar(&defaultGatewaySectionName, "default-gateway-section-name", "",
+		"Default parentRefs[0].sectionName for ModelRoute HTTPRoutes when spec.gatewaySectionName is omitted.")
 	flag.IntVar(&shardID, "shard-id", 0,
 		"Zero-based shard index for horizontally sharded managers (-1 parses StatefulSet POD_NAME ordinal).")
 	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
@@ -342,6 +351,10 @@ func main() {
 		ShardID:                   resolvedShardID,
 		TotalShards:               totalShards,
 		DisableGatewayIntegration: !enableGatewayIntegration,
+		DefaultEPPMode:            v1.EPPMode(defaultEPPMode),
+		DefaultGatewayName:        defaultGatewayName,
+		DefaultGatewayNamespace:   defaultGatewayNamespace,
+		DefaultGatewaySectionName: defaultGatewaySectionName,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "modelroute")
 		os.Exit(1)

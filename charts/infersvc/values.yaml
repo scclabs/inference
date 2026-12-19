@@ -52,6 +52,12 @@ epp:
         cpu: 1000m
         memory: 1Gi
 
+# Default Gateway API parentRef settings for ModelRoute HTTPRoutes when omitted per CR.
+gateway:
+  defaultName: ""
+  defaultNamespace: ""
+  defaultSectionName: ""
+
 # Horizontal sharding for 100,000+ InferenceService scale.
 # When totalShards > 1 and useStatefulSet is true, deploys a StatefulSet with automatic
 # POD_NAME ordinal shard detection (--shard-id=-1).

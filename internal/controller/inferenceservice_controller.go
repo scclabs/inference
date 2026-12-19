@@ -103,9 +103,21 @@ type workloadReadiness struct {
 	pdRouterReady       bool
 }
 
+const (
+	condReasonSharedEPPBlocked = "SharedEPPBlockedByPolicy"
+)
+
+var inferencePoolGVK = schema.GroupVersionKind{
+	Group:   inferpack.InferencePoolGroup,
+	Version: "v1",
+	Kind:    "InferencePool",
+}
+
 type applyPlanResult struct {
-	poolApplied bool
-	poolErr     error
+	poolApplied         bool
+	poolErr             error
+	sharedEPPBlocked    bool
+	sharedEPPBlockedMsg string
 }
 
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;rolloutchannels;lorabindings;modelroutes,verbs=get;list;watch
@@ -191,6 +203,18 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	eppMode := inferpack.EffectiveEPPMode(&svc, r.DefaultEPPMode)
 	topo := inferpack.EffectiveTopology(svc.Spec.Topology)
 	desiredPods := inferpack.ComputeDesiredPods(&svc)
+
+	// PLAT-011: When the model source is not yet ready (e.g., ModelHub version Preparing
+	// or ModelSourceUnavailable) and no serving workload exists yet, persist WarmingCache
+	// or Degraded status and requeue before reconciling EPP, Services, or InferencePools.
+	if handled, res, earlyErr := r.reconcilePendingModelSource(
+		ctx, &svc, origStatus, topo, mount, desiredPods,
+		cacheReady, cacheReason, cacheMsg,
+		autoStopped, autoStopReason, autoStopMsg, now, lifecycleRequeue,
+	); handled || earlyErr != nil {
+		return res, earlyErr
+	}
+
 	r.populateBaseStatus(&svc, mount, eppMode, desiredPods)
 
 	cronMin, cronMax := inferpack.ResolveScalingBounds(svc.Spec.Autoscaling, now)
@@ -207,6 +231,13 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if applyRes.poolErr == nil {
 			r.Fingerprints.Set(svc.UID, fp)
 		}
+		if applyRes.sharedEPPBlocked {
+			svc.Status.InferencePoolName = ""
+			svc.Status.EPPServiceEndpoint = ""
+		}
+	} else if isSharedEPPBlockedCondition(origStatus.Conditions, svc.Generation) {
+		svc.Status.InferencePoolName = ""
+		svc.Status.EPPServiceEndpoint = ""
 	}
 
 	readiness, err := r.observeWorkloadReadiness(ctx, &svc, topo)
@@ -232,6 +263,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.updateServiceStatus(
 		&svc, !fingerprintHit, applyRes.poolApplied, applyRes.poolErr,
+		applyRes.sharedEPPBlocked, applyRes.sharedEPPBlockedMsg,
 		cacheReady, cacheReason, cacheMsg,
 		readiness, desiredPods, podHealth, autoStopped, autoStopReason, autoStopMsg, now,
 	)
@@ -255,6 +287,51 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", inferpack.InferencePoolName(svc.Name), applyRes.poolErr)
 	}
 	return r.nextRequeueResult(&svc, now, lifecycleRequeue), nil
+}
+
+func (r *InferenceServiceReconciler) reconcilePendingModelSource(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	origStatus *v1.InferenceServiceStatus,
+	topo v1.TopologyMode,
+	mount inferpack.ModelMountSpec,
+	desiredPods int32,
+	cacheReady bool,
+	cacheReason, cacheMsg string,
+	autoStopped bool,
+	autoStopReason, autoStopMsg string,
+	now time.Time,
+	lifecycleRequeue time.Duration,
+) (bool, ctrl.Result, error) {
+	if cacheReady || autoStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+		return false, ctrl.Result{}, nil
+	}
+	hasExisting, err := r.hasServingWorkloads(ctx, svc, topo, mount, r.buildRenderOptions(""))
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if hasExisting {
+		return false, ctrl.Result{}, nil
+	}
+	if r.Fingerprints != nil {
+		r.Fingerprints.Invalidate(svc.UID)
+	}
+	r.populateBaseStatus(svc, mount, v1.EPPModeDisabled, desiredPods)
+	svc.Status.ReadyReplicas = 0
+	r.updateServiceStatus(
+		svc, false, false, nil, false, "",
+		cacheReady, cacheReason, cacheMsg,
+		workloadReadiness{}, desiredPods, PodHealthSummary{},
+		autoStopped, autoStopReason, autoStopMsg, now,
+	)
+	r.emitPhaseChangeObservability(svc, origStatus.Phase, topo, now)
+	if !equalServiceStatus(origStatus, &svc.Status) {
+		if err := r.Status().Update(ctx, svc); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		logf.FromContext(ctx).V(1).Info("Updated InferenceService status", "inferenceservice", svc.Name, "phase", svc.Status.Phase)
+	}
+	return true, r.nextRequeueResult(svc, now, lifecycleRequeue), nil
 }
 
 func (r *InferenceServiceReconciler) effectiveModelResolver() ports.ModelSourceResolver {
@@ -304,10 +381,11 @@ func (r *InferenceServiceReconciler) populateBaseStatus(
 	svc.Status.BoundModelCache = mount.BoundCache
 	if eppMode == v1.EPPModeDisabled {
 		svc.Status.InferencePoolName = ""
+		svc.Status.EPPServiceEndpoint = ""
 	} else {
 		svc.Status.InferencePoolName = inferpack.InferencePoolName(svc.Name)
+		svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpoint(svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
 	}
-	svc.Status.EPPServiceEndpoint = inferpack.EPPServiceEndpoint(svc, r.DefaultEPPMode, r.SharedEPPServiceRef)
 	svc.Status.CurrentRevision = inferpack.RevisionHash(svc)
 	svc.Status.DesiredReplicas = desiredPods
 }
@@ -398,21 +476,34 @@ func (r *InferenceServiceReconciler) reconcileCompiledPlan(
 		return applyPlanResult{}, err
 	}
 
-	if err := r.applyPlanWorkloadsAndServices(ctx, svc, plan); err != nil {
+	sharedEPPBlocked, sharedEPPBlockedMsg, err := r.applyPlanWorkloadsAndServices(ctx, svc, plan)
+	if err != nil {
 		return applyPlanResult{}, err
 	}
 
-	var res applyPlanResult
-	if plan.InferencePool != nil {
-		res.poolApplied, res.poolErr = inferencePoolApplyResult(
-			applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
-	} else {
-		res.poolApplied = true
+	res := applyPlanResult{
+		sharedEPPBlocked:    sharedEPPBlocked,
+		sharedEPPBlockedMsg: sharedEPPBlockedMsg,
 	}
+	if sharedEPPBlocked {
+		// PLAT-009: When the cross-namespace Shared EPP ExternalName bridge Service is
+		// forbidden by admission policy (e.g., Workspace policy), fall back gracefully to
+		// EPPMode=Disabled for this service by skipping InferencePool/InferenceObjective.
+		if delErr := r.deleteOwnedUnstructured(ctx, svc, inferencePoolGVK, inferpack.InferencePoolName(svc.Name)); delErr != nil {
+			return res, delErr
+		}
+	} else {
+		if plan.InferencePool != nil {
+			res.poolApplied, res.poolErr = inferencePoolApplyResult(
+				applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
+		} else {
+			res.poolApplied = true
+		}
 
-	if plan.InferenceObjective != nil {
-		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
-			return res, objErr
+		if plan.InferenceObjective != nil {
+			if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
+				return res, objErr
+			}
 		}
 	}
 
@@ -432,30 +523,38 @@ func (r *InferenceServiceReconciler) applyPlanWorkloadsAndServices(
 	ctx context.Context,
 	svc *v1.InferenceService,
 	plan *inferpack.CompiledPlan,
-) error {
+) (sharedEPPBlocked bool, sharedEPPBlockedMsg string, err error) {
 	if plan.LeaderWorkerSet != nil {
 		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.LeaderWorkerSet); err != nil {
-			return err
+			return false, "", err
 		}
 	}
 	for _, dep := range plan.Deployments {
 		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep); err != nil {
-			return err
+			return false, "", err
 		}
 	}
 	for _, s := range plan.Services {
 		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, s); err != nil {
-			return err
+			if s.Spec.Type == corev1.ServiceTypeExternalName && apierrors.IsForbidden(err) {
+				sharedEPPBlocked = true
+				sharedEPPBlockedMsg = err.Error()
+				recordEvent(r.Recorder, svc, corev1.EventTypeWarning, condReasonSharedEPPBlocked, "ApplySharedEPPService",
+					fmt.Sprintf("Shared EPP ExternalName Service %s/%s forbidden by policy; falling back to EPPMode=Disabled: %v",
+						svc.Namespace, s.Name, err))
+				continue
+			}
+			return false, "", err
 		}
 	}
 	for _, obj := range plan.EPPObjects {
 		if clientObj, ok := obj.(client.Object); ok {
 			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, clientObj); err != nil {
-				return err
+				return false, "", err
 			}
 		}
 	}
-	return nil
+	return sharedEPPBlocked, sharedEPPBlockedMsg, nil
 }
 
 func (r *InferenceServiceReconciler) applyPlanAutoscaling(
@@ -972,6 +1071,8 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	appliedPlan bool,
 	poolApplied bool,
 	poolErr error,
+	sharedEPPBlocked bool,
+	sharedEPPBlockedMsg string,
 	cacheReady bool,
 	cacheReason string,
 	cacheMsg string,
@@ -1050,8 +1151,27 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 	})
 
 	if appliedPlan {
-		setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+		if sharedEPPBlocked {
+			setSharedEPPBlockedCondition(&svc.Status.Conditions, svc.Generation, sharedEPPBlockedMsg)
+		} else {
+			setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+		}
 	}
+}
+
+func isSharedEPPBlockedCondition(conds []metav1.Condition, generation int64) bool {
+	c := meta.FindStatusCondition(conds, "InferencePoolReady")
+	return c != nil && c.Reason == condReasonSharedEPPBlocked && c.ObservedGeneration == generation
+}
+
+func setSharedEPPBlockedCondition(conds *[]metav1.Condition, generation int64, reasonMsg string) {
+	meta.SetStatusCondition(conds, metav1.Condition{
+		Type:               "InferencePoolReady",
+		Status:             metav1.ConditionFalse,
+		Reason:             condReasonSharedEPPBlocked,
+		Message:            fmt.Sprintf("Shared EPP ExternalName Service blocked by policy; serving directly via ClusterIP Service (%s)", reasonMsg),
+		ObservedGeneration: generation,
+	})
 }
 
 func setInferencePoolCondition(conds *[]metav1.Condition, generation int64, applied bool, applyErr error) {

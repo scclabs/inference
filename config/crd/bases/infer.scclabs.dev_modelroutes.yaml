@@ -159,6 +159,12 @@ spec:
                 required:
                 - name
                 type: object
+              gatewaySectionName:
+                description: |-
+                  GatewaySectionName optionally sets Gateway API HTTPRoute parentRefs[0].sectionName
+                  (e.g. "https"). Falls back to the controller's --default-gateway-section-name when omitted.
+                maxLength: 253
+                type: string
               hostnames:
                 description: Hostnames optionally restricts the HTTPRoute to these
                   hostnames.

@@ -253,6 +253,79 @@ func TestValidateLoRABindingNativeAdapterSource(t *testing.T) {
 	}
 }
 
+func TestRenderHTTPRouteDefaultGatewaySectionNameAndBackendKindFallback(t *testing.T) {
+	route := &v1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "infra-llm-route", Namespace: "infra-llm"},
+		Spec: v1.ModelRouteSpec{
+			ModelName: "infra-llm/qwen4-35b-a3b",
+			Hostnames: []string{"qwen4.infra-llm.dev1.bz1.paratera.com"},
+			Backends: []v1.RouteBackend{
+				{ServiceRef: v1.ObjectRef{Name: "svc-auto"}, Weight: 80},
+				{ServiceRef: v1.ObjectRef{Name: "svc-explicit-pool"}, BackendKind: v1.RouteBackendInferencePool, Weight: 20},
+			},
+			FallbackServiceRef: &v1.ObjectRef{Name: "svc-fallback"},
+		},
+	}
+
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{
+		DefaultGatewayName:        "shared",
+		DefaultGatewayNamespace:   "gateway-system",
+		DefaultGatewaySectionName: "https",
+		BackendKinds: map[string]v1.RouteBackendKind{
+			"infra-llm/svc-auto":          v1.RouteBackendService,
+			"infra-llm/svc-explicit-pool": v1.RouteBackendService, // must NOT override explicit BackendKind
+		},
+		FallbackBackendKind: v1.RouteBackendService,
+	})
+
+	parentRefs, _, _ := unstructured.NestedSlice(hr.Object, "spec", "parentRefs")
+	if len(parentRefs) != 1 {
+		t.Fatalf("parentRefs = %+v, want 1 entry", parentRefs)
+	}
+	p0 := parentRefs[0].(map[string]any)
+	if p0["name"] != "shared" || p0["namespace"] != "gateway-system" || p0["sectionName"] != "https" {
+		t.Fatalf("parentRefs[0] = %+v, want shared/gateway-system sectionName=https", p0)
+	}
+
+	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
+	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
+	if len(brefs) != 3 {
+		t.Fatalf("backendRefs len = %d, want 3", len(brefs))
+	}
+	b0 := brefs[0].(map[string]any)
+	if b0["name"] != "svc-auto" || b0["kind"] != nil {
+		t.Fatalf("backend[0] = %+v, want Service backendRef without InferencePool kind", b0)
+	}
+	b1 := brefs[1].(map[string]any)
+	if b1["name"] != InferencePoolName("svc-explicit-pool") || b1["kind"] != "InferencePool" {
+		t.Fatalf("backend[1] = %+v, want explicit InferencePool preserved", b1)
+	}
+	b2 := brefs[2].(map[string]any)
+	if b2["name"] != "svc-fallback" || b2["kind"] != nil {
+		t.Fatalf("fallback backend = %+v, want Service backendRef", b2)
+	}
+
+	// Explicit spec.gatewaySectionName overrides DefaultGatewaySectionName.
+	route.Spec.GatewayRef = &v1.ObjectRef{Name: "custom-gw", Namespace: "gw-ns"}
+	route.Spec.GatewaySectionName = "tls-custom"
+	hr2 := RenderHTTPRoute(route, HTTPRouteOptions{
+		DefaultGatewayName:        "shared",
+		DefaultGatewayNamespace:   "gateway-system",
+		DefaultGatewaySectionName: "https",
+	})
+	parentRefs2, _, _ := unstructured.NestedSlice(hr2.Object, "spec", "parentRefs")
+	p2 := parentRefs2[0].(map[string]any)
+	if p2["name"] != "custom-gw" || p2["namespace"] != "gw-ns" || p2["sectionName"] != "tls-custom" {
+		t.Fatalf("parentRefs[0] with overrides = %+v", p2)
+	}
+
+	// Invalid gatewaySectionName rejected by validator.
+	route.Spec.GatewaySectionName = "bad\nsection"
+	if err := ValidateModelRoute(route); err == nil {
+		t.Fatal("expected control character in gatewaySectionName to be rejected")
+	}
+}
+
 func FuzzSecurityAndRouteValidators(f *testing.F) {
 	f.Add("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-a"})`, "https://example.com/model", "my-model", int32(100))
 	f.Add("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-b"})`, "http://[::ffff:127.0.0.1]/a", "", int32(-1))

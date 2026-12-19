@@ -78,6 +78,11 @@ type ModelRouteSpec struct {
 	Visibility RouteVisibility `json:"visibility,omitempty"`
 	// +optional
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
+	// GatewaySectionName optionally sets Gateway API HTTPRoute parentRefs[0].sectionName
+	// (e.g. "https"). Falls back to the controller's --default-gateway-section-name when omitted.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	GatewaySectionName string `json:"gatewaySectionName,omitempty"`
 	// Hostnames optionally restricts the HTTPRoute to these hostnames.
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`

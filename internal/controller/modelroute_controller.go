@@ -62,6 +62,10 @@ type ModelRouteReconciler struct {
 	ShardID                   int
 	TotalShards               int
 	DisableGatewayIntegration bool
+	DefaultEPPMode            v1.EPPMode
+	DefaultGatewayName        string
+	DefaultGatewayNamespace   string
+	DefaultGatewaySectionName string
 }
 
 func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -119,19 +123,19 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, nil
 	}
 
-	failoverActive, failoverReason, backendPorts, fallbackPort, err := r.evaluateBackendsAndFailover(ctx, &route)
+	eval, err := r.evaluateBackendsAndFailover(ctx, &route)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	route.Status.ActiveFailover = failoverActive
-	if failoverActive {
+	route.Status.ActiveFailover = eval.failoverActive
+	if eval.failoverActive {
 		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
 			Type: condFailoverActive, Status: metav1.ConditionTrue,
-			Reason: "FallbackActivated", Message: failoverReason,
+			Reason: "FallbackActivated", Message: eval.failoverReason,
 			ObservedGeneration: route.Generation,
 		})
 		if !origStatus.ActiveFailover {
-			recordEvent(r.Recorder, &route, corev1.EventTypeWarning, "FailoverActivated", "AutoFailover", failoverReason)
+			recordEvent(r.Recorder, &route, corev1.EventTypeWarning, "FailoverActivated", "AutoFailover", eval.failoverReason)
 		}
 	} else {
 		meta.RemoveStatusCondition(&route.Status.Conditions, condFailoverActive)
@@ -144,9 +148,14 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	applied := false
 	if !r.DisableGatewayIntegration {
 		httpRoute := inferpack.RenderHTTPRoute(&route, inferpack.HTTPRouteOptions{
-			FailoverActive: failoverActive,
-			BackendPorts:   backendPorts,
-			FallbackPort:   fallbackPort,
+			FailoverActive:            eval.failoverActive,
+			BackendPorts:              eval.backendPorts,
+			BackendKinds:              eval.backendKinds,
+			FallbackPort:              eval.fallbackPort,
+			FallbackBackendKind:       eval.fallbackBackendKind,
+			DefaultGatewayName:        r.DefaultGatewayName,
+			DefaultGatewayNamespace:   r.DefaultGatewayNamespace,
+			DefaultGatewaySectionName: r.DefaultGatewaySectionName,
 		})
 		applied, err = serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
 		if err != nil {
@@ -156,8 +165,8 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	route.Status.Phase = v1.ModelRouteReady
 	route.Status.Message = ""
-	if failoverActive {
-		route.Status.Message = failoverReason
+	if eval.failoverActive {
+		route.Status.Message = eval.failoverReason
 	}
 	reason := "HTTPRouteSynced"
 	msg := "Gateway HTTPRoute synchronized"
@@ -178,26 +187,60 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
+type routeBackendEvaluation struct {
+	failoverActive      bool
+	failoverReason      string
+	backendPorts        map[string]int32
+	backendKinds        map[string]v1.RouteBackendKind
+	fallbackPort        int32
+	fallbackBackendKind v1.RouteBackendKind
+}
+
+func (r *ModelRouteReconciler) effectiveBackendKind(svc *v1.InferenceService, explicit v1.RouteBackendKind) v1.RouteBackendKind {
+	if explicit != "" {
+		return explicit
+	}
+	if svc == nil {
+		if r.DefaultEPPMode == v1.EPPModeDisabled {
+			return v1.RouteBackendService
+		}
+		return v1.RouteBackendInferencePool
+	}
+	if inferpack.EffectiveEPPMode(svc, r.DefaultEPPMode) == v1.EPPModeDisabled {
+		return v1.RouteBackendService
+	}
+	if svc.Status.ObservedGeneration > 0 && (svc.Status.InferencePoolName == "" || svc.Status.EPPServiceEndpoint == "") {
+		return v1.RouteBackendService
+	}
+	return v1.RouteBackendInferencePool
+}
+
 func (r *ModelRouteReconciler) evaluateBackendsAndFailover(
 	ctx context.Context,
 	route *v1.ModelRoute,
-) (failoverActive bool, failoverReason string, backendPorts map[string]int32, fallbackPort int32, err error) {
-	backendPorts = make(map[string]int32, len(route.Spec.Backends)+1)
+) (routeBackendEvaluation, error) {
+	out := routeBackendEvaluation{
+		backendPorts: make(map[string]int32, len(route.Spec.Backends)+1),
+		backendKinds: make(map[string]v1.RouteBackendKind, len(route.Spec.Backends)+1),
+	}
 
 	var observedPrimary int
 	var healthyPrimary int
 	var unhealthyReasons []string
 	for _, b := range route.Spec.Backends {
 		ns := defaultNamespace(b.ServiceRef.Namespace, route.Namespace)
+		key := ns + "/" + b.ServiceRef.Name
 		var svc v1.InferenceService
 		getErr := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: b.ServiceRef.Name}, &svc)
 		if apierrors.IsNotFound(getErr) {
+			out.backendKinds[key] = r.effectiveBackendKind(nil, b.BackendKind)
 			continue
 		}
 		if getErr != nil {
-			return false, "", nil, 0, getErr
+			return routeBackendEvaluation{}, getErr
 		}
-		backendPorts[ns+"/"+b.ServiceRef.Name] = inferpack.EffectiveServingPort(&svc)
+		out.backendPorts[key] = inferpack.EffectiveServingPort(&svc)
+		out.backendKinds[key] = r.effectiveBackendKind(&svc, b.BackendKind)
 		if b.Weight == 0 {
 			continue
 		}
@@ -210,31 +253,36 @@ func (r *ModelRouteReconciler) evaluateBackendsAndFailover(
 	}
 
 	if route.Spec.FallbackServiceRef == nil || route.Spec.FallbackServiceRef.Name == "" {
-		return false, "", backendPorts, 0, nil
+		return out, nil
 	}
 
 	fbNS := defaultNamespace(route.Spec.FallbackServiceRef.Namespace, route.Namespace)
+	fbKey := fbNS + "/" + route.Spec.FallbackServiceRef.Name
 	var fbSvc v1.InferenceService
 	if getErr := r.Get(ctx, types.NamespacedName{Namespace: fbNS, Name: route.Spec.FallbackServiceRef.Name}, &fbSvc); getErr != nil {
 		if apierrors.IsNotFound(getErr) {
-			return false, "", backendPorts, 0, nil
+			out.fallbackBackendKind = r.effectiveBackendKind(nil, route.Spec.FallbackBackendKind)
+			return out, nil
 		}
-		return false, "", nil, 0, getErr
+		return routeBackendEvaluation{}, getErr
 	}
-	fallbackPort = inferpack.EffectiveServingPort(&fbSvc)
-	backendPorts[fbNS+"/"+fbSvc.Name] = fallbackPort
+	out.fallbackPort = inferpack.EffectiveServingPort(&fbSvc)
+	out.backendPorts[fbKey] = out.fallbackPort
+	out.fallbackBackendKind = r.effectiveBackendKind(&fbSvc, route.Spec.FallbackBackendKind)
 
 	if route.Spec.AutoFailover != nil && !*route.Spec.AutoFailover {
-		return false, "", backendPorts, fallbackPort, nil
+		return out, nil
 	}
 	if observedPrimary == 0 || healthyPrimary > 0 {
-		return false, "", backendPorts, fallbackPort, nil
+		return out, nil
 	}
 	if !isServiceHealthyForTraffic(&fbSvc) {
-		return false, "", backendPorts, fallbackPort, nil
+		return out, nil
 	}
-	return true, fmt.Sprintf("Shifted traffic to fallback %s/%s (primary backends unavailable: %v)",
-		fbNS, fbSvc.Name, unhealthyReasons), backendPorts, fallbackPort, nil
+	out.failoverActive = true
+	out.failoverReason = fmt.Sprintf("Shifted traffic to fallback %s/%s (primary backends unavailable: %v)",
+		fbNS, fbSvc.Name, unhealthyReasons)
+	return out, nil
 }
 
 func isServiceHealthyForTraffic(svc *v1.InferenceService) bool {
@@ -422,7 +470,9 @@ func serviceHealthForRoutePredicate() predicate.Predicate {
 				return true
 			}
 			return oldSvc.Status.Phase != newSvc.Status.Phase ||
-				oldSvc.Status.ReadyReplicas != newSvc.Status.ReadyReplicas
+				oldSvc.Status.ReadyReplicas != newSvc.Status.ReadyReplicas ||
+				oldSvc.Status.InferencePoolName != newSvc.Status.InferencePoolName ||
+				oldSvc.Status.EPPServiceEndpoint != newSvc.Status.EPPServiceEndpoint
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

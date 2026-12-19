@@ -61,30 +61,74 @@ func ValidateModelRoute(route *v1.ModelRoute) error {
 	if route.Spec.RequestTimeoutSeconds < 0 || route.Spec.BackendRequestTimeoutSeconds < 0 {
 		return fmt.Errorf("timeout seconds must be non-negative")
 	}
+	if sec := strings.TrimSpace(route.Spec.GatewaySectionName); sec != "" {
+		if len(sec) > 253 || strings.ContainsAny(sec, "\x00\r\n") {
+			return fmt.Errorf("spec.gatewaySectionName %q is invalid", route.Spec.GatewaySectionName)
+		}
+	}
 	return nil
 }
 
-// HTTPRouteOptions configures dynamic port resolution and automatic failover for RenderHTTPRoute.
+// HTTPRouteOptions configures dynamic port resolution, backend kind overrides,
+// default Gateway parentRef fields, and automatic failover for RenderHTTPRoute.
 type HTTPRouteOptions struct {
 	FailoverActive bool
 	// BackendPorts maps "<namespace>/<serviceName>" to the target InferenceService's EffectiveServingPort.
 	// Unspecified entries fall back to DefaultServingPort (8000).
 	BackendPorts map[string]int32
+	// BackendKinds optionally sets the effective RouteBackendKind per "<namespace>/<serviceName>"
+	// when a ModelRoute backend omits backendKind (for example, falling back to Service when EPP is disabled or blocked).
+	BackendKinds map[string]v1.RouteBackendKind
 	// FallbackPort optionally overrides the fallback backend port when FallbackServiceRef is set.
 	FallbackPort int32
+	// FallbackBackendKind optionally sets the effective fallback RouteBackendKind when
+	// route.Spec.FallbackBackendKind is omitted.
+	FallbackBackendKind v1.RouteBackendKind
+	// DefaultGatewayName overrides the default Gateway name ("infersvc-ai-gateway")
+	// when route.Spec.GatewayRef.Name is omitted.
+	DefaultGatewayName string
+	// DefaultGatewayNamespace overrides the default Gateway namespace (route.Namespace)
+	// when route.Spec.GatewayRef.Name is omitted.
+	DefaultGatewayNamespace string
+	// DefaultGatewaySectionName sets parentRefs[0].sectionName when route.Spec.GatewaySectionName is omitted.
+	DefaultGatewaySectionName string
+}
+
+func renderHTTPRouteParentRef(route *v1.ModelRoute, opts HTTPRouteOptions) map[string]any {
+	gwName := strings.TrimSpace(opts.DefaultGatewayName)
+	if gwName == "" {
+		gwName = "infersvc-ai-gateway"
+	}
+	gwNS := strings.TrimSpace(opts.DefaultGatewayNamespace)
+	if gwNS == "" {
+		gwNS = route.Namespace
+	}
+	if route.Spec.GatewayRef != nil && strings.TrimSpace(route.Spec.GatewayRef.Name) != "" {
+		gwName = strings.TrimSpace(route.Spec.GatewayRef.Name)
+		if ns := strings.TrimSpace(route.Spec.GatewayRef.Namespace); ns != "" {
+			gwNS = ns
+		} else {
+			gwNS = route.Namespace
+		}
+	}
+	parentRef := map[string]any{
+		fieldName:      gwName,
+		fieldNamespace: gwNS,
+	}
+	gwSection := strings.TrimSpace(route.Spec.GatewaySectionName)
+	if gwSection == "" {
+		gwSection = strings.TrimSpace(opts.DefaultGatewaySectionName)
+	}
+	if gwSection != "" {
+		parentRef["sectionName"] = gwSection
+	}
+	return parentRef
 }
 
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute with
 // resolved per-backend ports, zero-leak fallback weights, and visibility annotations.
 func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
-	gwName := "infersvc-ai-gateway"
-	gwNS := route.Namespace
-	if route.Spec.GatewayRef != nil && route.Spec.GatewayRef.Name != "" {
-		gwName = route.Spec.GatewayRef.Name
-		if route.Spec.GatewayRef.Namespace != "" {
-			gwNS = route.Spec.GatewayRef.Namespace
-		}
-	}
+	parentRef := renderHTTPRouteParentRef(route, opts)
 
 	hasFallback := route.Spec.FallbackServiceRef != nil && route.Spec.FallbackServiceRef.Name != ""
 	effectiveFailover := opts.FailoverActive && hasFallback
@@ -100,7 +144,11 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 			weight = 0
 		}
 		port := resolveRoutePort(opts.BackendPorts, ns, b.ServiceRef.Name, DefaultServingPort)
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, b.BackendKind, weight, port))
+		kind := b.BackendKind
+		if kind == "" {
+			kind = opts.BackendKinds[ns+"/"+b.ServiceRef.Name]
+		}
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.ServiceRef.Name, ns, kind, weight, port))
 	}
 	if hasFallback {
 		fb := route.Spec.FallbackServiceRef
@@ -110,7 +158,13 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 		}
 		fbKind := route.Spec.FallbackBackendKind
 		if fbKind == "" {
-			fbKind = v1.RouteBackendInferencePool
+			if opts.FallbackBackendKind != "" {
+				fbKind = opts.FallbackBackendKind
+			} else if k := opts.BackendKinds[ns+"/"+fb.Name]; k != "" {
+				fbKind = k
+			} else {
+				fbKind = v1.RouteBackendInferencePool
+			}
 		}
 		// Keep fallback at weight 0 during normal operation so zero traffic leaks to
 		// the backup pool until failover is activated (Gateway API v1 supports weight 0).
@@ -181,11 +235,8 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 	}
 
 	specMap := map[string]any{
-		"parentRefs": []any{map[string]any{
-			fieldName:      gwName,
-			fieldNamespace: gwNS,
-		}},
-		"rules": []any{rule},
+		"parentRefs": []any{parentRef},
+		"rules":      []any{rule},
 	}
 	if len(route.Spec.Hostnames) > 0 {
 		hosts := make([]any, len(route.Spec.Hostnames))
