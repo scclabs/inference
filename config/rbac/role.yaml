@@ -179,8 +179,11 @@ rules:
 - apiGroups:
   - modelhub.scclabs.dev
   resources:
+  - clustermodelpools
+  - clustermodels
   - modelartifacts
   - modelcaches
+  - models
   verbs:
   - get
   - list

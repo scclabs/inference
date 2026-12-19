@@ -104,7 +104,7 @@ rules:
   {{- end }}
   {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "modelhub" "default" "false")) "true" }}
   - apiGroups: ["modelhub.scclabs.dev"]
-    resources: ["modelartifacts", "modelcaches"]
+    resources: ["clustermodels", "models", "clustermodelpools", "modelartifacts", "modelcaches"]
     verbs: ["get", "list", "watch"]
   {{- end }}
   {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "workspace" "default" "false")) "true" }}

@@ -90,15 +90,22 @@ type ObjectRef struct {
 	Name string `json:"name"`
 }
 
-// ModelRef locates model weights via ModelHub ModelArtifact/ModelCache, a direct PVC
-// (optionally selecting a training checkpoint subdirectory), or a remote storageUri.
+// ModelRef locates model weights via ModelHub ClusterModel/Model (or legacy
+// ModelArtifact/ModelCache), a direct PVC (optionally selecting a training
+// checkpoint subdirectory), or a remote storageUri.
 type ModelRef struct {
-	// Namespace containing the ModelArtifact or PVC. Defaults to the InferenceService namespace.
+	// Namespace containing the namespaced Model, legacy ModelArtifact, or PVC.
+	// Defaults to the InferenceService namespace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
-	// Name of the ModelHub ModelArtifact resource (when ModelHub is installed).
+	// Name of the ModelHub ClusterModel, namespaced Model, or legacy ModelArtifact resource.
 	// +optional
 	Name string `json:"name,omitempty"`
+	// Version selects a specific ModelHub ClusterModel or Model version.
+	// Defaults to the model's spec.defaultVersion when omitted.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Version string `json:"version,omitempty"`
 	// PVCName mounts an existing PVC directly without requiring ModelHub CRDs.
 	// +optional
 	PVCName string `json:"pvcName,omitempty"`
