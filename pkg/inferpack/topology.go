@@ -239,6 +239,10 @@ func RevisionHash(svc *v1.InferenceService) string {
 	_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(svc.Spec.Topology.TensorParallelSize), 10))
 	_, _ = h.Write([]byte{'|'})
 	_, _ = h.Write([]byte(svc.Spec.ModelRef.Name))
+	if svc.Spec.ModelRef.Version != "" {
+		_, _ = h.Write([]byte{'@'})
+		_, _ = h.Write([]byte(svc.Spec.ModelRef.Version))
+	}
 	_, _ = h.Write([]byte{':'})
 	_, _ = h.Write([]byte(svc.Spec.ModelRef.PVCName))
 	_, _ = h.Write([]byte{':'})
@@ -367,6 +371,11 @@ func validateModelAndVolumes(svcNamespace string, ref *v1.ModelRef, volumes []v1
 		return fmt.Errorf(
 			"spec.modelRef.namespace %q cannot differ from InferenceService namespace %q when using direct pvcName",
 			ref.Namespace, svcNamespace)
+	}
+	if ref.Version != "" {
+		if err := validateModelVersion(ref.Version); err != nil {
+			return fmt.Errorf("spec.modelRef.version: %w", err)
+		}
 	}
 	if ref.MountPath != "" {
 		if err := validateContainerMountPath(ref.MountPath); err != nil {
@@ -527,6 +536,26 @@ func validateAutoscalingSecurity(as *v1.AutoscalingSpec, fieldPath string) error
 // loopback, unspecified, and link-local/cloud metadata addresses).
 func ValidatePrometheusAddress(raw string) error {
 	return ValidateHTTPURLNoSSRF(raw)
+}
+
+func validateModelVersion(version string) error {
+	if version == "current" {
+		return fmt.Errorf("%q is reserved by ModelHub; omit version to use defaultVersion", version)
+	}
+	if len(version) > 63 {
+		return fmt.Errorf("must be at most 63 characters, got %d", len(version))
+	}
+	for i := 0; i < len(version); i++ {
+		c := version[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return fmt.Errorf("must start with an alphanumeric character, got %q", version)
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return fmt.Errorf("contains invalid character %q in %q", c, version)
+		}
+	}
+	return nil
 }
 
 func validateVolumeSubPath(subPath string) error {

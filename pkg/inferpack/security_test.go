@@ -77,6 +77,24 @@ func TestValidateInferenceServiceRejectsPathTraversalAndBadUtilization(t *testin
 		mutate func(*v1.InferenceService)
 	}{
 		{
+			name: "modelRef.version reserved current",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.Version = "current"
+			},
+		},
+		{
+			name: "modelRef.version path traversal",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.Version = "../v1"
+			},
+		},
+		{
+			name: "modelRef.version contains slash",
+			mutate: func(s *v1.InferenceService) {
+				s.Spec.ModelRef.Version = "qwen/v1"
+			},
+		},
+		{
 			name: "modelRef.subPath traversal",
 			mutate: func(s *v1.InferenceService) {
 				s.Spec.ModelRef.SubPath = "../../etc/passwd"

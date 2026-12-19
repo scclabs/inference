@@ -580,8 +580,9 @@ spec:
                 type: object
               modelRef:
                 description: |-
-                  ModelRef locates model weights via ModelHub ModelArtifact/ModelCache, a direct PVC
-                  (optionally selecting a training checkpoint subdirectory), or a remote storageUri.
+                  ModelRef locates model weights via ModelHub ClusterModel/Model (or legacy
+                  ModelArtifact/ModelCache), a direct PVC (optionally selecting a training
+                  checkpoint subdirectory), or a remote storageUri.
                 properties:
                   checkpointSubPath:
                     description: |-
@@ -603,12 +604,13 @@ spec:
                       inside engine containers.
                     type: string
                   name:
-                    description: Name of the ModelHub ModelArtifact resource (when
-                      ModelHub is installed).
+                    description: Name of the ModelHub ClusterModel, namespaced Model,
+                      or legacy ModelArtifact resource.
                     type: string
                   namespace:
-                    description: Namespace containing the ModelArtifact or PVC. Defaults
-                      to the InferenceService namespace.
+                    description: |-
+                      Namespace containing the namespaced Model, legacy ModelArtifact, or PVC.
+                      Defaults to the InferenceService namespace.
                     type: string
                   pvcName:
                     description: PVCName mounts an existing PVC directly without requiring
@@ -622,6 +624,12 @@ spec:
                   subPath:
                     description: SubPath specifies a directory inside the resolved
                       CAS/PVC volume.
+                    type: string
+                  version:
+                    description: |-
+                      Version selects a specific ModelHub ClusterModel or Model version.
+                      Defaults to the model's spec.defaultVersion when omitted.
+                    maxLength: 63
                     type: string
                 type: object
               multiLoRA:

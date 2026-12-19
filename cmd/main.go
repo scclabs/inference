@@ -137,7 +137,7 @@ func main() {
 	flag.StringVar(&watchNamespaces, "watch-namespaces", "",
 		"Optional comma-separated list of namespaces to watch (empty watches all namespaces).")
 	flag.BoolVar(&enableModelHubAdapter, "enable-modelhub-adapter", false,
-		"Enable optional ModelHub ModelArtifact/ModelCache resolution adapter.")
+		"Enable optional ModelHub (ClusterModel/Model and legacy ModelArtifact/ModelCache) resolution adapter.")
 	flag.BoolVar(&enableWorkspaceAdapter, "enable-workspace-adapter", false,
 		"Enable optional Workspace cluster-scoped InstanceType resolution adapter.")
 	flag.BoolVar(&enableGangIntegration, "enable-gang-integration", true,

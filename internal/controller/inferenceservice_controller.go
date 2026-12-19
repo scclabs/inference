@@ -131,7 +131,7 @@ type applyPlanResult struct {
 // +kubebuilder:rbac:groups=http.keda.sh,resources=httpscaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;referencegrants,verbs=get;list;watch
-// +kubebuilder:rbac:groups=modelhub.scclabs.dev,resources=modelartifacts;modelcaches,verbs=get;list;watch
+// +kubebuilder:rbac:groups=modelhub.scclabs.dev,resources=clustermodels;models;clustermodelpools;modelartifacts;modelcaches,verbs=get;list;watch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -785,13 +785,18 @@ func (r *InferenceServiceReconciler) emitPhaseChangeObservability(
 	metrics.ObserveServiceStatus(svc)
 }
 
+const warmingCacheRequeue = 15 * time.Second
+
 func (r *InferenceServiceReconciler) nextRequeueResult(
 	svc *v1.InferenceService,
 	now time.Time,
 	lifecycleRequeue time.Duration,
 ) ctrl.Result {
 	var requeueAfter time.Duration
-	if d, ok := nextServiceCronRequeue(svc, now); ok && d > 0 {
+	if svc.Status.Phase == v1.ServicePhaseWarmingCache {
+		requeueAfter = warmingCacheRequeue
+	}
+	if d, ok := nextServiceCronRequeue(svc, now); ok && d > 0 && (requeueAfter == 0 || d < requeueAfter) {
 		requeueAfter = d
 	}
 	if lifecycleRequeue > 0 && (requeueAfter == 0 || lifecycleRequeue < requeueAfter) {
