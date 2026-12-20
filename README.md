@@ -63,6 +63,7 @@ make manifests generate fmt vet && make check-consistency && make test-race && m
 | [`docs/deployment.md`](docs/deployment.md) | 前置条件、Helm 安装与升级、Chart/Manager 参数与本地开发部署 |
 | [`docs/operations.md`](docs/operations.md) | 观测命令与常见状态排查 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发红线、本地校验命令与 CI/CD 发布 |
+| [`docs/standalone-api-evolution.md`](docs/standalone-api-evolution.md) | 独立运行与纯机制化接口演进实施规范（分阶段 Workstream 落地手册） |
 
 ## 许可
 
