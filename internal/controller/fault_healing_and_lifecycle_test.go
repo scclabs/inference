@@ -24,7 +24,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,7 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -222,8 +221,11 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 
 	primary := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "spot-primary", Namespace: "ai"},
-		Spec:       v1.InferenceServiceSpec{BillingMode: v1.BillingModeSpot, Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
+		Spec: v1.InferenceServiceSpec{
+			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
+			Engine:     v1.InferEngineSpec{Image: testEngineImage},
+		},
+		Status: v1.InferenceServiceStatus{Phase: v1.ServicePhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
 	}
 	fallback := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-backup", Namespace: "ai"},
@@ -243,7 +245,7 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 		WithObjects(primary, fallback, route).
 		WithStatusSubresource(primary, fallback, route).
 		Build()
-	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s}
+	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "qwen-route"}}
 
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -298,7 +300,6 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
 	r := &InferenceServiceReconciler{
 		Client:    cl,
@@ -342,71 +343,97 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestRolloutChannelResolvesMultiPodEndpointSlices(t *testing.T) {
+func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T) {
 	s := newFeaturesScheme(t)
-	ready := true
-	notReady := false
-	port := int32(9000)
-	portName := "http"
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	now := t0
+	idleSec := int64(600)
+	readySince := metav1.NewTime(t0)
 
 	svc := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-multi", Namespace: "rl"},
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default", UID: "uid-idle", Generation: 1},
 		Spec: v1.InferenceServiceSpec{
-			PoolMode: v1.PoolModeRLRollout,
-			Engine:   v1.InferEngineSpec{Image: testEngineImage, ServingPort: 9000},
+			DesiredState:    v1.DesiredStateRunning,
+			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
+			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: &idleSec},
+		},
+		Status: v1.InferenceServiceStatus{
+			Phase:      v1.ServicePhaseReady,
+			ReadySince: &readySince,
 		},
 	}
-	es := &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rl-multi-abc",
-			Namespace: "rl",
-			Labels:    map[string]string{discoveryv1.LabelServiceName: "rl-multi"},
-		},
-		AddressType: discoveryv1.AddressTypeIPv4,
-		Ports:       []discoveryv1.EndpointPort{{Name: &portName, Port: &port}},
-		Endpoints: []discoveryv1.Endpoint{
-			{Addresses: []string{"10.0.0.11"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-			{Addresses: []string{"10.0.0.12"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-			{Addresses: []string{"10.0.0.13"}, Conditions: discoveryv1.EndpointConditions{Ready: &notReady}},
-			{Addresses: []string{"10.0.0.14"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-		},
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default"},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
 	}
-	ch := &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-chan", Namespace: "rl"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:        v1.ObjectRef{Name: "grpo-1"},
-			RolloutServiceRef:   v1.ObjectRef{Name: "rl-multi"},
-			TargetPolicyVersion: "step-500",
-			CheckpointPath:      "/ckpt/step-500",
-			Transport: v1.RolloutTransportSpec{
-				Protocol:   "nccl-rdma",
-				SleepLevel: 2,
-				Rendezvous: &v1.RolloutRendezvousSpec{MasterAddr: "trainer-0.rl.svc", MasterPort: 29500, WorldSize: 4},
-			},
-		},
+	cl := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(svc, dep).
+		WithStatusSubresource(svc, dep).
+		Build()
+	r := &InferenceServiceReconciler{
+		Client:                    cl,
+		APIReader:                 cl,
+		Scheme:                    s,
+		DisableModelHubAdapter:    true,
+		DisableWorkspaceAdapter:   true,
+		DisableGatewayIntegration: true,
+		DisableKEDAIntegration:    true,
+		DisableGangIntegration:    true,
+		Now:                       func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "idle-svc"}}
+
+	// Reconcile at t+310s (past old 5-minute bogus refresh threshold): LastActiveTime MUST remain nil.
+	now = t0.Add(310 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+310s: %v", err)
+	}
+	var got v1.InferenceService
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ServicePhaseReady {
+		t.Fatalf("phase at t+310s = %q, want Ready", got.Status.Phase)
+	}
+	if got.Status.LastActiveTime != nil {
+		t.Fatalf("LastActiveTime must NOT be auto-refreshed on unrelated reconcile, got %v", got.Status.LastActiveTime)
 	}
 
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, es, ch).WithStatusSubresource(ch).Build()
-	coord := &fakeRolloutCoordinator{}
-	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "rl", Name: "rl-chan"}}
-
-	for range 3 {
-		if _, err := r.Reconcile(context.Background(), req); err != nil {
-			t.Fatalf("Reconcile: %v", err)
-		}
+	// External heartbeat annotation at t+450s extends the idle deadline to t+1050s.
+	heartbeat := t0.Add(450 * time.Second)
+	got.Annotations = map[string]string{v1.AnnotationLastActiveAt: heartbeat.Format(time.RFC3339)}
+	if err := cl.Update(context.Background(), &got); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(610 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+610s after heartbeat: %v", err)
+	}
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ServicePhaseReady {
+		t.Fatalf("phase at t+610s after heartbeat = %q, want Ready", got.Status.Phase)
+	}
+	if got.Status.LastActiveTime == nil || !got.Status.LastActiveTime.Time.Equal(heartbeat) {
+		t.Fatalf("LastActiveTime = %v, want %v", got.Status.LastActiveTime, heartbeat)
 	}
 
-	if len(coord.lastReq.EngineEndpoints) != 3 {
-		t.Fatalf("EngineEndpoints = %v, want 3 ready Pod IPs", coord.lastReq.EngineEndpoints)
+	// At t+1050s (600s after heartbeat), service stops cleanly with AutoStoppedByIdle.
+	now = t0.Add(1050 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+1050s: %v", err)
 	}
-	if coord.lastReq.SleepLevel != 2 || coord.lastReq.CheckpointPath != "/ckpt/step-500" {
-		t.Errorf("unexpected SyncRequest transport fields: %+v", coord.lastReq)
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
 	}
-	var got v1.RolloutChannel
-	_ = cl.Get(context.Background(), req.NamespacedName, &got)
-	if got.Status.SyncedEndpoints != 3 || got.Status.ActivePolicyVersion != "step-500" {
-		t.Errorf("unexpected status: %+v", got.Status)
+	if got.Status.Phase != v1.ServicePhaseStopped {
+		t.Fatalf("phase at t+1050s = %q, want Stopped", got.Status.Phase)
+	}
+	if cond := meta.FindStatusCondition(got.Status.Conditions, condLifecycleAutoStopped); cond == nil ||
+		cond.Status != metav1.ConditionTrue || cond.Reason != inferpack.ReasonAutoStoppedByIdle {
+		t.Fatalf("expected LifecycleAutoStopped=True/AutoStoppedByIdle, got %+v", cond)
 	}
 }
 
@@ -433,7 +460,6 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	}
 
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
 	r := &InferenceServiceReconciler{Client: cl, APIReader: cl, Scheme: s, DetectedGangProvider: inferpack.GangProviderVolcano}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "pd-gang"}}
@@ -473,19 +499,18 @@ func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
 	svcWS := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-ws", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			InstanceTypeRef: "gpu-5090-1x",
-			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			FlavorRef: &v1.TypedObjectRef{APIGroup: "workspace.scclabs.dev", Kind: "InstanceType", Name: "gpu-5090-1x"},
+			Engine:    v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	svcMH := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-mh", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			ModelRef: v1.ModelRef{Name: "qwen-art"},
-			Engine:   v1.InferEngineSpec{Image: testEngineImage},
+			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen-art"}},
+			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svcWS, svcMH).WithStatusSubresource(svcWS, svcMH).Build()
 	r := &InferenceServiceReconciler{
 		Client:                  cl,

@@ -30,23 +30,27 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // CompileInput bundles all cluster-resolved context needed to deterministically
 // compile an InferenceService into its complete Kubernetes resource set without I/O.
 type CompileInput struct {
-	ModelMount               ModelMountSpec
-	RenderOptions            RenderOptions
-	DefaultEPPMode           v1.EPPMode
-	SharedEPPServiceRef      *v1.ObjectRef
-	DefaultPrometheusAddress string
-	Now                      time.Time
-	IncludeWorkloads         bool
-	EnableGang               bool
-	EnableLWS                bool
-	EnableGateway            bool
-	EnableKEDA               bool
+	ModelMount                ModelMountSpec
+	RenderOptions             RenderOptions
+	DefaultEPPMode            v1.EPPMode
+	SharedEPPServiceRef       *v1.ObjectRef
+	DefaultGatewayName        string
+	DefaultGatewayNamespace   string
+	DefaultGatewaySectionName string
+	DefaultModelHeader        string
+	DefaultPrometheusAddress  string
+	Now                       time.Time
+	IncludeWorkloads          bool
+	EnableGang                bool
+	EnableLWS                 bool
+	EnableGateway             bool
+	EnableKEDA                bool
 }
 
 // UnstructuredTarget identifies a potentially orphaned unstructured child resource.
@@ -68,12 +72,15 @@ type CompiledPlan struct {
 	NetworkPolicy *networkingv1.NetworkPolicy
 
 	// Optional CRD unstructured resources.
-	LeaderWorkerSet    *unstructured.Unstructured
-	PodGroup           *unstructured.Unstructured
-	InferencePool      *unstructured.Unstructured
-	InferenceObjective *unstructured.Unstructured
-	ScaledObjects      []*unstructured.Unstructured
-	HTTPScaledObject   *unstructured.Unstructured
+	LeaderWorkerSet       *unstructured.Unstructured
+	PodGroup              *unstructured.Unstructured
+	InferencePool         *unstructured.Unstructured
+	InferenceObjective    *unstructured.Unstructured
+	HTTPRoute             *unstructured.Unstructured
+	InferenceModelRewrite *unstructured.Unstructured
+	ExposeGatewayMissing  bool
+	ScaledObjects         []*unstructured.Unstructured
+	HTTPScaledObject      *unstructured.Unstructured
 
 	// Prune targets to clean up when no longer desired.
 	PruneDeployments   []string
@@ -93,7 +100,7 @@ var (
 		Kind:    "HTTPScaledObject",
 	}
 	inferenceObjectiveGVK = schema.GroupVersionKind{
-		Group:   "inference.networking.x-k8s.io",
+		Group:   InferenceExtensionGroup,
 		Version: "v1alpha2",
 		Kind:    "InferenceObjective",
 	}
@@ -136,17 +143,17 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	if !IsDisaggregatedRouterEnabled(svc) {
 		plan.PruneDeployments = append(plan.PruneDeployments, PDRouterName(svc.Name))
 	}
-	if !IsCanaryActive(svc) {
-		plan.PruneDeployments = append(plan.PruneDeployments, svc.Name+"-canary")
-		plan.PruneServices = append(plan.PruneServices, CanaryServiceName(svc.Name))
-	} else if canarySvc := RenderCanaryService(svc); canarySvc != nil {
-		StampSpecHash(canarySvc)
-		plan.Services = append(plan.Services, canarySvc)
-	}
 
 	servingSvc := RenderServingService(svc)
 	StampSpecHash(servingSvc)
 	plan.Services = append(plan.Services, servingSvc)
+
+	if workersSvc := RenderWorkersHeadlessService(svc); workersSvc != nil {
+		StampSpecHash(workersSvc)
+		plan.Services = append(plan.Services, workersSvc)
+	} else {
+		plan.PruneServices = append(plan.PruneServices, WorkersHeadlessServiceName(svc.Name))
+	}
 
 	pdServices := RenderDisaggregatedPoolServices(svc)
 	keepPD := make(map[string]struct{}, len(pdServices))
@@ -185,6 +192,12 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 		if svc.Spec.DesiredState != v1.DesiredStateStopped {
 			plan.InferenceObjective = RenderInferenceObjective(svc)
 		}
+		compileServiceExposure(svc, in, plan)
+	} else {
+		plan.PruneUnstructured = append(plan.PruneUnstructured,
+			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+		)
 	}
 
 	if svc.Spec.DesiredState == v1.DesiredStateStopped {
@@ -198,10 +211,13 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	} else if in.EnableKEDA {
 		if topo == v1.TopologyDisaggregated {
 			plan.ScaledObjects = append(plan.ScaledObjects,
-				RenderDisaggregatedScaledObjects(svc, in.DefaultPrometheusAddress, in.Now)...)
+				RenderDisaggregatedScaledObjectsWithRegistry(
+					svc, in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles,
+				)...)
 		}
-		if so := RenderScaledObject(
-			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, in.DefaultPrometheusAddress, in.Now,
+		if so := RenderScaledObjectWithRegistry(
+			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling,
+			in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles,
 		); so != nil {
 			plan.ScaledObjects = append(plan.ScaledObjects, so)
 		}
@@ -229,6 +245,52 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	}
 
 	return plan, nil
+}
+
+func compileServiceExposure(svc *v1.InferenceService, in CompileInput, plan *CompiledPlan) {
+	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled || svc.Spec.DesiredState == v1.DesiredStateStopped {
+		plan.PruneUnstructured = append(plan.PruneUnstructured,
+			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+		)
+		return
+	}
+	hr := RenderServiceHTTPRoute(svc, ServiceExposeOptions{
+		DefaultEPPMode:            in.DefaultEPPMode,
+		DefaultGatewayName:        in.DefaultGatewayName,
+		DefaultGatewayNamespace:   in.DefaultGatewayNamespace,
+		DefaultGatewaySectionName: in.DefaultGatewaySectionName,
+		DefaultModelHeader:        in.DefaultModelHeader,
+	})
+	if hr == nil {
+		plan.ExposeGatewayMissing = true
+		plan.PruneUnstructured = append(plan.PruneUnstructured,
+			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+		)
+		return
+	}
+	plan.HTTPRoute = hr
+	emitRewrite := svc.Spec.Expose.Match != nil &&
+		svc.Spec.Expose.Match.EmitInferenceModelRewrite &&
+		EffectiveEPPMode(svc, in.DefaultEPPMode) != v1.EPPModeDisabled
+	if emitRewrite {
+		plan.InferenceModelRewrite = RenderInferenceModelRewrite(
+			svc.Namespace,
+			ServiceModelRewriteName(svc.Name),
+			InferencePoolName(svc.Name),
+			EffectiveServiceExposeModelNames(svc),
+			map[string]any{
+				v1.LabelManagedBy: v1.ManagedBy,
+				v1.LabelAppName:   svc.Name,
+				v1.LabelService:   svc.Name,
+			},
+		)
+	} else {
+		plan.PruneUnstructured = append(plan.PruneUnstructured,
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+		)
+	}
 }
 
 // StampSpecHash computes a fast deterministic 64-bit FNV-1a hash of obj (excluding

@@ -35,7 +35,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 var (
@@ -101,20 +101,11 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	Expect((&InferenceServiceReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
+		Client:             mgr.GetClient(),
+		APIReader:          mgr.GetAPIReader(),
+		Scheme:             mgr.GetScheme(),
+		DefaultGatewayName: "test-gateway",
 	}).SetupWithManager(mgr)).To(Succeed())
-
-	Expect((&LoRABindingReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-	}).SetupWithManager(mgr)).To(Succeed())
-
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
-		WithValidator(&LoRABindingValidator{Reader: mgr.GetAPIReader()}).
-		Complete()).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
 		WithDefaulter(&InferenceServiceDefaulter{}).
@@ -125,18 +116,10 @@ var _ = BeforeSuite(func() {
 		WithValidator(&ModelRouteValidator{}).
 		Complete()).To(Succeed())
 
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).
-		WithValidator(&RolloutChannelValidator{}).
-		Complete()).To(Succeed())
-
-	Expect((&RolloutChannelReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr)).To(Succeed())
-
 	Expect((&ModelRouteReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		DefaultGatewayName: "test-gateway",
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

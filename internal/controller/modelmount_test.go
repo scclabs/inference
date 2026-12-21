@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -156,8 +156,8 @@ func TestResolveModelMountFailsWithoutModelHubOrPVC(t *testing.T) {
 	if res.Ready || res.Reason != modelSourceUnavailableReason {
 		t.Fatalf("ready = %v reason = %q, want false/%s", res.Ready, res.Reason, modelSourceUnavailableReason)
 	}
-	if !strings.Contains(res.Message, "pvcName") || !strings.Contains(res.Message, "not installed") {
-		t.Fatalf("message = %q, want the uninstalled API and the missing pvcName named", res.Message)
+	if !strings.Contains(res.Message, "pvc") || !strings.Contains(res.Message, "not installed") {
+		t.Fatalf("message = %q, want the uninstalled API and the missing pvc named", res.Message)
 	}
 }
 
@@ -175,8 +175,8 @@ func TestResolveModelMountFailsWhenArtifactMissing(t *testing.T) {
 	if !strings.Contains(res.Message, "ModelArtifact") || !strings.Contains(res.Message, "does not exist") {
 		t.Fatalf("message = %q, want the absent ModelArtifact named", res.Message)
 	}
-	if !strings.Contains(res.Message, "pvcName") {
-		t.Fatalf("message = %q, want the missing pvcName named", res.Message)
+	if !strings.Contains(res.Message, "pvc") {
+		t.Fatalf("message = %q, want the missing pvc named", res.Message)
 	}
 	if strings.Contains(res.Message, "not installed") {
 		t.Fatalf("message = %q must not blame an uninstalled CRD", res.Message)
@@ -199,8 +199,7 @@ func TestResolveModelMountKeepsConfiguredPVC(t *testing.T) {
 				r.APIReader = noKindReader{r.Client}
 			}
 			svc := modelService()
-			svc.Spec.ModelRef.PVCName = "shared-models"
-			svc.Spec.ModelRef.SubPath = "qwen3"
+			svc.Spec.ModelSource.PVC = &v1.PVCModelSource{ClaimName: "shared-models", SubPath: "qwen3"}
 			res, err := r.effectiveModelResolver().ResolveModel(context.Background(), svc)
 			if err != nil {
 				t.Fatalf("resolveModelMount: %v", err)
@@ -227,7 +226,7 @@ func modelService() *v1.InferenceService {
 	return &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen2-svc", Namespace: "team-a"},
 		Spec: v1.InferenceServiceSpec{
-			ModelRef: v1.ModelRef{Name: "qwen2"},
+			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen2"}},
 		},
 	}
 }
@@ -284,8 +283,7 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen4-svc", Namespace: "ai-serving", UID: "uid-qwen4", Generation: 1},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState:    v1.DesiredStateRunning,
-			PoolMode:        v1.PoolModeDedicatedTenant,
-			ModelRef:        v1.ModelRef{Name: "qwen4-35b-a3b"},
+			ModelSource:     v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b"}},
 			Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 			Topology:        v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 1, ResourcesPerWorker: v1.WorkerResources{GPUs: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
@@ -294,7 +292,6 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(s).
 		WithStatusSubresource(svc).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithIndex(&corev1.Pod{}, podServiceIndex, indexPodService).
 		WithObjects(ns, pool, cm, svc).
 		Build()

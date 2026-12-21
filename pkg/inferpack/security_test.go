@@ -23,7 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
@@ -77,57 +77,57 @@ func TestValidateInferenceServiceRejectsPathTraversalAndBadUtilization(t *testin
 		mutate func(*v1.InferenceService)
 	}{
 		{
-			name: "modelRef.version reserved current",
+			name: "modelSource.externalRef.version reserved current",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.Version = "current"
+				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "current"}
 			},
 		},
 		{
-			name: "modelRef.version path traversal",
+			name: "modelSource.externalRef.version path traversal",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.Version = "../v1"
+				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "../v1"}
 			},
 		},
 		{
-			name: "modelRef.version contains slash",
+			name: "modelSource.externalRef.version contains slash",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.Version = "qwen/v1"
+				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "qwen/v1"}
 			},
 		},
 		{
-			name: "modelRef.subPath traversal",
+			name: "modelSource.subPath traversal",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.SubPath = "../../etc/passwd"
+				s.Spec.ModelSource.SubPath = "../../etc/passwd"
 			},
 		},
 		{
-			name: "modelRef.subPath absolute",
+			name: "modelSource.subPath absolute",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.SubPath = "/etc/passwd"
+				s.Spec.ModelSource.SubPath = "/etc/passwd"
 			},
 		},
 		{
-			name: "modelRef.mountPath system dir",
+			name: "modelSource.mountPath system dir",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.MountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+				s.Spec.ModelSource.MountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
 			},
 		},
 		{
-			name: "modelRef.mountPath /etc",
+			name: "modelSource.mountPath /etc",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.MountPath = "/etc"
+				s.Spec.ModelSource.MountPath = "/etc"
 			},
 		},
 		{
-			name: "modelRef.mountPath relative",
+			name: "modelSource.mountPath relative",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.MountPath = "models/qwen"
+				s.Spec.ModelSource.MountPath = "models/qwen"
 			},
 		},
 		{
-			name: "modelRef.mountPath control char",
+			name: "modelSource.mountPath control char",
 			mutate: func(s *v1.InferenceService) {
-				s.Spec.ModelRef.MountPath = "/models\nid"
+				s.Spec.ModelSource.MountPath = "/models\nid"
 			},
 		},
 		{
@@ -216,8 +216,8 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 	for _, ev := range c.Env {
 		if ev.Name == "VLLM_CACHE_SALT" {
 			saltCount++
-			if ev.Value != "platform" {
-				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'platform'", ev.Value)
+			if ev.Value != "infer-shared" {
+				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'infer-shared'", ev.Value)
 			}
 		}
 		if ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" {

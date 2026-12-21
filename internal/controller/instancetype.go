@@ -26,83 +26,89 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/internal/adapters/workspace"
-	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
-func (r *InferenceServiceReconciler) effectiveFlavorResolver() ports.FlavorResolver {
+const (
+	conditionFlavorReady = "FlavorReady"
+	flavorRefIndex       = "spec.flavorRef.name"
+)
+
+func (r *InferenceServiceReconciler) effectiveFlavorResolver() spi.FlavorResolver {
 	if r.FlavorResolver != nil {
 		return r.FlavorResolver
 	}
+	var fallback spi.FlavorResolver
 	if r.DisableWorkspaceAdapter {
-		return builtin.DisabledFlavorResolver{}
+		fallback = builtin.DisabledFlavorResolver{}
+	} else {
+		fallback = &workspace.FlavorResolver{Reader: r.reader()}
 	}
-	return &workspace.FlavorResolver{Reader: r.reader()}
+	return &builtin.FlavorResolver{
+		Reader:   r.reader(),
+		Fallback: fallback,
+	}
 }
 
-// resolveInstanceType seeds the worker shape and scheduling constraints from
-// spec.instanceTypeRef. The spec is mutated in memory only: the stored object
-// keeps the user's bytes, and status records the applied flavor. Returns the
-// flavor's resourceVersion so desired-state fingerprints invalidate on flavor changes.
-func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, svc *v1.InferenceService) (string, error) {
-	ref := strings.TrimSpace(svc.Spec.InstanceTypeRef)
-	if ref == "" {
-		svc.Status.InstanceType = ""
-		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionInstanceTypeReady)
+// resolveFlavor seeds the worker shape and scheduling constraints from spec.flavorRef.
+// The spec is mutated in memory only: the stored object keeps the user's bytes, and
+// status.flavor records the applied flavor. Returns the flavor's resourceVersion so
+// desired-state fingerprints invalidate on flavor changes.
+func (r *InferenceServiceReconciler) resolveFlavor(ctx context.Context, svc *v1.InferenceService) (string, error) {
+	if svc.Spec.FlavorRef == nil || strings.TrimSpace(svc.Spec.FlavorRef.Name) == "" {
+		svc.Status.Flavor = ""
+		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionFlavorReady)
 		return "", nil
 	}
+	ref := *svc.Spec.FlavorRef
+	ref.Name = strings.TrimSpace(ref.Name)
 	shape, rv, err := r.effectiveFlavorResolver().ResolveFlavor(ctx, ref)
 	if err != nil {
 		return "", err
 	}
 	inferpack.ApplyInstanceTypeShape(svc, shape)
-	svc.Status.InstanceType = ref
+	svc.Status.Flavor = ref.Name
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: conditionInstanceTypeReady, Status: metav1.ConditionTrue,
-		Reason: "InstanceTypeResolved", Message: "InstanceType " + ref + " applied",
+		Type: conditionFlavorReady, Status: metav1.ConditionTrue,
+		Reason: "FlavorResolved", Message: "Flavor " + ref.Name + " applied",
 		ObservedGeneration: svc.Generation,
 	})
 	return rv, nil
 }
 
-// conditionInstanceTypeReady reports whether spec.instanceTypeRef resolved.
-const (
-	conditionInstanceTypeReady = "InstanceTypeReady"
-	instanceTypeIndex          = "spec.instanceTypeRef"
-)
-
-func indexInferenceServiceInstanceType(obj client.Object) []string {
+func indexInferenceServiceFlavor(obj client.Object) []string {
 	svc, ok := obj.(*v1.InferenceService)
-	if !ok {
+	if !ok || svc.Spec.FlavorRef == nil {
 		return nil
 	}
-	ref := strings.TrimSpace(svc.Spec.InstanceTypeRef)
+	ref := strings.TrimSpace(svc.Spec.FlavorRef.Name)
 	if ref == "" {
 		return nil
 	}
 	return []string{ref}
 }
 
-// markInstanceTypeFailed records an unresolvable reference so clients see the
+// markFlavorFailed records an unresolvable flavor reference so clients see the
 // configuration error instead of a workload rendered from zero values.
-func (r *InferenceServiceReconciler) markInstanceTypeFailed(svc *v1.InferenceService, err error) {
+func (r *InferenceServiceReconciler) markFlavorFailed(svc *v1.InferenceService, err error) {
 	svc.Status.Phase = v1.ServicePhaseDegraded
 	svc.Status.Message = err.Error()
 	svc.Status.ObservedGeneration = svc.Generation
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: conditionInstanceTypeReady, Status: metav1.ConditionFalse,
-		Reason: "InstanceTypeUnavailable", Message: err.Error(), ObservedGeneration: svc.Generation,
+		Type: conditionFlavorReady, Status: metav1.ConditionFalse,
+		Reason: "FlavorUnavailable", Message: err.Error(), ObservedGeneration: svc.Generation,
 	})
 }
 
-// servicesForInstanceType maps a flavor change to the InferenceServices that
-// reference it using the spec.instanceTypeRef field index in O(k), filtered by shard.
-func (r *InferenceServiceReconciler) servicesForInstanceType(ctx context.Context, obj client.Object) []reconcile.Request {
+// servicesForFlavor maps a flavor change to the InferenceServices that reference it
+// using the spec.flavorRef.name field index in O(k), filtered by shard.
+func (r *InferenceServiceReconciler) servicesForFlavor(ctx context.Context, obj client.Object) []reconcile.Request {
 	list := &v1.InferenceServiceList{}
-	if err := r.List(ctx, list, client.MatchingFields{instanceTypeIndex: obj.GetName()}); err != nil {
+	if err := r.List(ctx, list, client.MatchingFields{flavorRefIndex: obj.GetName()}); err != nil {
 		return nil
 	}
 	out := make([]reconcile.Request, 0, len(list.Items))

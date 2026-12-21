@@ -28,14 +28,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
 	crossNamespaceDeniedReason = "CrossNamespaceDenied"
 	gatewayAPIGroup            = "gateway.networking.k8s.io"
 	gatewayAPIV1Beta1          = "v1beta1"
-	trainJobAPIGroup           = "trainjob.scclabs.dev"
 )
 
 var referenceGrantGVKs = []schema.GroupVersionKind{

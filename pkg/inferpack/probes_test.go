@@ -22,7 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // minColdStartSeconds is the cold-start budget the startupProbe must tolerate (30 min).
@@ -57,7 +57,7 @@ func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	svc := baseService()
 	minRep := int32(2)
 	svc.Spec.Autoscaling.MinReplicas = &minRep
-	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
+	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1}
 
 	for _, d := range RenderDeployments(svc, ModelMountSpec{}, RenderOptions{}) {
 		c := d.Spec.Template.Spec.Containers[0]

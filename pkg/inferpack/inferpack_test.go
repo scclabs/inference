@@ -24,7 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func baseService() *v1.InferenceService {
@@ -34,17 +34,17 @@ func baseService() *v1.InferenceService {
 			Name:      "qwen3-32b",
 			Namespace: "infer-shared",
 			Labels: map[string]string{
-				v1.LabelWorkspaceName: "platform",
+				"kueue.x-k8s.io/priority-class": "high",
 			},
 		},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState: v1.DesiredStateRunning,
-			PoolMode:     v1.PoolModeSharedMultiLoRA,
-			BillingMode:  v1.BillingModeOnDemand,
 			QueueName:    "infer-queue",
-			ModelRef: v1.ModelRef{
-				PVCName:   "model-cache-pvc",
-				SubPath:   "sha256/abc",
+			ModelSource: v1.ModelSource{
+				PVC: &v1.PVCModelSource{
+					ClaimName: "model-cache-pvc",
+					SubPath:   "sha256/abc",
+				},
 				MountPath: "/models",
 			},
 			Engine: v1.InferEngineSpec{
@@ -71,12 +71,6 @@ func baseService() *v1.InferenceService {
 				TargetTTFTMilliseconds: 800,
 				TargetTPOTMilliseconds: 40,
 			},
-			MultiLoRA: &v1.MultiLoRASpec{
-				Enabled:                  true,
-				MaxActiveLoRAsPerReplica: 16,
-				MaxCPULoRAsPerReplica:    64,
-				MaxLoRARank:              64,
-			},
 			Autoscaling: &v1.AutoscalingSpec{
 				MinReplicas:                    &minRep,
 				MaxReplicas:                    8,
@@ -88,12 +82,12 @@ func baseService() *v1.InferenceService {
 	}
 }
 
-func TestSingleNodeCanaryAndLLMD(t *testing.T) {
+func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	svc := baseService()
-	svc.Spec.InstanceTypeRef = "gpu.h800.2x"
+	svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu.h800.2x"}
 	minRep := int32(2)
 	svc.Spec.Autoscaling.MinReplicas = &minRep
-	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
+	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0}
 
 	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologySingleNode {
 		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
@@ -103,20 +97,20 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 		SubPath:   "sha256/abc",
 		MountPath: "/models",
 	}, RenderOptions{})
-	if len(deps) != 2 {
-		t.Fatalf("deployments = %d, want 2 (primary + canary)", len(deps))
+	if len(deps) != 1 {
+		t.Fatalf("deployments = %d, want 1", len(deps))
 	}
 	primary := deps[0]
-	if *primary.Spec.Replicas != 2 || *deps[1].Spec.Replicas != 1 {
-		t.Fatalf("replicas = %d / %d, want 2 / 1", *primary.Spec.Replicas, *deps[1].Spec.Replicas)
+	if *primary.Spec.Replicas != 2 {
+		t.Fatalf("replicas = %d, want 2", *primary.Spec.Replicas)
 	}
 	c := primary.Spec.Template.Spec.Containers[0]
-	for _, want := range []string{"--enable-lora", "--max-lora-rank=64", `--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
+	for _, want := range []string{`--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
 		if !slices.Contains(c.Args, want) {
 			t.Errorf("args %v miss %q", c.Args, want)
 		}
 	}
-	if primary.Labels[v1.LabelInstanceType] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
+	if primary.Labels[v1.LabelFlavor] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
 		t.Errorf("labels = %+v", primary.Labels)
 	}
 	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
@@ -169,16 +163,31 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 
 func TestAutoscalingCronAndGateway(t *testing.T) {
 	svc := baseService()
-	nightMin := int32(0)
+	peakMin := int32(4)
 	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
-		Name: "night-scale-zero", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &nightMin,
+		Name: "peak-window", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &peakMin, DaysOfWeek: []int32{1, 3, 5},
 	}}
 	so := RenderScaledObject(
 		svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress,
 		time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC),
 	)
-	if so == nil || so.Object["spec"].(map[string]any)["minReplicaCount"] != int64(0) {
-		t.Fatalf("expected minReplicaCount=0 in wrap-around night window: %+v", so)
+	if so == nil {
+		t.Fatalf("expected ScaledObject")
+	}
+	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
+	cronFound := false
+	for _, raw := range triggers {
+		tr := raw.(map[string]any)
+		if tr["type"] == "cron" {
+			cronFound = true
+			meta := tr["metadata"].(map[string]any)
+			if meta["start"] != "0 22 * * 1,3,5" || meta["end"] != "0 6 * * 1,3,5" || meta["desiredReplicas"] != "4" {
+				t.Errorf("unexpected cron trigger metadata: %+v", meta)
+			}
+		}
+	}
+	if !cronFound {
+		t.Fatalf("expected native KEDA cron trigger in %+v", triggers)
 	}
 
 	route := RenderHTTPRoute(&v1.ModelRoute{
@@ -191,9 +200,9 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 			},
 			FallbackServiceRef: &v1.ObjectRef{Name: "backup"},
 		},
-	}, HTTPRouteOptions{})
-	if route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
-		t.Fatalf("unexpected HTTPRoute: %s/%s", route.GetKind(), route.GetName())
+	}, HTTPRouteOptions{DefaultGatewayName: "ai-gw"})
+	if route == nil || route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
+		t.Fatalf("unexpected HTTPRoute: %+v", route)
 	}
 }
 

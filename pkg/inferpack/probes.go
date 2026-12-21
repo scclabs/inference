@@ -23,7 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
@@ -68,14 +68,20 @@ func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
 	return nil
 }
 
-// engineHTTPProbes returns the readiness, startup, and liveness probes for an engine container.
-func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *corev1.Probe) {
+func engineHTTPProbesWithRegistry(
+	svc *v1.InferenceService,
+	reg *EngineProfileRegistry,
+) (readiness, startup, liveness *corev1.Probe) {
 	port := EffectiveServingPort(svc)
 	defaultReadyPath := engineHealthPath
 	defaultLivePath := engineHealthPath
-	if svc.Spec.Engine.Type == v1.EngineTriton {
-		defaultReadyPath = tritonReadyPath
-		defaultLivePath = tritonLivePath
+	if profile, ok := resolveEngineProfile(svc, reg); ok {
+		if profile.DefaultReadinessPath != "" {
+			defaultReadyPath = profile.DefaultReadinessPath
+		}
+		if profile.DefaultLivenessPath != "" {
+			defaultLivePath = profile.DefaultLivenessPath
+		}
 	}
 
 	var overrides *v1.InferProbesSpec

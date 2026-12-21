@@ -28,7 +28,7 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // InstanceTypeShape is the subset of a workspace InstanceType that an
@@ -37,6 +37,7 @@ import (
 type InstanceTypeShape struct {
 	CPU             string
 	Memory          string
+	ShmRatio        string
 	GPUs            int32
 	GPUModel        string
 	RDMA            bool
@@ -44,8 +45,49 @@ type InstanceTypeShape struct {
 	RDMAMode        string
 	RDMAAnnotations map[string]string
 
+	// Generic vendor-neutral accelerator & network device overrides (used by ClusterInferenceFlavor).
+	Accelerator   *v1.AcceleratorSpec
+	NetworkDevice *v1.NetworkDeviceSpec
+
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
+}
+
+// ShapeFromClusterInferenceFlavor converts a built-in ClusterInferenceFlavor into
+// an InstanceTypeShape for read-only in-memory expansion.
+func ShapeFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (InstanceTypeShape, error) {
+	if f == nil {
+		return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor is required")
+	}
+	shape := InstanceTypeShape{
+		CPU:          strings.TrimSpace(f.Spec.CPU),
+		Memory:       strings.TrimSpace(f.Spec.Memory),
+		ShmRatio:     strings.TrimSpace(f.Spec.ShmRatio),
+		NodeSelector: maps.Clone(f.Spec.NodeSelector),
+		Tolerations:  dedupeTolerations(f.Spec.Tolerations),
+	}
+	if shape.CPU != "" {
+		if q, err := apiresource.ParseQuantity(shape.CPU); err != nil || q.Sign() <= 0 {
+			return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.cpu %q", f.Name, f.Spec.CPU)
+		}
+	}
+	if shape.Memory != "" {
+		if q, err := apiresource.ParseQuantity(shape.Memory); err != nil || q.Sign() <= 0 {
+			return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.memory %q", f.Name, f.Spec.Memory)
+		}
+	}
+	if f.Spec.Accelerator != nil {
+		shape.Accelerator = f.Spec.Accelerator.DeepCopy()
+		shape.GPUs = shape.Accelerator.Count
+	}
+	if f.Spec.NetworkDevice != nil {
+		shape.NetworkDevice = f.Spec.NetworkDevice.DeepCopy()
+		shape.RDMA = shape.NetworkDevice.Count > 0 || shape.NetworkDevice.Mode != ""
+		shape.RDMAHCA = shape.NetworkDevice.Count
+		shape.RDMAMode = shape.NetworkDevice.Mode
+		shape.RDMAAnnotations = maps.Clone(shape.NetworkDevice.Annotations)
+	}
+	return shape, nil
 }
 
 // ParseInstanceType maps a workspace InstanceType object onto the shape an
@@ -291,15 +333,31 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 			res.Memory = shape.Memory
 			changed = true
 		}
-		if res.GPUs != shape.GPUs {
-			res.GPUs = shape.GPUs
+		if shape.ShmRatio != "" && res.ShmRatio != shape.ShmRatio {
+			res.ShmRatio = shape.ShmRatio
 			changed = true
 		}
-		if res.GPUModel != shape.GPUModel {
-			res.GPUModel = shape.GPUModel
-			changed = true
+		if shape.Accelerator != nil {
+			if !reflect.DeepEqual(res.Accelerator, shape.Accelerator) {
+				res.Accelerator = shape.Accelerator.DeepCopy()
+				changed = true
+			}
+		} else {
+			if res.GPUs != shape.GPUs {
+				res.GPUs = shape.GPUs
+				changed = true
+			}
+			if res.GPUModel != shape.GPUModel {
+				res.GPUModel = shape.GPUModel
+				changed = true
+			}
 		}
-		if shape.RDMA && res.RDMAHCA == 0 {
+		if shape.NetworkDevice != nil {
+			if !reflect.DeepEqual(res.NetworkDevice, shape.NetworkDevice) {
+				res.NetworkDevice = shape.NetworkDevice.DeepCopy()
+				changed = true
+			}
+		} else if shape.RDMA && res.RDMAHCA == 0 {
 			res.RDMAHCA = max(shape.RDMAHCA, 1)
 			changed = true
 		}
@@ -393,14 +451,25 @@ func tolerationsEqual(a, b []corev1.Toleration) bool {
 	return true
 }
 
-// SchedulingSelector merges the explicit scheduling selector with the GPU
-// model implied by the worker resources. Explicit entries win on conflict.
+// SchedulingSelector merges the explicit scheduling selector with the accelerator
+// product label implied by the worker resources. Explicit entries win on conflict.
 func SchedulingSelector(svc *v1.InferenceService, res v1.WorkerResources) map[string]string {
 	var out map[string]string
 	if len(svc.Spec.Scheduling.NodeSelector) > 0 {
 		out = maps.Clone(svc.Spec.Scheduling.NodeSelector)
 	}
-	if looksLikeGPUProductLabel(res.GPUModel) {
+	if res.Accelerator != nil {
+		key := strings.TrimSpace(res.Accelerator.ProductLabelKey)
+		val := strings.TrimSpace(res.Accelerator.ProductLabelValue)
+		if key != "" && val != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			if _, explicit := out[key]; !explicit {
+				out[key] = val
+			}
+		}
+	} else if looksLikeGPUProductLabel(res.GPUModel) {
 		if out == nil {
 			out = map[string]string{}
 		}

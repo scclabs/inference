@@ -16,26 +16,8 @@ resources:
   domain: scclabs.dev
   group: infer
   kind: InferenceService
-  path: github.com/scclabs/infersvc/api/v1alpha1
-  version: v1alpha1
-- api:
-    crdVersion: v1
-    namespaced: true
-  controller: true
-  domain: scclabs.dev
-  group: infer
-  kind: LoRABinding
-  path: github.com/scclabs/infersvc/api/v1alpha1
-  version: v1alpha1
-- api:
-    crdVersion: v1
-    namespaced: true
-  controller: true
-  domain: scclabs.dev
-  group: infer
-  kind: RolloutChannel
-  path: github.com/scclabs/infersvc/api/v1alpha1
-  version: v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha2
+  version: v1alpha2
 - api:
     crdVersion: v1
     namespaced: true
@@ -43,6 +25,15 @@ resources:
   domain: scclabs.dev
   group: infer
   kind: ModelRoute
-  path: github.com/scclabs/infersvc/api/v1alpha1
-  version: v1alpha1
+  path: github.com/scclabs/infersvc/api/v1alpha2
+  version: v1alpha2
+- api:
+    crdVersion: v1
+    namespaced: false
+  controller: false
+  domain: scclabs.dev
+  group: infer
+  kind: ClusterInferenceFlavor
+  path: github.com/scclabs/infersvc/api/v1alpha2
+  version: v1alpha2
 version: "3"

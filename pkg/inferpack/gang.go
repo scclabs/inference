@@ -25,7 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
@@ -113,11 +113,13 @@ func EffectiveGangMinResources(svc *v1.InferenceService) corev1.ResourceList {
 		corev1.ResourceCPU:    *resource.NewMilliQuantity(cpuQty.MilliValue()*minMember, resource.DecimalSI),
 		corev1.ResourceMemory: *resource.NewQuantity(memQty.Value()*minMember, resource.BinarySI),
 	}
-	if res.GPUs > 0 {
-		out[gpuResourceKey] = *resource.NewQuantity(int64(res.GPUs)*minMember, resource.DecimalSI)
+	acc := ResolveAccelerator(res)
+	if acc.Count > 0 && acc.ResourceClaimTemplateName == "" {
+		out[acc.ResourceName] = *resource.NewQuantity(int64(acc.Count)*minMember, resource.DecimalSI)
 	}
-	if res.RDMAHCA > 0 {
-		out[rdmaResourceKey] = *resource.NewQuantity(int64(res.RDMAHCA)*minMember, resource.DecimalSI)
+	netDev := ResolveNetworkDevice(res, false, "")
+	if netDev.Enabled {
+		out[netDev.ResourceName] = *resource.NewQuantity(int64(netDev.Count)*minMember, resource.DecimalSI)
 	}
 	return out
 }

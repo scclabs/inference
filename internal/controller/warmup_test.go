@@ -12,7 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 )
 
@@ -53,9 +53,8 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: warmSvcName, Namespace: warmNS},
 			Spec: v1.InferenceServiceSpec{
-				ModelRef: v1.ModelRef{Name: warmArtifact},
-				PoolMode: v1.PoolModeDedicatedTenant,
-				Engine:   v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: warmArtifact}},
+				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
 					Replicas:           2,
@@ -119,9 +118,8 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: liveSvcName, Namespace: warmNS},
 			Spec: v1.InferenceServiceSpec{
-				ModelRef: v1.ModelRef{Name: liveArtifact},
-				PoolMode: v1.PoolModeDedicatedTenant,
-				Engine:   v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: liveArtifact}},
+				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
 					Replicas:           2,

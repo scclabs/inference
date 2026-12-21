@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // Only Pod events that reflect workload health, fault isolation, or disruption reach the queue.
@@ -50,7 +50,7 @@ var _ = Describe("Pod watch filtering", func() {
 		p := workloadPodPredicate(nil)
 
 		It("admits workload-role Pods on create and delete", func() {
-			for _, role := range []string{"serving", "canary", "prefill", "decode", "pd-router"} {
+			for _, role := range []string{"serving", "prefill", "decode", "pd-router"} {
 				pod := podWith("svc", role, corev1.PodPending)
 				Expect(p.Create(event.CreateEvent{Object: pod})).To(BeTrue(), "create %s", role)
 				Expect(p.Delete(event.DeleteEvent{Object: pod})).To(BeTrue(), "delete %s", role)
@@ -118,7 +118,7 @@ var _ = Describe("Pod watch filtering", func() {
 				return cache.ByObject{}, false
 			}
 
-			for _, key := range []client.Object{&corev1.Pod{}, &appsv1.Deployment{}, &corev1.Service{}, &corev1.ConfigMap{}} {
+			for _, key := range []client.Object{&corev1.Pod{}, &appsv1.Deployment{}, &corev1.Service{}} {
 				matched, found := findByType(key)
 				Expect(found).To(BeTrue(), "expected ByObject entry for %T", key)
 				Expect(matched.Label).NotTo(BeNil())
@@ -146,11 +146,11 @@ var _ = Describe("Pod watch filtering", func() {
 			opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 			for obj := range opts.ByObject {
 				switch obj.(type) {
-				case *v1.InferenceService, *v1.LoRABinding, *v1.ModelRoute, *v1.RolloutChannel:
+				case *v1.InferenceService, *v1.ModelRoute:
 					Fail("CRD objects must not be filtered by label selector in default CacheOptions")
 				}
 			}
-			Expect(opts.ByObject).To(HaveLen(8), "Pod, Deployment, Service, ConfigMap, PDB, NetworkPolicy, EndpointSlice, and stripped Node are configured")
+			Expect(opts.ByObject).To(HaveLen(6), "Pod, Deployment, Service, PDB, NetworkPolicy, and stripped Node are configured")
 		})
 	})
 })

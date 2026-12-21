@@ -3,4 +3,4 @@ infersvc {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace
 Check the operator deployment and inference resources:
 
   kubectl -n {{ .Release.Namespace }} get deployment {{ include "infersvc.fullname" . }}
-  kubectl get inferenceservices.infer.scclabs.dev,lorabindings.infer.scclabs.dev,rolloutchannels.infer.scclabs.dev,modelroutes.infer.scclabs.dev -A
+  kubectl get inferenceservices.infer.scclabs.dev,modelroutes.infer.scclabs.dev,clusterinferenceflavors.infer.scclabs.dev -A

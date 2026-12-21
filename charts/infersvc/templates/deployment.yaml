@@ -85,20 +85,6 @@ spec:
             {{- if .Values.prometheusAddress }}
             - --prometheus-address={{ .Values.prometheusAddress }}
             {{- end }}
-            {{- if .Values.rolloutHTTPControl }}
-            - --enable-rollout-http-control=true
-            {{- end }}
-            - --rollout-max-concurrency={{ .Values.rollout.maxConcurrency | default 32 }}
-            - --default-traintask-group={{ .Values.rollout.defaultTrainTaskGroup | default "trainjob.scclabs.dev" }}
-            - --default-traintask-kind={{ .Values.rollout.defaultTrainTaskKind | default "TrainTask" }}
-            {{- if .Values.rollout.tlsSecretName }}
-            - --rollout-tls-ca-file=/etc/infersvc/rollout-tls/ca.crt
-            - --rollout-client-cert-file=/etc/infersvc/rollout-tls/tls.crt
-            - --rollout-client-key-file=/etc/infersvc/rollout-tls/tls.key
-            {{- end }}
-            {{- if .Values.rollout.bearerTokenSecretName }}
-            - --rollout-bearer-token-file=/etc/infersvc/rollout-token/token
-            {{- end }}
             {{- if .Values.webhook.enabled }}
             - --enable-webhooks=true
             {{- end }}
@@ -113,6 +99,9 @@ spec:
             {{- end }}
             {{- if .defaultSectionName }}
             - --default-gateway-section-name={{ .defaultSectionName }}
+            {{- end }}
+            {{- if .defaultModelHeader }}
+            - --default-model-header={{ .defaultModelHeader }}
             {{- end }}
             {{- end }}
             {{- if $useStatefulSet }}
@@ -135,6 +124,15 @@ spec:
             {{- if .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
             - --unhealthy-node-taints={{ join "," .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
             {{- end }}
+            {{- with .Values.features.activityProbe }}
+            - --enable-prometheus-activity-probe={{ .prometheusEnabled }}
+            {{- if .promQL }}
+            - --activity-probe-promql={{ .promQL }}
+            {{- end }}
+            {{- if .window }}
+            - --activity-probe-window={{ .window }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.propagateLabelPrefixes }}
             - --propagate-label-prefixes={{ join "," .Values.propagateLabelPrefixes }}
             {{- end }}
@@ -150,11 +148,17 @@ spec:
             {{- if .Values.defaultRDMAMode }}
             - --default-rdma-mode={{ .Values.defaultRDMAMode }}
             {{- end }}
+            {{- if .Values.defaultStorageInitializerImage }}
+            - --default-storage-initializer-image={{ .Values.defaultStorageInitializerImage }}
+            {{- end }}
             {{- if .Values.security.allowedFetcherImagePrefixes }}
             - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
             {{- end }}
             {{- if .Values.security.allowedEPPImagePrefixes }}
             - --allowed-epp-image-prefixes={{ join "," .Values.security.allowedEPPImagePrefixes }}
+            {{- end }}
+            {{- if .Values.security.allowedSidecarImagePrefixes }}
+            - --allowed-sidecar-image-prefixes={{ join "," .Values.security.allowedSidecarImagePrefixes }}
             {{- end }}
             {{- if .Values.security.allowedPrometheusHosts }}
             - --allowed-prometheus-hosts={{ join "," .Values.security.allowedPrometheusHosts }}
@@ -204,44 +208,18 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- if or .Values.webhook.enabled .Values.rollout.tlsSecretName .Values.rollout.bearerTokenSecretName }}
+          {{- if .Values.webhook.enabled }}
           volumeMounts:
-            {{- if .Values.webhook.enabled }}
             - name: webhook-certs
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
-            {{- end }}
-            {{- if .Values.rollout.tlsSecretName }}
-            - name: rollout-tls
-              mountPath: /etc/infersvc/rollout-tls
-              readOnly: true
-            {{- end }}
-            {{- if .Values.rollout.bearerTokenSecretName }}
-            - name: rollout-token
-              mountPath: /etc/infersvc/rollout-token
-              readOnly: true
-            {{- end }}
           {{- end }}
-      {{- if or .Values.webhook.enabled .Values.rollout.tlsSecretName .Values.rollout.bearerTokenSecretName }}
+      {{- if .Values.webhook.enabled }}
       volumes:
-        {{- if .Values.webhook.enabled }}
         - name: webhook-certs
           secret:
             secretName: {{ include "infersvc.fullname" . }}-webhook-server-cert
             defaultMode: 420
-        {{- end }}
-        {{- if .Values.rollout.tlsSecretName }}
-        - name: rollout-tls
-          secret:
-            secretName: {{ .Values.rollout.tlsSecretName }}
-            defaultMode: 256
-        {{- end }}
-        {{- if .Values.rollout.bearerTokenSecretName }}
-        - name: rollout-token
-          secret:
-            secretName: {{ .Values.rollout.bearerTokenSecretName }}
-            defaultMode: 256
-        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

@@ -22,7 +22,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -37,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -62,7 +61,7 @@ type CacheConfig struct {
 }
 
 // CacheOptions restricts the manager's informers to operator-managed workload
-// objects (Pods, Deployments, Services, ConfigMaps, PDBs, NetworkPolicies, Nodes)
+// objects (Pods, Deployments, Services, PDBs, NetworkPolicies, Nodes)
 // and strips ManagedFields, last-applied-configuration annotations, and heavy
 // unused Pod/Deployment/Node fields to minimize cluster-scale RSS.
 func CacheOptions(cfg CacheConfig) cache.Options {
@@ -80,20 +79,12 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 			Label:     managedSelector,
 			Transform: stripCacheMetadata,
 		},
-		&corev1.ConfigMap{}: {
-			Label:     managedSelector,
-			Transform: stripCacheMetadata,
-		},
 		&policyv1.PodDisruptionBudget{}: {
 			Label:     managedSelector,
 			Transform: stripCacheMetadata,
 		},
 		&networkingv1.NetworkPolicy{}: {
 			Label:     managedSelector,
-			Transform: stripCacheMetadata,
-		},
-		&discoveryv1.EndpointSlice{}: {
-			Label:     serviceEndpointSliceSelector(),
 			Transform: stripCacheMetadata,
 		},
 	}
@@ -107,9 +98,7 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 		if err == nil {
 			shardSel := labels.NewSelector().Add(*req)
 			byObject[&v1.InferenceService{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
-			byObject[&v1.LoRABinding{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
 			byObject[&v1.ModelRoute{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
-			byObject[&v1.RolloutChannel{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
 		}
 	}
 
@@ -209,14 +198,6 @@ func managedPodSelector() labels.Selector {
 	requirement, err := labels.NewRequirement(v1.LabelManagedBy, selection.Equals, []string{v1.ManagedBy})
 	if err != nil {
 		panic("build managed Pod selector: " + err.Error())
-	}
-	return labels.NewSelector().Add(*requirement)
-}
-
-func serviceEndpointSliceSelector() labels.Selector {
-	requirement, err := labels.NewRequirement(v1.LabelService, selection.Exists, nil)
-	if err != nil {
-		panic("build EndpointSlice selector: " + err.Error())
 	}
 	return labels.NewSelector().Add(*requirement)
 }

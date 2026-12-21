@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // indexedCacheClient mirrors controller-runtime CacheReader.List by serving
@@ -72,12 +72,6 @@ func (ic *indexedCacheClient) List(ctx context.Context, list client.ObjectList, 
 					return err
 				}
 				switch typed := list.(type) {
-				case *v1.LoRABindingList:
-					typed.Items = make([]v1.LoRABinding, 0, len(items))
-					for _, it := range items {
-						typed.Items = append(typed.Items, *it.(*v1.LoRABinding))
-					}
-					return nil
 				case *v1.InferenceServiceList:
 					typed.Items = make([]v1.InferenceService, 0, len(items))
 					for _, it := range items {
@@ -98,37 +92,6 @@ func benchScheme() *runtime.Scheme {
 	return s
 }
 
-func makeBenchLoRABindings(n int) ([]client.Object, *v1.InferenceService) {
-	objs := make([]client.Object, 0, n+1)
-	baseSvc := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "target-base", Namespace: "ns-0"},
-		Spec: v1.InferenceServiceSpec{
-			PoolMode:  v1.PoolModeSharedMultiLoRA,
-			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
-			MultiLoRA: &v1.MultiLoRASpec{Enabled: true, MaxLoRARank: 64},
-		},
-	}
-	objs = append(objs, baseSvc)
-	for i := range n {
-		ns := fmt.Sprintf("ns-%d", i%100)
-		targetName := fmt.Sprintf("base-%d", i%100)
-		if i < 4 {
-			ns = "ns-0"
-			targetName = "target-base"
-		}
-		objs = append(objs, &v1.LoRABinding{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("lora-%d", i), Namespace: ns},
-			Spec: v1.LoRABindingSpec{
-				ExposedModelName:     fmt.Sprintf("model-%d", i),
-				AdapterArtifactRef:   v1.ObjectRef{Name: "art"},
-				TargetBaseServiceRef: v1.ObjectRef{Name: targetName, Namespace: ns},
-			},
-			Status: v1.LoRABindingStatus{Phase: v1.LoRAPhaseActive},
-		})
-	}
-	return objs, baseSvc
-}
-
 func makeBenchInferenceServices(n int) []client.Object {
 	objs := make([]client.Object, n)
 	for i := range n {
@@ -142,78 +105,12 @@ func makeBenchInferenceServices(n int) []client.Object {
 				Namespace: fmt.Sprintf("ns-%d", i%50),
 			},
 			Spec: v1.InferenceServiceSpec{
-				InstanceTypeRef: flavor,
-				Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+				FlavorRef: &v1.TypedObjectRef{Name: flavor},
+				Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 			},
 		}
 	}
 	return objs
-}
-
-func BenchmarkCountActiveLoRAs_100(b *testing.B) {
-	benchmarkCountActiveLoRAs(b, 100)
-}
-
-func BenchmarkCountActiveLoRAs_10000(b *testing.B) {
-	benchmarkCountActiveLoRAs(b, 10000)
-}
-
-func benchmarkCountActiveLoRAs(b *testing.B, n int) {
-	s := benchScheme()
-	objs, baseSvc := makeBenchLoRABindings(n)
-	fc := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(objs...).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
-		Build()
-	c := newIndexedCacheClient(fc, loRABindingBaseIndex, objs[1:], indexLoRABindingBase)
-	r := &InferenceServiceReconciler{Client: c, Scheme: s}
-	ctx := context.Background()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		cnt, err := r.countActiveLoRAs(ctx, baseSvc)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if cnt == 0 {
-			b.Fatal("expected active LoRAs")
-		}
-	}
-}
-
-func BenchmarkSyncLoRAConfigMap_100(b *testing.B) {
-	benchmarkSyncLoRAConfigMap(b, 100)
-}
-
-func BenchmarkSyncLoRAConfigMap_10000(b *testing.B) {
-	benchmarkSyncLoRAConfigMap(b, 10000)
-}
-
-func benchmarkSyncLoRAConfigMap(b *testing.B, n int) {
-	s := benchScheme()
-	objs, baseSvc := makeBenchLoRABindings(n)
-	fc := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(objs...).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
-		Build()
-	c := newIndexedCacheClient(fc, loRABindingBaseIndex, objs[1:], indexLoRABindingBase)
-	r := &LoRABindingReconciler{Client: c, Scheme: s}
-	ctx := context.Background()
-	// Warm once so steady-state sync is measured.
-	if err := r.syncLoRAConfigMap(ctx, baseSvc, nil); err != nil {
-		b.Fatal(err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if err := r.syncLoRAConfigMap(ctx, baseSvc, nil); err != nil {
-			b.Fatal(err)
-		}
-	}
 }
 
 func BenchmarkServicesForInstanceType_100(b *testing.B) {
@@ -230,9 +127,9 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 	fc := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(objs...).
-		WithIndex(&v1.InferenceService{}, instanceTypeIndex, indexInferenceServiceInstanceType).
+		WithIndex(&v1.InferenceService{}, flavorRefIndex, indexInferenceServiceFlavor).
 		Build()
-	c := newIndexedCacheClient(fc, instanceTypeIndex, objs, indexInferenceServiceInstanceType)
+	c := newIndexedCacheClient(fc, flavorRefIndex, objs, indexInferenceServiceFlavor)
 	r := &InferenceServiceReconciler{Client: c, Scheme: s}
 	ctx := context.Background()
 	flavor := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "flavor-target"}}
@@ -240,7 +137,7 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := r.servicesForInstanceType(ctx, flavor)
+		reqs := r.servicesForFlavor(ctx, flavor)
 		if len(reqs) != 5 {
 			b.Fatalf("got %d requests, want 5", len(reqs))
 		}

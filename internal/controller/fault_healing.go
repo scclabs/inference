@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -45,7 +45,6 @@ var defaultUnhealthyNodeConditions = []string{
 // DefaultUnhealthyNodeTaints lists node taint key[=value] pairs recognized as fatal hardware faults.
 var DefaultUnhealthyNodeTaints = []string{
 	"nvidia.com/gpu=unhealthy",
-	"nodehealth.scclabs.dev/unhealthy",
 	"node.kubernetes.io/out-of-service",
 }
 
@@ -122,7 +121,7 @@ func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
 	}
 	healCfg := hardwareHealingConfig(svc)
 	healingEnabled := healCfg != nil && healCfg.Enabled
-	checkSpot := svc.Spec.BillingMode == v1.BillingModeSpot
+	checkSpot := svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible
 	if !healingEnabled && !checkSpot {
 		return 0, false, "", nil
 	}
@@ -177,7 +176,7 @@ func (r *InferenceServiceReconciler) inspectHostNodesFast(
 	}
 	healCfg := hardwareHealingConfig(svc)
 	healingEnabled := healCfg != nil && healCfg.Enabled
-	checkSpot := svc.Spec.BillingMode == v1.BillingModeSpot
+	checkSpot := svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible
 	if !healingEnabled && !checkSpot {
 		return false, false, nil
 	}

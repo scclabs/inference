@@ -26,7 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestF1PDBAndGracefulShutdown(t *testing.T) {
@@ -139,8 +139,8 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 		t.Fatalf("expected ScaledObject")
 	}
 	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
-	if len(triggers) != 2 {
-		t.Fatalf("triggers = %d, want 2", len(triggers))
+	if len(triggers) != 3 {
+		t.Fatalf("triggers = %d, want 3 (2 prometheus + 1 native cron)", len(triggers))
 	}
 	t0 := triggers[0].(map[string]any)["metadata"].(map[string]any)
 	if t0["serverAddress"] != "http://vmselect.mon.svc:8481/select/0/prometheus" {
@@ -150,10 +150,11 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 	if !strings.Contains(t1["query"].(string), "sglang:token_usage") {
 		t.Errorf("sglang kv query = %v", t1["query"])
 	}
-
-	d, ok := NextCronTransition(svc.Spec.Autoscaling, now)
-	if !ok || d != 45*time.Minute {
-		t.Errorf("NextCronTransition = (%v, %v), want (45m, true)", d, ok)
+	t2 := triggers[2].(map[string]any)
+	t2Meta := t2["metadata"].(map[string]any)
+	if t2["type"] != "cron" || t2Meta["timezone"] != "UTC" ||
+		t2Meta["start"] != "0 9 * * *" || t2Meta["end"] != "0 18 * * *" {
+		t.Errorf("unexpected native cron trigger: %+v", t2)
 	}
 }
 
@@ -165,11 +166,7 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 			Hostnames:                    []string{"api.example.com"},
 			RequestTimeoutSeconds:        600,
 			BackendRequestTimeoutSeconds: 300,
-			CORS: &v1.RouteCORSSpec{
-				AllowOrigins:  []string{"*"},
-				AllowMethods:  []string{"POST", "OPTIONS"},
-				MaxAgeSeconds: 3600,
-			},
+			RouteAnnotations:             map[string]string{"gateway.example.com/cors": "managed"},
 			Backends: []v1.RouteBackend{
 				{ServiceRef: v1.ObjectRef{Name: "qwen-svc"}, Weight: 90},
 				{ServiceRef: v1.ObjectRef{Name: "qwen-svc-canary"}, BackendKind: v1.RouteBackendService, Weight: 10},
@@ -179,7 +176,7 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 	if err := ValidateModelRoute(route); err != nil {
 		t.Fatalf("ValidateModelRoute unexpected error: %v", err)
 	}
-	hr := RenderHTTPRoute(route, HTTPRouteOptions{})
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{DefaultGatewayName: "test-gateway"})
 	hosts, _, _ := unstructured.NestedStringSlice(hr.Object, "spec", "hostnames")
 	if !slices.Equal(hosts, []string{"api.example.com"}) {
 		t.Errorf("hostnames = %v", hosts)
@@ -207,17 +204,6 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 	obj := RenderInferenceObjective(svc)
 	if obj == nil || obj.GetKind() != "InferenceObjective" || obj.GetName() != "iobj-"+svc.Name {
 		t.Fatalf("unexpected InferenceObjective: %+v", obj)
-	}
-}
-
-func TestF8CanaryService(t *testing.T) {
-	svc := baseService()
-	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 20}
-	svc.Status.CanaryReadyReplicas = 1
-
-	canarySvc := RenderCanaryService(svc)
-	if canarySvc == nil || canarySvc.Name != svc.Name+"-canary" {
-		t.Fatalf("unexpected canary service: %+v", canarySvc)
 	}
 }
 
@@ -301,11 +287,11 @@ func TestF11SGLangMultiNodeAndDisaggregatedAutoscaling(t *testing.T) {
 
 func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	svc := baseService()
-	svc.Spec.ModelRef = v1.ModelRef{
+	svc.Spec.ModelSource = v1.ModelSource{
 		StorageURI:           "s3://models-bucket/qwen3-32b",
 		CredentialsSecretRef: "s3-creds",
 	}
-	svc.Spec.BillingMode = v1.BillingModeSpot
+	svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyPreemptible
 
 	if err := ValidateInferenceService(svc); err != nil {
 		t.Fatalf("ValidateInferenceService unexpected error: %v", err)
@@ -329,7 +315,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	}
 	hasSpotTol := false
 	for _, tol := range podSpec.Tolerations {
-		if tol.Key == "scclabs.dev/spot" {
+		if tol.Key == DefaultSpotTolerationKey {
 			hasSpotTol = true
 		}
 	}
@@ -345,7 +331,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 
 	// Reject unsafe storageUri.
 	bad := baseService()
-	bad.Spec.ModelRef.StorageURI = "s3://bucket/a;rm -rf /"
+	bad.Spec.ModelSource.StorageURI = "s3://bucket/a;rm -rf /"
 	if err := ValidateInferenceService(bad); err == nil {
 		t.Errorf("expected validation error for shell characters in storageUri")
 	}

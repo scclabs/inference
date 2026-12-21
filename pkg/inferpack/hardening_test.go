@@ -18,7 +18,6 @@ package inferpack
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,11 +25,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
-	t.Run("SEC-01 blocks tenant HostNetwork without instanceTypeRef", func(t *testing.T) {
+	t.Run("SEC-01 blocks tenant HostNetwork without flavorRef", func(t *testing.T) {
 		svc := baseService()
 		svc.Spec.Topology.ResourcesPerWorker.RDMAHCA = 1
 		svc.Spec.Topology.ResourcesPerWorker.RDMAMode = v1.RDMAModeHostNetwork
@@ -38,10 +37,10 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 		if err := ValidateInferenceServiceWithPolicy(svc, policy); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to reject direct tenant HostNetwork")
 		}
-		// Cluster-scoped instanceTypeRef is admin-curated and permitted.
-		svc.Spec.InstanceTypeRef = "h800-8x-rdma"
+		// Cluster-scoped flavorRef is admin-curated and permitted.
+		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "h800-8x-rdma"}
 		if err := ValidateInferenceServiceWithPolicy(svc, policy); err != nil {
-			t.Fatalf("expected instanceTypeRef service to pass HostNetwork policy, got: %v", err)
+			t.Fatalf("expected flavorRef service to pass HostNetwork policy, got: %v", err)
 		}
 	})
 
@@ -69,11 +68,11 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 
 	t.Run("SEC-03 blocks SSRF in http(s) storageUri", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.ModelRef.StorageURI = "http://169.254.169.254/latest/meta-data/iam"
+		svc.Spec.ModelSource.StorageURI = "http://169.254.169.254/latest/meta-data/iam"
 		if err := ValidateInferenceService(svc); err == nil {
 			t.Fatal("expected metadata HTTP storageUri to be rejected")
 		}
-		svc.Spec.ModelRef.StorageURI = "https://models.example.com/qwen3.tar.gz"
+		svc.Spec.ModelSource.StorageURI = "https://models.example.com/qwen3.tar.gz"
 		if err := ValidateInferenceService(svc); err != nil {
 			t.Fatalf("valid https storageUri rejected: %v", err)
 		}
@@ -108,57 +107,22 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 		}
 	})
 
-	t.Run("BUG-10 rejects cross-namespace modelRef.namespace with direct pvcName", func(t *testing.T) {
+	t.Run("BUG-10 rejects empty pvc.claimName", func(t *testing.T) {
 		svc := baseService()
 		svc.Namespace = "team-a"
-		svc.Spec.ModelRef = v1.ModelRef{Namespace: "team-b", PVCName: "models-pvc"}
+		svc.Spec.ModelSource = v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: ""}}
 		if err := ValidateInferenceService(svc); err == nil {
-			t.Fatal("expected cross-namespace pvcName to be rejected")
+			t.Fatal("expected empty pvc.claimName to be rejected")
 		}
 	})
 }
 
-func TestCanaryOverridesProduceDistinctImageAndRevision(t *testing.T) {
-	svc := baseService()
-	svc.Spec.Topology.Replicas = 4
-	svc.Spec.Rollout = &v1.RolloutSpec{
-		Strategy:     v1.RolloutCanary,
-		CanaryWeight: 25,
-		CanaryEngineOverrides: &v1.CanaryEngineOverrides{
-			Image:             "vllm/vllm-openai:v0.9.9-canary",
-			CheckpointSubPath: "step-9999",
-			ExtraArgs:         []string{"--enable-chunked-prefill"},
-		},
-	}
-	deps := RenderDeployments(svc, ModelMountSpec{PVCName: "pvc", SubPath: "run-1"}, RenderOptions{})
-	if len(deps) != 2 {
-		t.Fatalf("expected 2 deployments (primary + canary), got %d", len(deps))
-	}
-	primary, canary := deps[0], deps[1]
-	if primary.Spec.Template.Spec.Containers[0].Image == canary.Spec.Template.Spec.Containers[0].Image {
-		t.Fatalf("canary image %q must differ from primary %q",
-			canary.Spec.Template.Spec.Containers[0].Image, primary.Spec.Template.Spec.Containers[0].Image)
-	}
-	if CanaryRevisionHash(svc) == RevisionHash(svc)+"-canary" {
-		t.Fatalf("expected CanaryRevisionHash to incorporate overrides")
-	}
-	foundSubPath := false
-	for _, vm := range canary.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if vm.Name == DefaultModelVolumeName && vm.SubPath == "run-1/step-9999" {
-			foundSubPath = true
-		}
-	}
-	if !foundSubPath {
-		t.Fatalf("expected canary model mount subPath=run-1/step-9999, got %+v", canary.Spec.Template.Spec.Containers[0].VolumeMounts)
-	}
-}
-
-func TestModelRouteDynamicPortsZeroLeakFallbackAndVisibility(t *testing.T) {
+func TestModelRouteDynamicPortsZeroLeakFallbackAndAnnotations(t *testing.T) {
 	route := &v1.ModelRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "custom-port-route", Namespace: "ai"},
 		Spec: v1.ModelRouteSpec{
-			ModelName:  "Qwen/Custom",
-			Visibility: v1.RouteVisibilityTenantPrivate,
+			ModelNames:       []string{"Qwen/Custom"},
+			RouteAnnotations: map[string]string{"gateway.example.com/scope": "private"},
 			Backends: []v1.RouteBackend{
 				{ServiceRef: v1.ObjectRef{Name: "svc-a"}, BackendKind: v1.RouteBackendService, Weight: 100},
 			},
@@ -167,12 +131,13 @@ func TestModelRouteDynamicPortsZeroLeakFallbackAndVisibility(t *testing.T) {
 		},
 	}
 	hr := RenderHTTPRoute(route, HTTPRouteOptions{
-		FailoverActive: false,
-		BackendPorts:   map[string]int32{"ai/svc-a": 8080},
-		FallbackPort:   9000,
+		FailoverActive:     false,
+		BackendPorts:       map[string]int32{"ai/svc-a": 8080},
+		FallbackPort:       9000,
+		DefaultGatewayName: "test-gateway",
 	})
-	if hr.GetAnnotations()[v1.AnnotationVisibility] != string(v1.RouteVisibilityTenantPrivate) {
-		t.Fatalf("expected visibility annotation, got %v", hr.GetAnnotations())
+	if hr.GetAnnotations()["gateway.example.com/scope"] != "private" {
+		t.Fatalf("expected route annotation, got %v", hr.GetAnnotations())
 	}
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
@@ -226,30 +191,6 @@ func TestCompileDeterminismAndNoInputMutation(t *testing.T) {
 	after, _ := json.Marshal(svc)
 	if string(before) != string(after) {
 		t.Fatal("Compile mutated input InferenceService")
-	}
-}
-
-func TestValidateLoRABindingNativeAdapterSource(t *testing.T) {
-	b := &v1.LoRABinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "pvc-lora", Namespace: "team-a"},
-		Spec: v1.LoRABindingSpec{
-			ExposedModelName: "team-a/lora-v1",
-			AdapterSource:    &v1.LoRAAdapterSource{PVCName: "lora-pvc", SubPath: "v1"},
-			TargetBaseServiceRef: v1.ObjectRef{
-				Name: "base-svc",
-			},
-		},
-	}
-	if err := ValidateLoRABinding(b); err != nil {
-		t.Fatalf("native PVC LoRABinding should validate: %v", err)
-	}
-	b.Spec.AdapterSource.SubPath = "../escape"
-	if err := ValidateLoRABinding(b); err == nil {
-		t.Fatal("expected path traversal in adapterSource.subPath to be rejected")
-	}
-	b.Spec.AdapterSource = nil
-	if err := ValidateLoRABinding(b); err == nil {
-		t.Fatal("expected LoRABinding with neither adapterArtifactRef nor adapterSource to be rejected")
 	}
 }
 
@@ -337,14 +278,6 @@ func FuzzSecurityAndRouteValidators(f *testing.F) {
 			Spec: v1.ModelRouteSpec{
 				ModelName: modelName,
 				Backends:  []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Name: "svc"}, Weight: weight}},
-			},
-		})
-		_ = ValidateLoRABinding(&v1.LoRABinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "l", Namespace: ns},
-			Spec: v1.LoRABindingSpec{
-				ExposedModelName:     modelName,
-				AdapterSource:        &v1.LoRAAdapterSource{StorageURI: rawURL, SubPath: strings.TrimSpace(query)},
-				TargetBaseServiceRef: v1.ObjectRef{Name: "base"},
 			},
 		})
 	})

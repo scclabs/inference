@@ -1,48 +1,87 @@
 # CRD 参考
 
-API 组为 `infer.scclabs.dev/v1alpha1`。完整样例清单位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
+API 组为 `infer.scclabs.dev/v1alpha2`，包含 **3 个 CRD**：`ClusterInferenceFlavor`（Cluster 级只读硬件规格）、`InferenceService`（Namespace 级推理池）与 `ModelRoute`（Namespace 级 1:N 多池路由）。完整样例位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
+
+## ClusterInferenceFlavor
+
+集群管理员维护的只读算力/加速器/高速网络模板（简称 `cif`），由 `InferenceService.spec.flavorRef` 在内存中只读展开：
+
+```yaml
+apiVersion: infer.scclabs.dev/v1alpha2
+kind: ClusterInferenceFlavor
+metadata:
+  name: gpu-l20-1x
+spec:
+  cpu: "16"
+  memory: 64Gi
+  shmRatio: "0.5"
+  accelerator:
+    resourceName: nvidia.com/gpu          # 支持 amd.com/gpu、resourceClaimTemplateName (DRA) 等
+    count: 1
+    productLabelKey: nvidia.com/gpu.product
+    productLabelValue: NVIDIA-L20
+  networkDevice:
+    resourceName: rdma/hca                # 可选：如 vpc.amazonaws.com/efa
+    count: 0
+    mode: IB                              # IB | Multus | HostNetwork
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+```
 
 ## InferenceService
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
-  name: qwen3-32b-shared-base
-  namespace: infer-shared
+  name: qwen3-8b
+  namespace: default
 spec:
-  displayName: "Qwen3-32B 共享基座推理池"
   desiredState: Running                  # Running | Stopped
-  poolMode: SharedMultiLoRA              # DedicatedTenant | PublicMaaS | SharedMultiLoRA | RLRollout
-  billingMode: OnDemand                  # OnDemand | Spot
   queueName: ondemand                    # 可选：Kueue LocalQueue / Volcano Queue
-  instanceTypeRef: gpu-5090-2x           # 可选：引用集群级 workspace InstanceType
-  modelRef:
-    pvcName: models-pvc
-    subPath: Qwen3-32B
-    checkpointSubPath: step-1200         # 可选：共享 PVC 训练 Checkpoint 子目录热切换
+  flavorRef:
+    name: gpu-l20-1x                     # 可选：引用 ClusterInferenceFlavor（或外部 apiGroup/kind）
+  modelSource:
+    ociImage: ghcr.io/models/qwen3-8b:fp8  # 支持 ociImage / pvc / storageUri / externalRef
+    ociImagePullPolicy: IfNotPresent
   engine:
-    type: vllm                           # vllm | sglang | triton | custom
-    image: vllm/vllm-openai:latest
-    servingPort: 8000                    # 可选：自定义推理端口，默认 8000
+    type: vllm                           # vllm | vllm-mp | sglang | triton | custom（可扩展注册）
+    image: vllm/vllm-openai:v0.9.2
+    servingPort: 8000
     maxModelLen: 32768
     gpuMemoryUtilization: "0.90"
   volumes:
     - name: compile-cache
       emptyDir: {}                       # 支持 claimName / emptyDir / configMapName / secretName / csi
       mountPath: /tmp/inductor-cache
+  sidecars:                              # 可选：如多 LoRA 动态同步 Sidecar
+    - targetRoles: [serving, decode]
+      shareModelVolume: true
+      container:
+        name: lora-syncer
+        image: ghcr.io/example/lora-syncer:v0.1.0
+  discovery:
+    headlessService: false               # true 时渲染 <name>-workers Headless Service 暴露全拓扑 GPU Worker
+  expose:                                # 可选：单池 1:1 直出 Gateway API HTTPRoute (isvc-route-<name>)
+    enabled: true
+    gatewayRef:
+      name: ai-gateway
+      namespace: gateway-system
+    modelNames: ["qwen3-8b"]
+    match:
+      pathPrefix: /v1
+      modelHeaderName: X-Gateway-Model-Name   # 设为 "-" 禁用 Header 匹配
   topology:
     mode: Auto                           # Auto | SingleNode | MultiNode | Disaggregated
     replicas: 2
-    tensorParallelSize: 2
+    tensorParallelSize: 1
     pipelineParallelSize: 1
-    resourcesPerWorker:
-      gpus: 2
-      gpuModel: NVIDIA-GeForce-RTX-5090
-      cpu: "16"
-      memory: 160Gi
-      shmRatio: "0.5"
   scheduling:
+    capacityPolicy: Guaranteed           # Guaranteed | Preemptible（抢占容忍 + Surge-before-Evict）
     gangScheduling:
       enabled: true
       provider: auto                     # auto | volcano | scheduler-plugins
@@ -56,104 +95,51 @@ spec:
       autoEvict: true
   lifecycle:
     ttlSecondsAfterReady: 7200           # 可选：就绪后定时自动关停
-    idleStopSeconds: 1800                # 可选：闲置超时自动关停
+    idleStopSeconds: 1800                # 可选：基于 ActivityProbe 的真实闲置关停
   routingAndCache:
     kvCacheRoutingMode: Heuristic        # Heuristic | PreciseEvents
     enforceTenantCacheSalt: true
     priority: 100                        # 映射至 GAIE InferenceObjective.spec.priority
-  multiLoRA:
-    enabled: true
-    maxActiveLoRAsPerReplica: 16
-    maxCPULoRAsPerReplica: 64
-    maxLoRARank: 64
   autoscaling:
     minReplicas: 1
     maxReplicas: 8
     scaleUpQueueDepthThreshold: 12
     scaleUpKVCacheThresholdPercent: 82
-    stabilizationWindowSeconds: 180
+    cronSchedules:                       # 原生编译为 KEDA type=cron Trigger
+      - name: weekday-peak
+        startHourUTC: 9
+        endHourUTC: 18
+        daysOfWeek: [1, 2, 3, 4, 5]
+        minReplicas: 4
 ```
 
 `status` 关键字段：
 - `phase`：`WarmingCache` / `Starting` / `Ready` / `Updating` / `Preempting` / `Degraded` / `Stopped` / `ScaledToZero`
 - `failureDiagnosis`、`isolatedPods`、`readySince`、`lastActiveTime`
-- `activeModelDigest`、`instanceType`、`boundModelCache`
-- `inferencePoolName`、`eppServiceEndpoint`
-- `readyReplicas`、`desiredReplicas`、`activeLoRABindings`
-- `currentRevision`、`canaryRevision`、`conditions[]`
-
-## LoRABinding
-
-将 LoRA 适配器挂载至 `SharedMultiLoRA` 基座池（支持通过 `adapterSource` 直挂 PVC/URI 零依赖运行，或开启 `ModelHub` 后通过 `adapterArtifactRef` 绑定）：
-
-```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
-kind: LoRABinding
-metadata:
-  name: acme-finance-copilot-v1
-  namespace: forge-acme
-spec:
-  exposedModelName: "acme/finance-copilot:v1.2"
-  adapterSource:                         # 独立集群推荐：无需 ModelHub
-    pvcName: lora-adapters-pvc
-    subPath: finance-v1.2
-  # adapterArtifactRef:                  # 开启 ModelHub 适配器时可选
-  #   namespace: forge-acme
-  #   name: finance-qwen3-lora-r32
-  targetBaseServiceRef:
-    namespace: infer-shared
-    name: qwen3-32b-shared-base
-```
-
-## RolloutChannel
-
-协调上游训练任务与 `poolMode: RLRollout` `InferenceService` 的逐 Pod 并发权重同步：
-
-```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
-kind: RolloutChannel
-metadata:
-  name: grpo-finance-rollout-chan
-  namespace: forge-acme
-spec:
-  trainTaskRef:
-    namespace: forge-acme
-    name: grpo-finance-run04
-  rolloutServiceRef:
-    name: qwen3-32b-rl-rollout-pool
-  targetPolicyVersion: "step-1200"
-  checkpointPath: "/checkpoints/grpo-run04/step-1200"
-  transport:
-    protocol: nccl-rdma                  # nccl-rdma | nixl-rdma
-    sleepLevel: 2                        # 1: 卸载至 CPU RAM; 2: 彻底清空权重供共卡训练复用
-    drainTimeoutSeconds: 30
-    abortInFlightOnTimeout: true
-    flushEPPAndEngineKVCache: true
-    rendezvous:
-      masterAddr: grpo-run04-master.forge-acme.svc
-      masterPort: 29500
-      worldSize: 8
-      groupName: grpo-sync-group
-```
-
-`status`：`phase`（`Idle` / `Draining` / `SyncingWeights` / `FlushingCache` / `Serving` / `Faulted`）、`activePolicyVersion`、`syncedEndpoints`、`totalSyncCount`。
+- `activeModelDigest`、`flavor`、`boundModelCache`
+- `inferencePoolName`、`eppServiceEndpoint`、`httpRouteName`
+- `readyReplicas`、`desiredReplicas`、`currentRevision`、`conditions[]`
 
 ## ModelRoute
 
-编译为 Gateway API `HTTPRoute`，支持多后端权重分流与 Spot/故障自动切流（`autoFailover`）：
+面向 1:N 多池权重灰度、多逻辑模型名汇聚与 Preemptible→Guaranteed 零泄漏自动切流（`autoFailover`）：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ModelRoute
 metadata:
   name: public-qwen3-32b
-  namespace: infer-public
+  namespace: default
 spec:
-  modelName: "Qwen/Qwen3-32B"
-  visibility: Public                     # Public | TenantPrivate
+  modelNames: ["Qwen/Qwen3-32B", "finance-lora"]
   gatewayRef:
     name: shared
     namespace: gateway-system
+  match:
+    pathPrefix: /v1
+    modelHeaderName: X-Gateway-Model-Name
+  routeAnnotations:
+    gateway.example.com/tier: production
   autoFailover: true                     # 主后端全部 Preempting/Degraded/Stopped 时自动 100% 切往 fallback
   backends:
     - serviceRef:

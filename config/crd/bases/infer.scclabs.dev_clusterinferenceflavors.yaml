@@ -1,0 +1,194 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: clusterinferenceflavors.infer.scclabs.dev
+spec:
+  group: infer.scclabs.dev
+  names:
+    kind: ClusterInferenceFlavor
+    listKind: ClusterInferenceFlavorList
+    plural: clusterinferenceflavors
+    shortNames:
+    - cif
+    singular: clusterinferenceflavor
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.cpu
+      name: CPU
+      type: string
+    - jsonPath: .spec.memory
+      name: Memory
+      type: string
+    - jsonPath: .spec.accelerator.count
+      name: Accel
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha2
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ClusterInferenceFlavor is a built-in cluster-scoped read-only compute flavor
+          referenced by InferenceService.spec.flavorRef.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ClusterInferenceFlavorSpec defines a cluster-administrator-curated compute,
+              accelerator, high-speed fabric, and placement profile expanded read-only into
+              referencing InferenceServices in memory.
+            properties:
+              accelerator:
+                description: Accelerator specifies the per-worker accelerator shape
+                  (GPU/NPU/TPU or DRA claim).
+                properties:
+                  count:
+                    description: Count sets the number of accelerators requested per
+                      worker Pod.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  productLabelKey:
+                    description: |-
+                      ProductLabelKey explicitly names the node product selector label key
+                      (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+                      inferred when omitted.
+                    type: string
+                  productLabelValue:
+                    description: ProductLabelValue sets the node product selector
+                      label value paired with ProductLabelKey.
+                    type: string
+                  resourceClaimTemplateName:
+                    description: ResourceClaimTemplateName wires a Kubernetes DRA
+                      ResourceClaimTemplate onto worker Pods.
+                    type: string
+                  resourceName:
+                    default: nvidia.com/gpu
+                    description: |-
+                      ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+                      or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+                    type: string
+                required:
+                - count
+                type: object
+              cpu:
+                description: CPU specifies the per-worker CPU request/limit quantity
+                  (e.g. "16").
+                type: string
+              memory:
+                description: Memory specifies the per-worker memory request/limit
+                  quantity (e.g. "128Gi").
+                type: string
+              networkDevice:
+                description: NetworkDevice specifies the per-worker high-speed fabric
+                  shape (IB, Multus, HostNetwork, EFA).
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: Annotations carries Multus CNI Pod annotations when
+                      Mode is Multus.
+                    type: object
+                  count:
+                    description: Count sets the number of fabric devices requested
+                      per worker Pod.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  envOverrides:
+                    additionalProperties:
+                      type: string
+                    description: EnvOverrides injects fabric-specific environment
+                      variables (replacing default NCCL_* hints).
+                    type: object
+                  mode:
+                    description: 'Mode selects how the fabric attaches to worker Pods:
+                      IB (secure default), Multus, or HostNetwork.'
+                    enum:
+                    - HostNetwork
+                    - Multus
+                    - IB
+                    type: string
+                  resourceName:
+                    default: rdma/hca
+                    description: |-
+                      ResourceName selects the extended network device resource (default "rdma/hca",
+                      or e.g. "vpc.amazonaws.com/efa").
+                    type: string
+                type: object
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: NodeSelector constrains worker Pods to matching nodes.
+                type: object
+              shmRatio:
+                description: ShmRatio sets /dev/shm size relative to Memory (default
+                  "0.5").
+                type: string
+              tolerations:
+                description: Tolerations allow worker Pods to schedule onto tainted
+                  accelerator nodes.
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources: {}

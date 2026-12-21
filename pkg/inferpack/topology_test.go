@@ -26,7 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // multiNodeService returns a MultiNode service whose PodSpec exercises every field
@@ -115,7 +115,7 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 			// env from spec, tenant cache salt and the KV transfer backend.
 			for name, want := range map[string]string{
 				"HF_HOME":                      "/models/.hf",
-				"VLLM_CACHE_SALT":              "platform",
+				"VLLM_CACHE_SALT":              "infer-shared",
 				"INFERSVC_KV_TRANSFER_BACKEND": "nixl-rdma",
 			} {
 				env := itemNamed(t, container["env"], name)
@@ -429,7 +429,7 @@ func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 // workload Pod must carry them (#64); selectors stay on the infer.scclabs.dev pair.
 func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 	svc := baseService()
-	for _, role := range []string{roleServing, roleCanary, rolePrefill, roleDecode, roleEPP} {
+	for _, role := range []string{roleServing, rolePrefill, roleDecode, roleEPP} {
 		labels := WorkloadLabels(svc, role)
 		for key, want := range map[string]string{
 			v1.LabelAppName:      svc.Name,
@@ -443,8 +443,8 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 				t.Errorf("role %s: labels[%s] = %q, want %q", role, key, labels[key], want)
 			}
 		}
-		if labels[v1.LabelWorkspaceName] != svc.Labels[v1.LabelWorkspaceName] {
-			t.Errorf("role %s: workspace label was dropped: %#v", role, labels)
+		if labels["kueue.x-k8s.io/priority-class"] != svc.Labels["kueue.x-k8s.io/priority-class"] {
+			t.Errorf("role %s: propagated kueue label was dropped: %#v", role, labels)
 		}
 	}
 

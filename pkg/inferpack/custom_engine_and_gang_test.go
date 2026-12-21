@@ -25,7 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
@@ -42,11 +42,13 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 			{Name: "INFERSVC_ROLE", Value: "custom-override"},
 		},
 	}
-	svc.Spec.ModelRef = v1.ModelRef{
-		PVCName:           "train-ckpt-pvc",
-		SubPath:           "run-01",
-		CheckpointSubPath: "step-1200",
-		MountPath:         "/models",
+	svc.Spec.ModelSource = v1.ModelSource{
+		PVC: &v1.PVCModelSource{
+			ClaimName:         "train-ckpt-pvc",
+			SubPath:           "run-01",
+			CheckpointSubPath: "step-1200",
+		},
+		MountPath: "/models",
 	}
 	svc.Spec.Volumes = []v1.InferVolume{
 		{Name: "compile-cache", EmptyDir: &corev1.EmptyDirVolumeSource{}, MountPath: "/tmp/inductor"},
@@ -60,9 +62,9 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 	}
 
 	dep := RenderDeployments(svc, ModelMountSpec{
-		PVCName:   svc.Spec.ModelRef.PVCName,
-		SubPath:   svc.Spec.ModelRef.SubPath,
-		MountPath: svc.Spec.ModelRef.MountPath,
+		PVCName:   svc.Spec.ModelSource.PVC.ClaimName,
+		SubPath:   svc.Spec.ModelSource.PVC.SubPath,
+		MountPath: svc.Spec.ModelSource.MountPath,
 	}, RenderOptions{})[0]
 	c := dep.Spec.Template.Spec.Containers[0]
 
@@ -238,7 +240,7 @@ func TestModelRouteFailoverAndPriorityObjective(t *testing.T) {
 			FallbackServiceRef: &v1.ObjectRef{Name: "ondemand-fallback"},
 		},
 	}
-	hr := RenderHTTPRoute(route, HTTPRouteOptions{FailoverActive: true})
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{FailoverActive: true, DefaultGatewayName: "test-gateway"})
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
 	if brefs[0].(map[string]any)["weight"] != int64(0) || brefs[1].(map[string]any)["weight"] != int64(100) {

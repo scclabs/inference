@@ -68,9 +68,7 @@ func shardPredicate(shardID, totalShards int) predicate.Predicate {
 	})
 }
 
-// shardPredicateForKey filters reconciled objects using a custom sharding key
-// (for example, sharding LoRABinding by its target base InferenceService so all
-// bindings for a base co-locate on the same manager shard).
+// shardPredicateForKey filters reconciled objects using a custom sharding key.
 func shardPredicateForKey(
 	shardID, totalShards int,
 	keyFn func(client.Object) (namespace, name string),

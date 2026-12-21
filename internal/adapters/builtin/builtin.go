@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package builtin provides standalone, zero-external-CRD resolvers for PVC/StorageURI
-// models, native LoRA sources, and disabled flavor adapters.
+// Package builtin provides standalone, zero-external-CRD resolvers for OCI/PVC/StorageURI
+// models and ClusterInferenceFlavor resources.
 package builtin
 
 import (
@@ -23,73 +23,86 @@ import (
 	"fmt"
 	"strings"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/ports"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
-// ModelSourceResolver resolves direct PVC and remote StorageURI model references
-// without requiring any external ModelHub CRDs.
+// ModelSourceResolver resolves native OCI ImageVolume, direct PVC, and remote StorageURI
+// model sources without requiring any external registry CRDs.
 type ModelSourceResolver struct{}
 
-// ResolveModel implements ports.ModelSourceResolver.
-func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (ports.ModelMountResult, error) {
+// ResolveModel implements spi.ModelSourceResolver.
+func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
+	src := &svc.Spec.ModelSource
 	mount := inferpack.ModelMountSpec{
-		PVCName:   svc.Spec.ModelRef.PVCName,
-		SubPath:   svc.Spec.ModelRef.SubPath,
-		MountPath: svc.Spec.ModelRef.MountPath,
+		SubPath:            src.SubPath,
+		MountPath:          src.MountPath,
+		OCIImage:           strings.TrimSpace(src.OCIImage),
+		OCIImagePullPolicy: src.OCIImagePullPolicy,
+	}
+	if src.PVC != nil {
+		mount.PVCName = src.PVC.ClaimName
+		if src.PVC.SubPath != "" {
+			mount.SubPath = src.PVC.SubPath
+		}
 	}
 	if mount.MountPath == "" {
 		mount.MountPath = inferpack.DefaultModelMountPath
 	}
-	if svc.Spec.ModelRef.Name == "" {
-		if svc.Spec.ModelRef.StorageURI != "" && mount.PVCName == "" {
-			return ports.ModelMountResult{
+	if mount.OCIImage != "" {
+		return spi.ModelMountResult{
+			Mount:   mount,
+			Ready:   true,
+			Message: "Native OCI ImageVolume configured",
+		}, nil
+	}
+	extName := ""
+	if src.ExternalRef != nil {
+		extName = strings.TrimSpace(src.ExternalRef.Name)
+	}
+	if extName == "" {
+		if src.StorageURI != "" && mount.PVCName == "" {
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   true,
 				Message: "Remote storageUri configured via model-fetcher init container",
 			}, nil
 		}
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
 			Message: "Direct PVC or container model path configured",
 		}, nil
 	}
 	if mount.PVCName != "" {
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
-			Message: "ModelHub adapter disabled; proceeding with direct PVC configuration",
+			Message: "External model adapter disabled; proceeding with direct PVC configuration",
 		}, nil
 	}
-	return ports.ModelMountResult{
+	return spi.ModelMountResult{
 		Mount:  mount,
 		Ready:  false,
-		Reason: ports.ReasonModelSourceUnavailable,
-		Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve modelRef.name %q",
-			svc.Spec.ModelRef.Name),
+		Reason: spi.ReasonModelSourceUnavailable,
+		Message: fmt.Sprintf(
+			"External model adapter is disabled and spec.modelSource.pvc is empty; cannot resolve external model %q",
+			extName),
 	}, nil
 }
 
-// AdapterArtifactResolver validates native LoRAAdapterSource bindings without touching ModelHub.
-type AdapterArtifactResolver struct{}
-
-// ValidateAdapter implements ports.AdapterArtifactResolver.
-func (AdapterArtifactResolver) ValidateAdapter(_ context.Context, binding *v1.LoRABinding, _ *v1.InferenceService) (string, error) {
-	if err := inferpack.ValidateLoRABinding(binding); err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	return "", nil
-}
-
-// DisabledFlavorResolver reports an explicit error whenever spec.instanceTypeRef is
-// requested while the Workspace InstanceType adapter is disabled.
+// DisabledFlavorResolver reports an explicit error whenever an external flavorRef is
+// requested while the corresponding external flavor adapter is disabled.
 type DisabledFlavorResolver struct{}
 
-// ResolveFlavor implements ports.FlavorResolver.
-func (DisabledFlavorResolver) ResolveFlavor(_ context.Context, name string) (inferpack.InstanceTypeShape, string, error) {
-	ref := strings.TrimSpace(name)
+// ResolveFlavor implements spi.FlavorResolver.
+func (DisabledFlavorResolver) ResolveFlavor(
+	_ context.Context,
+	ref v1.TypedObjectRef,
+) (inferpack.InstanceTypeShape, string, error) {
+	name := strings.TrimSpace(ref.Name)
 	return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
-		"workspace InstanceType adapter is disabled; clear spec.instanceTypeRef for %s or enable --enable-workspace-adapter", ref)
+		"external flavor adapter is disabled for %s/%s %q; use ClusterInferenceFlavor or enable the adapter",
+		ref.APIGroup, ref.Kind, name)
 }

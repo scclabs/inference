@@ -7,20 +7,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
-  - serviceaccounts
-  - services
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - namespaces
   - nodes
   verbs:
@@ -36,6 +22,19 @@ rules:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - ""
@@ -56,14 +55,6 @@ rules:
   - list
   - patch
   - update
-  - watch
-- apiGroups:
-  - discovery.k8s.io
-  resources:
-  - endpointslices
-  verbs:
-  - get
-  - list
   - watch
 - apiGroups:
   - gateway.networking.k8s.io
@@ -101,10 +92,9 @@ rules:
 - apiGroups:
   - infer.scclabs.dev
   resources:
+  - clusterinferenceflavors
   - inferenceservices
-  - lorabindings
   - modelroutes
-  - rolloutchannels
   verbs:
   - get
   - list
@@ -113,9 +103,7 @@ rules:
   - infer.scclabs.dev
   resources:
   - inferenceservices/status
-  - lorabindings/status
   - modelroutes/status
-  - rolloutchannels/status
   verbs:
   - get
   - patch
@@ -136,13 +124,6 @@ rules:
   - inference.networking.x-k8s.io
   resources:
   - inferencemodelrewrites
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - inference.networking.x-k8s.io
-  resources:
   - inferenceobjectives
   verbs:
   - create

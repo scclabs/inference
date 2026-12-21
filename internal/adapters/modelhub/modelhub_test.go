@@ -37,8 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/ports"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
 // scopedKindReader simulates a Kubernetes RESTMapper that only serves a
@@ -180,11 +180,19 @@ func makeNamespace(name string, lbls map[string]string) *corev1.Namespace {
 	}
 }
 
-func makeService(ns, name string, ref v1.ModelRef) *v1.InferenceService {
+func makeService(ns, name string, src v1.ModelSource) *v1.InferenceService {
 	return &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
-		Spec:       v1.InferenceServiceSpec{ModelRef: ref},
+		Spec:       v1.InferenceServiceSpec{ModelSource: src},
 	}
+}
+
+func extRef(name string) v1.ModelSource {
+	return v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: name}}
+}
+
+func extRefVer(name, version string) v1.ModelSource {
+	return v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: name, Version: version}}
 }
 
 func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
@@ -202,7 +210,7 @@ func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("defaultVersion", func(t *testing.T) {
-		svc := makeService("ai-serving", "qwen", v1.ModelRef{Name: "qwen4-35b-a3b"})
+		svc := makeService("ai-serving", "qwen", extRef("qwen4-35b-a3b"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -224,8 +232,8 @@ func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit modelRef.version", func(t *testing.T) {
-		svc := makeService("ai-serving", "qwen", v1.ModelRef{Name: "qwen4-35b-a3b", Version: "v2"})
+	t.Run("explicit externalRef.version", func(t *testing.T) {
+		svc := makeService("ai-serving", "qwen", extRefVer("qwen4-35b-a3b", "v2"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -235,8 +243,11 @@ func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit modelRef.subPath respected and infers version", func(t *testing.T) {
-		svc := makeService("ai-serving", "qwen", v1.ModelRef{Name: "qwen4-35b-a3b", SubPath: "qwen4-35b-a3b/v2/fp8"})
+	t.Run("explicit modelSource.subPath respected and infers version", func(t *testing.T) {
+		svc := makeService("ai-serving", "qwen", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b"},
+			SubPath:     "qwen4-35b-a3b/v2/fp8",
+		})
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -249,8 +260,11 @@ func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
 		}
 	})
 
-	t.Run("custom modelRef.subPath respected with defaultVersion validation", func(t *testing.T) {
-		svc := makeService("ai-serving", "qwen", v1.ModelRef{Name: "qwen4-35b-a3b", SubPath: "custom/weights"})
+	t.Run("custom modelSource.subPath respected with defaultVersion validation", func(t *testing.T) {
+		svc := makeService("ai-serving", "qwen", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b"},
+			SubPath:     "custom/weights",
+		})
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -261,7 +275,7 @@ func TestResolveClusterModelReadyDefaultAndExplicitVersions(t *testing.T) {
 	})
 
 	t.Run("deprecated version succeeds with warning", func(t *testing.T) {
-		svc := makeService("ai-serving", "qwen", v1.ModelRef{Name: "qwen4-35b-a3b", Version: "v0"})
+		svc := makeService("ai-serving", "qwen", extRefVer("qwen4-35b-a3b", "v0"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -294,7 +308,7 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Preparing with empty defaultVersion waits in WarmingCache", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "qwen-preparing"})
+		svc := makeService("ai-serving", "svc", extRef("qwen-preparing"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -308,7 +322,7 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 	})
 
 	t.Run("explicit Preparing version waits in WarmingCache", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "qwen-mixed", Version: "v2"})
+		svc := makeService("ai-serving", "svc", extRefVer("qwen-mixed", "v2"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -319,57 +333,60 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 	})
 
 	t.Run("Failed version rejected with ModelSourceUnavailable", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "qwen-mixed", Version: "v3"})
+		svc := makeService("ai-serving", "svc", extRefVer("qwen-mixed", "v3"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
-			t.Fatalf("want Ready=false Reason=%s, got Ready=%v Reason=%q", ports.ReasonModelSourceUnavailable, res.Ready, res.Reason)
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
+			t.Fatalf("want Ready=false Reason=%s, got Ready=%v Reason=%q", spi.ReasonModelSourceUnavailable, res.Ready, res.Reason)
 		}
 	})
 
 	t.Run("missing version rejected", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "qwen-mixed", Version: "v99"})
+		svc := makeService("ai-serving", "svc", extRefVer("qwen-mixed", "v99"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 	})
 
 	t.Run("reserved version current rejected", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "qwen-mixed", Version: "current"})
+		svc := makeService("ai-serving", "svc", extRefVer("qwen-mixed", "current"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 	})
 
 	t.Run("missing ClusterModel when v0.3 CRDs installed does not blame uninstalled API", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "does-not-exist"})
+		svc := makeService("ai-serving", "svc", extRef("does-not-exist"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 		if strings.Contains(res.Message, "not installed") {
 			t.Fatalf("message must not claim API is not installed when v0.3 CRDs exist: %q", res.Message)
 		}
-		if !strings.Contains(res.Message, "ClusterModel") || !strings.Contains(res.Message, "pvcName") {
-			t.Fatalf("message should mention ClusterModel and pvcName: %q", res.Message)
+		if !strings.Contains(res.Message, "ClusterModel") || !strings.Contains(res.Message, "pvc") {
+			t.Fatalf("message should mention ClusterModel and pvc: %q", res.Message)
 		}
 	})
 
-	t.Run("missing ClusterModel falls back to explicit pvcName", func(t *testing.T) {
-		svc := makeService("ai-serving", "svc", v1.ModelRef{Name: "does-not-exist", PVCName: "direct-pvc", SubPath: "weights"})
+	t.Run("missing ClusterModel falls back to explicit pvc", func(t *testing.T) {
+		svc := makeService("ai-serving", "svc", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "does-not-exist"},
+			PVC:         &v1.PVCModelSource{ClaimName: "direct-pvc", SubPath: "weights"},
+		})
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -390,11 +407,11 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		})
 		cm := makeClusterModel("qwen", "public-vast", "v1", []map[string]any{{"version": "v1", "state": "Ready"}}, nil)
 		r := newV03Resolver(t, ns, pool, cm)
-		res, err := r.ResolveModel(ctx, makeService("unselected-ns", "svc", v1.ModelRef{Name: "qwen"}))
+		res, err := r.ResolveModel(ctx, makeService("unselected-ns", "svc", extRef("qwen")))
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "namespaceSelector") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "namespaceSelector") {
 			t.Fatalf("want namespaceSelector rejection, got %+v", res)
 		}
 	})
@@ -403,11 +420,11 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		pool := makePool("tenant-vast", "TenantManaged", map[string]any{})
 		cm := makeClusterModel("qwen", "tenant-vast", "v1", []map[string]any{{"version": "v1", "state": "Ready"}}, nil)
 		r := newV03Resolver(t, pool, cm)
-		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", v1.ModelRef{Name: "qwen"}))
+		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", extRef("qwen")))
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "purpose") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "purpose") {
 			t.Fatalf("want purpose rejection, got %+v", res)
 		}
 	})
@@ -415,11 +432,11 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 	t.Run("missing ClusterModelPool rejected", func(t *testing.T) {
 		cm := makeClusterModel("qwen", "ghost-pool", "v1", []map[string]any{{"version": "v1", "state": "Ready"}}, nil)
 		r := newV03Resolver(t, cm)
-		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", v1.ModelRef{Name: "qwen"}))
+		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", extRef("qwen")))
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "ghost-pool") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "ghost-pool") {
 			t.Fatalf("want missing pool rejection, got %+v", res)
 		}
 	})
@@ -431,11 +448,11 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		pool.SetFinalizers([]string{"modelhub.scclabs.dev/pool-protection"})
 		cm := makeClusterModel("qwen", "public-vast", "v1", []map[string]any{{"version": "v1", "state": "Ready"}}, nil)
 		r := newV03Resolver(t, pool, cm)
-		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", v1.ModelRef{Name: "qwen"}))
+		res, err := r.ResolveModel(ctx, makeService("team-a", "svc", extRef("qwen")))
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "deleted") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "deleted") {
 			t.Fatalf("want deleting pool rejection, got %+v", res)
 		}
 	})
@@ -451,13 +468,13 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		r := newV03Resolver(t, nsOK, nsDenied, pool, cm)
 
 		// Denied by namespaceSelector
-		res, err := r.ResolveModel(ctx, makeService("team-no", "svc", v1.ModelRef{Name: "llama3-70b"}))
-		if err != nil || res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		res, err := r.ResolveModel(ctx, makeService("team-no", "svc", extRef("llama3-70b")))
+		if err != nil || res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("expected accessPolicy namespace denial, got res=%+v err=%v", res, err)
 		}
 
 		// Denied by missing license acceptance
-		svc := makeService("team-ok", "svc", v1.ModelRef{Name: "llama3-70b"})
+		svc := makeService("team-ok", "svc", extRef("llama3-70b"))
 		res, err = r.ResolveModel(ctx, svc)
 		if err != nil || res.Ready || !strings.Contains(res.Message, annotationAcceptLic) {
 			t.Fatalf("expected license acceptance denial, got res=%+v err=%v", res, err)
@@ -489,7 +506,7 @@ func TestResolveNamespacedModelTenantManagedPool(t *testing.T) {
 	r := newV03Resolver(t, nsA, tenantPool, publicPool, tenantModel, clusterModelSameName)
 
 	t.Run("namespaced Model resolves Shadow PVC without namespace prefix in subPath and beats ClusterModel", func(t *testing.T) {
-		svc := makeService("team-a", "svc", v1.ModelRef{Name: "custom-llm"})
+		svc := makeService("team-a", "svc", extRef("custom-llm"))
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
@@ -510,12 +527,14 @@ func TestResolveNamespacedModelTenantManagedPool(t *testing.T) {
 	})
 
 	t.Run("cross-namespace reference to another namespace Model is denied", func(t *testing.T) {
-		svc := makeService("team-evil", "probe", v1.ModelRef{Namespace: "team-a", Name: "custom-llm"})
+		svc := makeService("team-evil", "probe", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Namespace: "team-a", Name: "custom-llm"},
+		})
 		res, err := r.ResolveModel(ctx, svc)
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonCrossNamespaceDenied {
+		if res.Ready || res.Reason != spi.ReasonCrossNamespaceDenied {
 			t.Fatalf("want CrossNamespaceDenied for cross-ns ModelRef, got %+v", res)
 		}
 	})
@@ -525,11 +544,11 @@ func TestResolveNamespacedModelTenantManagedPool(t *testing.T) {
 			{"version": "v1", "state": "Ready"},
 		})
 		r2 := newV03Resolver(t, nsA, publicPool, badModel)
-		res, err := r2.ResolveModel(ctx, makeService("team-a", "svc", v1.ModelRef{Name: "wrong-pool-model"}))
+		res, err := r2.ResolveModel(ctx, makeService("team-a", "svc", extRef("wrong-pool-model")))
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "TenantManaged") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "TenantManaged") {
 			t.Fatalf("want TenantManaged purpose rejection, got %+v", res)
 		}
 	})
@@ -568,7 +587,7 @@ func TestResolveLegacyModelArtifactStillWorksWhenV03CRDsAbsent(t *testing.T) {
 		},
 	}
 
-	res, err := r.ResolveModel(ctx, makeService("team-a", "svc", v1.ModelRef{Name: "legacy-qwen"}))
+	res, err := r.ResolveModel(ctx, makeService("team-a", "svc", extRef("legacy-qwen")))
 	if err != nil {
 		t.Fatalf("ResolveModel: %v", err)
 	}

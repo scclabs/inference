@@ -24,7 +24,9 @@ import (
 	"slices"
 	"strings"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const maxCustomMetricQueryLength = 1024
@@ -36,6 +38,7 @@ var promNamespaceMatcherRe = regexp.MustCompile(`\bnamespace\s*(=~|=)\s*"([^"]+)
 type SecurityPolicy struct {
 	AllowedFetcherImagePrefixes []string
 	AllowedEPPImagePrefixes     []string
+	AllowedSidecarImagePrefixes []string
 	AllowedPrometheusHosts      []string
 	// AllowedCSIDrivers restricts spec.volumes[].csi.driver when
 	// EnforceCSIDriverAllowlist is true (empty list disables inline CSI).
@@ -58,7 +61,20 @@ type SecurityPolicy struct {
 // SecurityPolicy checks. Both the ValidatingWebhook and InferenceServiceReconciler call
 // this function so policy enforcement cannot be bypassed when webhooks are disabled.
 func ValidateInferenceServiceWithPolicy(svc *v1.InferenceService, policy SecurityPolicy) error {
+	return ValidateInferenceServiceWithOptions(svc, policy, nil)
+}
+
+// ValidateInferenceServiceWithOptions validates structural, SecurityPolicy, and EngineProfile
+// capability constraints consistently across webhooks and reconcilers.
+func ValidateInferenceServiceWithOptions(
+	svc *v1.InferenceService,
+	policy SecurityPolicy,
+	reg *EngineProfileRegistry,
+) error {
 	if err := ValidateInferenceService(svc); err != nil {
+		return err
+	}
+	if err := ValidateEngineProfileCapabilities(svc, reg); err != nil {
 		return err
 	}
 	if err := validateSecurityImages(svc, policy); err != nil {
@@ -74,14 +90,28 @@ func ValidateInferenceServiceWithPolicy(svc *v1.InferenceService, policy Securit
 }
 
 func validateSecurityImages(svc *v1.InferenceService, policy SecurityPolicy) error {
-	if img := strings.TrimSpace(svc.Spec.ModelRef.FetcherImage); img != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
-		if !matchesAnyPrefix(img, policy.AllowedFetcherImagePrefixes) {
-			return fmt.Errorf("spec.modelRef.fetcherImage %q is not in allowed image prefixes", img)
+	fetcherImg := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
+	if fetcherImg != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
+		if !matchesAnyPrefix(fetcherImg, policy.AllowedFetcherImagePrefixes) {
+			return fmt.Errorf("spec.modelSource.fetcherImage %q is not in allowed image prefixes", fetcherImg)
 		}
 	}
 	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(policy.AllowedEPPImagePrefixes) > 0 {
 		if !matchesAnyPrefix(img, policy.AllowedEPPImagePrefixes) {
 			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
+		}
+	}
+	if len(policy.AllowedSidecarImagePrefixes) > 0 {
+		for i, c := range svc.Spec.InitContainers {
+			if img := strings.TrimSpace(c.Image); img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+				return fmt.Errorf("spec.initContainers[%d].image %q is not in allowed sidecar image prefixes", i, img)
+			}
+		}
+		for i, sc := range svc.Spec.Sidecars {
+			img := strings.TrimSpace(sc.Container.Image)
+			if img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+				return fmt.Errorf("spec.sidecars[%d].container.image %q is not in allowed sidecar image prefixes", i, img)
+			}
 		}
 	}
 	return nil
@@ -158,17 +188,24 @@ func validateSecurityHostNetwork(svc *v1.InferenceService, policy SecurityPolicy
 	if !policy.DenyTenantHostNetwork {
 		return nil
 	}
-	// Cluster-scoped InstanceType flavors are managed by cluster administrators, so
-	// HostNetwork inherited via instanceTypeRef is permitted. Direct tenant specs
-	// requesting HostNetwork without instanceTypeRef are rejected to prevent CNI/NetworkPolicy bypass.
-	if strings.TrimSpace(svc.Spec.InstanceTypeRef) != "" {
+	// Cluster-scoped flavors (ClusterInferenceFlavor or external InstanceType) are
+	// managed by cluster administrators, so HostNetwork inherited via flavorRef is
+	// permitted. Direct tenant specs requesting HostNetwork without a cluster flavor
+	// are rejected to prevent CNI/NetworkPolicy bypass.
+	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "" {
 		return nil
 	}
 	checkRes := func(path string, res v1.WorkerResources) error {
-		if strings.EqualFold(strings.TrimSpace(res.RDMAMode), v1.RDMAModeHostNetwork) {
+		mode := strings.TrimSpace(res.RDMAMode)
+		field := ".rdmaMode"
+		if res.NetworkDevice != nil && strings.TrimSpace(res.NetworkDevice.Mode) != "" {
+			mode = strings.TrimSpace(res.NetworkDevice.Mode)
+			field = ".networkDevice.mode"
+		}
+		if strings.EqualFold(mode, v1.RDMAModeHostNetwork) {
 			return fmt.Errorf(
-				"%s.rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped instanceTypeRef",
-				path, v1.RDMAModeHostNetwork)
+				"%s%s=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
+				path, field, v1.RDMAModeHostNetwork)
 		}
 		return nil
 	}
@@ -259,46 +296,35 @@ func ValidateCustomMetricQuery(namespace, query string) error {
 	return nil
 }
 
-// ValidateLoRABinding checks semantic validity of LoRABinding spec fields including
-// optional native adapterSource (PVC / storageUri) without requiring ModelHub.
-func ValidateLoRABinding(b *v1.LoRABinding) error {
-	if strings.TrimSpace(b.Spec.ExposedModelName) == "" {
-		return fmt.Errorf("spec.exposedModelName must not be empty")
-	}
-	if strings.TrimSpace(b.Spec.TargetBaseServiceRef.Name) == "" {
-		return fmt.Errorf("spec.targetBaseServiceRef.name must not be empty")
-	}
-	hasArtifact := strings.TrimSpace(b.Spec.AdapterArtifactRef.Name) != ""
-	hasSource := b.Spec.AdapterSource != nil &&
-		(strings.TrimSpace(b.Spec.AdapterSource.PVCName) != "" || strings.TrimSpace(b.Spec.AdapterSource.StorageURI) != "")
-	if !hasArtifact && !hasSource {
-		return fmt.Errorf("either spec.adapterArtifactRef.name or spec.adapterSource (pvcName/storageUri) must be specified")
-	}
-	if src := b.Spec.AdapterSource; src != nil {
-		if src.SubPath != "" {
-			if err := validateVolumeSubPath(src.SubPath); err != nil {
-				return fmt.Errorf("spec.adapterSource.subPath: %w", err)
-			}
-		}
-		if src.StorageURI != "" {
-			if err := validateStorageURI(src.StorageURI); err != nil {
-				return fmt.Errorf("spec.adapterSource.storageUri: %w", err)
-			}
-		}
-	}
-	return nil
-}
-
-// SecretNamesReferencedByService returns all Secret names mounted into Pods by svc.
+// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc.
 func SecretNamesReferencedByService(svc *v1.InferenceService) []string {
 	var out []string
-	if name := strings.TrimSpace(svc.Spec.ModelRef.CredentialsSecretRef); name != "" {
-		out = append(out, name)
-	}
-	for _, vol := range svc.Spec.Volumes {
-		if name := strings.TrimSpace(vol.SecretName); name != "" && !slices.Contains(out, name) {
+	add := func(name string) {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
+	}
+	add(svc.Spec.ModelSource.CredentialsSecretRef)
+	for _, vol := range svc.Spec.Volumes {
+		add(vol.SecretName)
+	}
+	collectContainerSecrets := func(c corev1.Container) {
+		for _, ef := range c.EnvFrom {
+			if ef.SecretRef != nil {
+				add(ef.SecretRef.Name)
+			}
+		}
+		for _, ev := range c.Env {
+			if ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil {
+				add(ev.ValueFrom.SecretKeyRef.Name)
+			}
+		}
+	}
+	for _, c := range svc.Spec.InitContainers {
+		collectContainerSecrets(c)
+	}
+	for _, sc := range svc.Spec.Sidecars {
+		collectContainerSecrets(sc.Container)
 	}
 	return out
 }

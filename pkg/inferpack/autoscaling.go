@@ -25,15 +25,17 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // DefaultPrometheusAddress is the fallback Prometheus URL used by KEDA triggers
 // when neither the manager flag nor spec.autoscaling.prometheusAddress overrides it.
 const DefaultPrometheusAddress = "http://prometheus-operated.monitoring.svc:9090"
 
-// ResolveScalingBounds computes effective min/max replicas considering CronSchedules at now.
-func ResolveScalingBounds(spec *v1.AutoscalingSpec, now time.Time) (int32, int32) {
+// ResolveScalingBounds computes static min/max replica bounds for KEDA ScaledObjects.
+// CronSchedules are compiled natively into KEDA cron triggers rather than mutating
+// ScaledObject bounds on controller ticks, ensuring time-invariant compilation.
+func ResolveScalingBounds(spec *v1.AutoscalingSpec, _ time.Time) (int32, int32) {
 	if spec == nil {
 		return 1, 1
 	}
@@ -42,63 +44,15 @@ func ResolveScalingBounds(spec *v1.AutoscalingSpec, now time.Time) (int32, int32
 		minRep = max(*spec.MinReplicas, 0)
 	}
 	maxRep := max(spec.MaxReplicas, max(minRep, 1))
-
-	utcNow := now.UTC()
-	hour := int32(utcNow.Hour())
-	weekday := int32(utcNow.Weekday())
-
 	for _, sched := range spec.CronSchedules {
-		if len(sched.DaysOfWeek) > 0 && !slices.Contains(sched.DaysOfWeek, weekday) {
-			continue
+		if sched.MaxReplicas != nil && *sched.MaxReplicas > maxRep {
+			maxRep = *sched.MaxReplicas
 		}
-		if !hourInWindow(hour, sched.StartHourUTC, sched.EndHourUTC) {
-			continue
+		if sched.MinReplicas != nil && *sched.MinReplicas > maxRep {
+			maxRep = *sched.MinReplicas
 		}
-		if sched.MinReplicas != nil {
-			minRep = max(*sched.MinReplicas, 0)
-		}
-		if sched.MaxReplicas != nil {
-			maxRep = max(*sched.MaxReplicas, max(minRep, 1))
-		}
-	}
-	if maxRep < minRep {
-		maxRep = minRep
 	}
 	return minRep, maxRep
-}
-
-// NextCronTransition returns the duration until the next UTC hour boundary where
-// any CronSchedule window starts or ends. Returns (0, false) when no CronSchedules exist.
-func NextCronTransition(spec *v1.AutoscalingSpec, now time.Time) (time.Duration, bool) {
-	if spec == nil || len(spec.CronSchedules) == 0 {
-		return 0, false
-	}
-	utcNow := now.UTC()
-	nextHour := utcNow.Truncate(time.Hour).Add(time.Hour)
-	for i := range 24 * 7 {
-		candidate := nextHour.Add(time.Duration(i) * time.Hour)
-		h := int32(candidate.Hour())
-		wd := int32(candidate.Weekday())
-		for _, sched := range spec.CronSchedules {
-			if len(sched.DaysOfWeek) > 0 && !slices.Contains(sched.DaysOfWeek, wd) {
-				continue
-			}
-			if h == sched.StartHourUTC || h == sched.EndHourUTC {
-				return candidate.Sub(utcNow), true
-			}
-		}
-	}
-	return time.Hour, true
-}
-
-func hourInWindow(hour, start, end int32) bool {
-	if start == end {
-		return true
-	}
-	if start < end {
-		return hour >= start && hour < end
-	}
-	return hour >= start || hour < end
 }
 
 // RenderScaledObject compiles an AutoscalingSpec into a KEDA ScaledObject
@@ -111,11 +65,26 @@ func RenderScaledObject(
 	defaultPromAddr string,
 	now time.Time,
 ) *unstructured.Unstructured {
+	return RenderScaledObjectWithRegistry(svc, targetName, objectName, as, defaultPromAddr, now, nil)
+}
+
+// RenderScaledObjectWithRegistry compiles an AutoscalingSpec into a KEDA ScaledObject
+// using reg to resolve engine-specific KV cache PromQL queries.
+// The now parameter is accepted for API compatibility and ignored so output is deterministic.
+func RenderScaledObjectWithRegistry(
+	svc *v1.InferenceService,
+	targetName string,
+	objectName string,
+	as *v1.AutoscalingSpec,
+	defaultPromAddr string,
+	now time.Time,
+	reg *EngineProfileRegistry,
+) *unstructured.Unstructured {
 	if as == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
 	minRep, maxRep := ResolveScalingBounds(as, now)
-	triggers := buildKEDATriggers(svc, as, defaultPromAddr)
+	triggers := buildKEDATriggers(svc, as, defaultPromAddr, reg)
 	if len(triggers) == 0 {
 		return nil
 	}
@@ -147,22 +116,33 @@ func RenderDisaggregatedScaledObjects(
 	defaultPromAddr string,
 	now time.Time,
 ) []*unstructured.Unstructured {
+	return RenderDisaggregatedScaledObjectsWithRegistry(svc, defaultPromAddr, now, nil)
+}
+
+// RenderDisaggregatedScaledObjectsWithRegistry renders independent KEDA ScaledObjects
+// for prefill and decode pools using reg for engine-specific KV cache PromQL.
+func RenderDisaggregatedScaledObjectsWithRegistry(
+	svc *v1.InferenceService,
+	defaultPromAddr string,
+	now time.Time,
+	reg *EngineProfileRegistry,
+) []*unstructured.Unstructured {
 	if svc.Spec.DesiredState == v1.DesiredStateStopped ||
 		EffectiveTopology(svc.Spec.Topology) != v1.TopologyDisaggregated {
 		return nil
 	}
 	var out []*unstructured.Unstructured
 	if p := svc.Spec.Topology.PrefillPool; p != nil && p.Autoscaling != nil {
-		so := RenderScaledObject(
-			svc, svc.Name+"-prefill", svc.Name+"-prefill-keda", p.Autoscaling, defaultPromAddr, now,
+		so := RenderScaledObjectWithRegistry(
+			svc, svc.Name+"-prefill", svc.Name+"-prefill-keda", p.Autoscaling, defaultPromAddr, now, reg,
 		)
 		if so != nil {
 			out = append(out, so)
 		}
 	}
 	if d := svc.Spec.Topology.DecodePool; d != nil && d.Autoscaling != nil {
-		so := RenderScaledObject(
-			svc, svc.Name+"-decode", svc.Name+"-decode-keda", d.Autoscaling, defaultPromAddr, now,
+		so := RenderScaledObjectWithRegistry(
+			svc, svc.Name+"-decode", svc.Name+"-decode-keda", d.Autoscaling, defaultPromAddr, now, reg,
 		)
 		if so != nil {
 			out = append(out, so)
@@ -233,7 +213,12 @@ func RenderHTTPScaledObject(
 	)
 }
 
-func buildKEDATriggers(svc *v1.InferenceService, as *v1.AutoscalingSpec, defaultPromAddr string) []any {
+func buildKEDATriggers(
+	svc *v1.InferenceService,
+	as *v1.AutoscalingSpec,
+	defaultPromAddr string,
+	reg *EngineProfileRegistry,
+) []any {
 	promAddr := strings.TrimSpace(as.PrometheusAddress)
 	if promAddr == "" {
 		promAddr = strings.TrimSpace(defaultPromAddr)
@@ -263,7 +248,7 @@ func buildKEDATriggers(svc *v1.InferenceService, as *v1.AutoscalingSpec, default
 	if as.ScaleUpKVCacheThresholdPercent > 0 {
 		query := as.CustomMetricQueries["kvCache"]
 		if strings.TrimSpace(query) == "" {
-			query = defaultKVCacheQuery(svc)
+			query = defaultKVCacheQuery(svc, reg)
 		}
 		triggers = append(triggers, map[string]any{
 			fieldType: "prometheus",
@@ -275,14 +260,64 @@ func buildKEDATriggers(svc *v1.InferenceService, as *v1.AutoscalingSpec, default
 			},
 		})
 	}
+	baseMin := int32(1)
+	if as.MinReplicas != nil {
+		baseMin = max(*as.MinReplicas, 1)
+	}
+	for _, sched := range as.CronSchedules {
+		triggers = append(triggers, buildKEDACronTrigger(sched, baseMin))
+	}
 	return triggers
 }
 
-func defaultKVCacheQuery(svc *v1.InferenceService) string {
-	switch effectiveEngineType(svc) {
-	case v1.EngineSGLang:
-		return fmt.Sprintf(`avg(sglang:token_usage{service=%q,namespace=%q}) * 100`, svc.Name, svc.Namespace)
-	default:
-		return fmt.Sprintf(`avg(vllm:kv_cache_usage_perc{service=%q,namespace=%q}) * 100`, svc.Name, svc.Namespace)
+func buildKEDACronTrigger(sched v1.InferCronSchedule, fallbackReplicas int32) map[string]any {
+	dow := formatCronDaysOfWeek(sched.DaysOfWeek)
+	startExpr := fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow)
+	endExpr := fmt.Sprintf("0 %d * * %s", sched.EndHourUTC, dow)
+	if sched.StartHourUTC == sched.EndHourUTC {
+		endExpr = fmt.Sprintf("59 %d * * %s", (sched.StartHourUTC+23)%24, dow)
 	}
+	desired := fallbackReplicas
+	if sched.MinReplicas != nil {
+		desired = max(*sched.MinReplicas, 0)
+	} else if sched.MaxReplicas != nil {
+		desired = max(*sched.MaxReplicas, 1)
+	}
+	return map[string]any{
+		fieldType: "cron",
+		fieldMetadata: map[string]any{
+			"timezone":        "UTC",
+			"start":           startExpr,
+			"end":             endExpr,
+			"desiredReplicas": strconv.Itoa(int(desired)),
+		},
+	}
+}
+
+func formatCronDaysOfWeek(days []int32) string {
+	if len(days) == 0 {
+		return "*"
+	}
+	sorted := make([]int32, 0, len(days))
+	for _, d := range days {
+		if d >= 0 && d <= 6 && !slices.Contains(sorted, d) {
+			sorted = append(sorted, d)
+		}
+	}
+	if len(sorted) == 0 {
+		return "*"
+	}
+	slices.Sort(sorted)
+	parts := make([]string, len(sorted))
+	for i, d := range sorted {
+		parts[i] = strconv.Itoa(int(d))
+	}
+	return strings.Join(parts, ",")
+}
+
+func defaultKVCacheQuery(svc *v1.InferenceService, reg *EngineProfileRegistry) string {
+	if profile, ok := resolveEngineProfile(svc, reg); ok && profile.DefaultKVCachePromQL != nil {
+		return profile.DefaultKVCachePromQL(svc.Name, svc.Namespace)
+	}
+	return vllmKVCachePromQL(svc.Name, svc.Namespace)
 }
