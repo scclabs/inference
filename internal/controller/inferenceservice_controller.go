@@ -120,10 +120,10 @@ type applyPlanResult struct {
 	sharedEPPBlockedMsg string
 }
 
-// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;rolloutchannels;lorabindings;modelroutes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/status;lorabindings/status;rolloutchannels/status;modelroutes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;modelroutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/status;modelroutes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
@@ -134,7 +134,6 @@ type applyPlanResult struct {
 // +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferencemodelrewrites,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes;namespaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.volcano.sh,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=scheduling.x-k8s.io,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch;create;update;patch;delete
@@ -246,11 +245,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	r.updateCanaryAndRouterStatus(&svc, readiness)
 
-	activeLoRAs, err := r.countActiveLoRAs(ctx, &svc)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	svc.Status.ActiveLoRABindings = activeLoRAs
 	svc.Status.ReadyReplicas = readiness.readyReplicas
 
 	podHealth, hwFaultSummary, err := r.reconcilePodHealthAndFaults(ctx, &svc)
@@ -1200,49 +1194,6 @@ func (r *InferenceServiceReconciler) now() time.Time {
 	return time.Now()
 }
 
-func (r *InferenceServiceReconciler) countActiveLoRAs(ctx context.Context, svc *v1.InferenceService) (int32, error) {
-	list := &v1.LoRABindingList{}
-	key := svc.Namespace + "/" + svc.Name
-	indexed := true
-	if err := r.List(ctx, list, client.MatchingFields{loRABindingBaseIndex: key}); err != nil {
-		if !isFieldSelectorUnsupported(err) {
-			return 0, err
-		}
-		indexed = false
-		if err := r.List(ctx, list); err != nil {
-			return 0, err
-		}
-	}
-	var count int32
-	for i := range list.Items {
-		b := &list.Items[i]
-		if !indexed {
-			targetNS := defaultNamespace(b.Spec.TargetBaseServiceRef.Namespace, b.Namespace)
-			if targetNS != svc.Namespace || b.Spec.TargetBaseServiceRef.Name != svc.Name {
-				continue
-			}
-		}
-		if b.Status.Phase == v1.LoRAPhaseActive {
-			count++
-		}
-	}
-	return count, nil
-}
-
-func (r *InferenceServiceReconciler) serviceForLoRABinding(_ context.Context, obj client.Object) []reconcile.Request {
-	b, ok := obj.(*v1.LoRABinding)
-	if !ok {
-		return nil
-	}
-	targetNS := defaultNamespace(b.Spec.TargetBaseServiceRef.Namespace, b.Namespace)
-	if b.Spec.TargetBaseServiceRef.Name == "" || !OwnsShard(targetNS, b.Spec.TargetBaseServiceRef.Name, r.ShardID, r.TotalShards) {
-		return nil
-	}
-	return []reconcile.Request{{
-		NamespacedName: types.NamespacedName{Namespace: targetNS, Name: b.Spec.TargetBaseServiceRef.Name},
-	}}
-}
-
 func (r *InferenceServiceReconciler) servicesForNode(_ context.Context, obj client.Object) []reconcile.Request {
 	name := nodeObjectName(obj)
 	if name == "" || r.PodIndex == nil {
@@ -1282,7 +1233,6 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.CanaryReadyReplicas != b.CanaryReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
 		a.IsolatedPods != b.IsolatedPods ||
-		a.ActiveLoRABindings != b.ActiveLoRABindings ||
 		a.CurrentRevision != b.CurrentRevision ||
 		a.CanaryRevision != b.CanaryRevision {
 		return false
@@ -1311,9 +1261,6 @@ func equalCondition(a, b metav1.Condition) bool {
 
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ensureFieldIndex(mgr, &v1.InferenceService{}, instanceTypeIndex, indexInferenceServiceInstanceType); err != nil {
-		return err
-	}
-	if err := ensureFieldIndex(mgr, &v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase); err != nil {
 		return err
 	}
 	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podServiceIndex, indexPodService); err != nil {
@@ -1350,9 +1297,6 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(
 			invalidateFingerprintOnDrift(specOrMetaChangedPredicate(), r.Fingerprints),
 		)).
-		Watches(&v1.LoRABinding{},
-			handler.EnqueueRequestsFromMapFunc(r.serviceForLoRABinding),
-			builder.WithPredicates(loRABindingChangedPredicate())).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
 			builder.WithPredicates(workloadPodPredicate(r.PodIndex)))

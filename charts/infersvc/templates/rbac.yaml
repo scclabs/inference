@@ -9,22 +9,18 @@ rules:
   - apiGroups: ["infer.scclabs.dev"]
     resources:
       - inferenceservices
-      - rolloutchannels
-      - lorabindings
       - modelroutes
     verbs: ["get", "list", "watch"]
   - apiGroups: ["infer.scclabs.dev"]
     resources:
       - inferenceservices/status
-      - lorabindings/status
-      - rolloutchannels/status
       - modelroutes/status
     verbs: ["get", "patch", "update"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
-    resources: ["services", "configmaps"{{ if eq .Values.epp.defaultMode "Dedicated" }}, "serviceaccounts"{{ end }}]
+    resources: ["services"{{ if eq .Values.epp.defaultMode "Dedicated" }}, "serviceaccounts"{{ end }}]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: [""]
     resources: ["events"]
@@ -70,9 +66,6 @@ rules:
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
   {{- end }}
-  - apiGroups: ["discovery.k8s.io"]
-    resources: ["endpointslices"]
-    verbs: ["get", "list", "watch"]
   {{- if eq (include "infersvc.integrationEnabled" (dict "root" . "name" "gang" "default" "true")) "true" }}
   - apiGroups: ["scheduling.volcano.sh", "scheduling.x-k8s.io"]
     resources: ["podgroups"]

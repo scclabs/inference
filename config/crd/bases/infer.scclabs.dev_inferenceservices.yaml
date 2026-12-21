@@ -627,22 +627,6 @@ spec:
                     maxLength: 63
                     type: string
                 type: object
-              multiLoRA:
-                description: MultiLoRASpec declares capacity bounds for dynamically
-                  loaded LoRA adapters.
-                properties:
-                  enabled:
-                    type: boolean
-                  maxActiveLoRAsPerReplica:
-                    format: int32
-                    type: integer
-                  maxCPULoRAsPerReplica:
-                    format: int32
-                    type: integer
-                  maxLoRARank:
-                    format: int32
-                    type: integer
-                type: object
               networkPolicy:
                 description: NetworkPolicy optionally renders a NetworkPolicy restricting
                   access to serving and internal ports.
@@ -666,8 +650,6 @@ spec:
                 enum:
                 - DedicatedTenant
                 - PublicMaaS
-                - SharedMultiLoRA
-                - RLRollout
                 type: string
               queueName:
                 type: string
@@ -2539,9 +2521,6 @@ spec:
             description: InferenceServiceStatus reports observed compilation, llm-d
               endpoints, and runtime diagnosis.
             properties:
-              activeLoRABindings:
-                format: int32
-                type: integer
               activeModelDigest:
                 type: string
               boundModelCache:

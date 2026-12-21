@@ -259,36 +259,6 @@ func ValidateCustomMetricQuery(namespace, query string) error {
 	return nil
 }
 
-// ValidateLoRABinding checks semantic validity of LoRABinding spec fields including
-// optional native adapterSource (PVC / storageUri) without requiring ModelHub.
-func ValidateLoRABinding(b *v1.LoRABinding) error {
-	if strings.TrimSpace(b.Spec.ExposedModelName) == "" {
-		return fmt.Errorf("spec.exposedModelName must not be empty")
-	}
-	if strings.TrimSpace(b.Spec.TargetBaseServiceRef.Name) == "" {
-		return fmt.Errorf("spec.targetBaseServiceRef.name must not be empty")
-	}
-	hasArtifact := strings.TrimSpace(b.Spec.AdapterArtifactRef.Name) != ""
-	hasSource := b.Spec.AdapterSource != nil &&
-		(strings.TrimSpace(b.Spec.AdapterSource.PVCName) != "" || strings.TrimSpace(b.Spec.AdapterSource.StorageURI) != "")
-	if !hasArtifact && !hasSource {
-		return fmt.Errorf("either spec.adapterArtifactRef.name or spec.adapterSource (pvcName/storageUri) must be specified")
-	}
-	if src := b.Spec.AdapterSource; src != nil {
-		if src.SubPath != "" {
-			if err := validateVolumeSubPath(src.SubPath); err != nil {
-				return fmt.Errorf("spec.adapterSource.subPath: %w", err)
-			}
-		}
-		if src.StorageURI != "" {
-			if err := validateStorageURI(src.StorageURI); err != nil {
-				return fmt.Errorf("spec.adapterSource.storageUri: %w", err)
-			}
-		}
-	}
-	return nil
-}
-
 // SecretNamesReferencedByService returns all Secret names mounted into Pods by svc.
 func SecretNamesReferencedByService(svc *v1.InferenceService) []string {
 	var out []string

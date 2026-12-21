@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -27,8 +26,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,8 +39,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/adapters/modelhub"
-	"github.com/scclabs/infersvc/internal/rollout"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -55,7 +50,6 @@ func hardeningTestScheme(t *testing.T) *runtime.Scheme {
 	for _, gvk := range []schema.GroupVersionKind{
 		{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"},
 		{Group: "inference.networking.k8s.io", Version: "v1", Kind: "InferencePool"},
-		{Group: modelhub.APIGroup, Version: modelhub.APIVersion, Kind: modelhub.KindModelArtifact},
 	} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"}, &unstructured.UnstructuredList{})
@@ -119,69 +113,6 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 	}
 	if got := applyCount.Load(); got != 0 {
 		t.Fatalf("steady-state reconcile performed %d APIServer applies, want 0 (FingerprintCache hit)", got)
-	}
-}
-
-func TestLoRABindingWorksWhenModelHubAdapterDisabled(t *testing.T) {
-	s := hardeningTestScheme(t)
-	base := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "base-pool", Namespace: "team-a", UID: "uid-base"},
-		Spec: v1.InferenceServiceSpec{
-			PoolMode:  v1.PoolModeSharedMultiLoRA,
-			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
-			MultiLoRA: &v1.MultiLoRASpec{Enabled: true, MaxLoRARank: 64},
-		},
-		Status: v1.InferenceServiceStatus{ReadyReplicas: 2},
-	}
-	binding := &v1.LoRABinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "lora-pvc", Namespace: "team-a", Generation: 1},
-		Spec: v1.LoRABindingSpec{
-			ExposedModelName:     "team-a/finance-v1",
-			AdapterSource:        &v1.LoRAAdapterSource{PVCName: "adapters-pvc", SubPath: "finance-v1"},
-			TargetBaseServiceRef: v1.ObjectRef{Name: "base-pool"},
-		},
-	}
-
-	// Simulate RBAC denying modelhub.scclabs.dev when integration is disabled (BUG-03).
-	forbidModelHub := interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if obj.GetObjectKind().GroupVersionKind().Group == modelhub.APIGroup {
-				return apierrors.NewForbidden(schema.GroupResource{Group: modelhub.APIGroup, Resource: "modelartifacts"}, key.Name, errors.New("forbidden"))
-			}
-			return c.Get(ctx, key, obj, opts...)
-		},
-	}
-	cl := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(base, binding).
-		WithStatusSubresource(binding).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
-		WithInterceptorFuncs(forbidModelHub).
-		Build()
-
-	r := &LoRABindingReconciler{
-		Client:                 cl,
-		APIReader:              cl,
-		Scheme:                 s,
-		DisableModelHubAdapter: true,
-	}
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "lora-pvc"},
-	}); err != nil {
-		t.Fatalf("LoRABinding reconcile with ModelHub disabled: %v", err)
-	}
-	var updated v1.LoRABinding
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "lora-pvc"}, &updated); err != nil {
-		t.Fatal(err)
-	}
-	if updated.Status.Phase != v1.LoRAPhaseActive {
-		t.Fatalf("phase = %s (%s), want Active", updated.Status.Phase, updated.Status.Message)
-	}
-
-	// Validator with DisableModelHubAdapter=true must also admit without touching ModelHub.
-	val := &LoRABindingValidator{Reader: cl, DisableModelHubAdapter: true}
-	if _, err := val.ValidateCreate(context.Background(), binding); err != nil {
-		t.Fatalf("LoRABindingValidator with ModelHub disabled rejected valid binding: %v", err)
 	}
 }
 
@@ -330,77 +261,6 @@ func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) 
 		t.Fatalf("fallback = %+v, want port=9090 weight=0", brefs[1])
 	}
 }
-
-func TestRolloutChannelRejectsFQDNAndPreservesConfigMapOnTransientFault(t *testing.T) {
-	s := hardeningTestScheme(t)
-	pool := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-pool", Namespace: "rl"},
-		Spec:       v1.InferenceServiceSpec{PoolMode: v1.PoolModeRLRollout, Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8000}},
-	}
-	ready := true
-	fqdnSlice := &discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Name: "rl-pool-fqdn", Namespace: "rl", Labels: map[string]string{discoveryv1.LabelServiceName: "rl-pool"}},
-		AddressType: discoveryv1.AddressTypeFQDN,
-		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"169.254.169.254.evil.local"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
-	}
-	ipSlice := &discoveryv1.EndpointSlice{
-		ObjectMeta:  metav1.ObjectMeta{Name: "rl-pool-ip", Namespace: "rl", Labels: map[string]string{discoveryv1.LabelServiceName: "rl-pool"}},
-		AddressType: discoveryv1.AddressTypeIPv4,
-		Endpoints: []discoveryv1.Endpoint{{
-			Addresses:  []string{"10.244.0.9"},
-			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
-			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "rl-pool-0"},
-		}},
-	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(pool, fqdnSlice, ipSlice).Build()
-	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s}
-	eps, err := r.resolveRolloutEndpoints(context.Background(), "rl", pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(eps) != 1 || eps[0] != "http://10.244.0.9:8000" {
-		t.Fatalf("endpoints = %v, want only IPv4 Pod IP [http://10.244.0.9:8000]", eps)
-	}
-
-	// Transient Drain error must preserve existing <name>-rollout ConfigMap and requeue.
-	ch := &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "ch1", Namespace: "rl", UID: "uid-ch1", Generation: 1},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:        v1.ObjectRef{Name: "job-1"},
-			RolloutServiceRef:   v1.ObjectRef{Name: "rl-pool"},
-			TargetPolicyVersion: "step-2",
-		},
-	}
-	existingCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "ch1-rollout",
-			Namespace:       "rl",
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "infer.scclabs.dev/v1alpha1", Kind: "RolloutChannel", Name: "ch1", UID: "uid-ch1", Controller: new(true)}},
-		},
-		Data: map[string]string{"channel.json": `{"policyVersion":"step-1"}`},
-	}
-	cl2 := fake.NewClientBuilder().WithScheme(s).WithObjects(pool, ipSlice, ch, existingCM).WithStatusSubresource(ch).Build()
-	r2 := &RolloutChannelReconciler{Client: cl2, APIReader: cl2, Scheme: s, Coordinator: failingRolloutCoord{}}
-	res, err := r2.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "rl", Name: "ch1"}})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if res.RequeueAfter <= 0 {
-		t.Fatalf("expected transient retry RequeueAfter > 0")
-	}
-	var stillThere corev1.ConfigMap
-	if err := cl2.Get(context.Background(), types.NamespacedName{Namespace: "rl", Name: "ch1-rollout"}, &stillThere); err != nil {
-		t.Fatalf("expected existing rollout ConfigMap to be preserved on transient fault: %v", err)
-	}
-}
-
-type failingRolloutCoord struct{}
-
-func (failingRolloutCoord) Drain(context.Context, rollout.SyncRequest) error {
-	return errors.New("timeout")
-}
-func (failingRolloutCoord) SyncWeights(context.Context, rollout.SyncRequest) error { return nil }
-func (failingRolloutCoord) FlushCache(context.Context, rollout.SyncRequest) error  { return nil }
 
 func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
 	if got := ResolveShardID(-1, "infersvc-3"); got != 3 {

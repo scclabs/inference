@@ -24,7 +24,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -298,7 +297,6 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
 	r := &InferenceServiceReconciler{
 		Client:    cl,
@@ -342,74 +340,6 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestRolloutChannelResolvesMultiPodEndpointSlices(t *testing.T) {
-	s := newFeaturesScheme(t)
-	ready := true
-	notReady := false
-	port := int32(9000)
-	portName := "http"
-
-	svc := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-multi", Namespace: "rl"},
-		Spec: v1.InferenceServiceSpec{
-			PoolMode: v1.PoolModeRLRollout,
-			Engine:   v1.InferEngineSpec{Image: testEngineImage, ServingPort: 9000},
-		},
-	}
-	es := &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rl-multi-abc",
-			Namespace: "rl",
-			Labels:    map[string]string{discoveryv1.LabelServiceName: "rl-multi"},
-		},
-		AddressType: discoveryv1.AddressTypeIPv4,
-		Ports:       []discoveryv1.EndpointPort{{Name: &portName, Port: &port}},
-		Endpoints: []discoveryv1.Endpoint{
-			{Addresses: []string{"10.0.0.11"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-			{Addresses: []string{"10.0.0.12"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-			{Addresses: []string{"10.0.0.13"}, Conditions: discoveryv1.EndpointConditions{Ready: &notReady}},
-			{Addresses: []string{"10.0.0.14"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
-		},
-	}
-	ch := &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-chan", Namespace: "rl"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:        v1.ObjectRef{Name: "grpo-1"},
-			RolloutServiceRef:   v1.ObjectRef{Name: "rl-multi"},
-			TargetPolicyVersion: "step-500",
-			CheckpointPath:      "/ckpt/step-500",
-			Transport: v1.RolloutTransportSpec{
-				Protocol:   "nccl-rdma",
-				SleepLevel: 2,
-				Rendezvous: &v1.RolloutRendezvousSpec{MasterAddr: "trainer-0.rl.svc", MasterPort: 29500, WorldSize: 4},
-			},
-		},
-	}
-
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, es, ch).WithStatusSubresource(ch).Build()
-	coord := &fakeRolloutCoordinator{}
-	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "rl", Name: "rl-chan"}}
-
-	for range 3 {
-		if _, err := r.Reconcile(context.Background(), req); err != nil {
-			t.Fatalf("Reconcile: %v", err)
-		}
-	}
-
-	if len(coord.lastReq.EngineEndpoints) != 3 {
-		t.Fatalf("EngineEndpoints = %v, want 3 ready Pod IPs", coord.lastReq.EngineEndpoints)
-	}
-	if coord.lastReq.SleepLevel != 2 || coord.lastReq.CheckpointPath != "/ckpt/step-500" {
-		t.Errorf("unexpected SyncRequest transport fields: %+v", coord.lastReq)
-	}
-	var got v1.RolloutChannel
-	_ = cl.Get(context.Background(), req.NamespacedName, &got)
-	if got.Status.SyncedEndpoints != 3 || got.Status.ActivePolicyVersion != "step-500" {
-		t.Errorf("unexpected status: %+v", got.Status)
-	}
-}
-
 func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	s := newFeaturesScheme(t)
 	s.AddKnownTypeWithName(inferpack.VolcanoPodGroupGVK, &unstructured.Unstructured{})
@@ -433,7 +363,6 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	}
 
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
 	r := &InferenceServiceReconciler{Client: cl, APIReader: cl, Scheme: s, DetectedGangProvider: inferpack.GangProviderVolcano}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "pd-gang"}}
@@ -485,7 +414,6 @@ func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithObjects(svcWS, svcMH).WithStatusSubresource(svcWS, svcMH).Build()
 	r := &InferenceServiceReconciler{
 		Client:                  cl,

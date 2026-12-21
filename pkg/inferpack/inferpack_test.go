@@ -39,7 +39,7 @@ func baseService() *v1.InferenceService {
 		},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState: v1.DesiredStateRunning,
-			PoolMode:     v1.PoolModeSharedMultiLoRA,
+			PoolMode:     v1.PoolModeDedicatedTenant,
 			BillingMode:  v1.BillingModeOnDemand,
 			QueueName:    "infer-queue",
 			ModelRef: v1.ModelRef{
@@ -70,12 +70,6 @@ func baseService() *v1.InferenceService {
 				CPUOffloadGiB:          32,
 				TargetTTFTMilliseconds: 800,
 				TargetTPOTMilliseconds: 40,
-			},
-			MultiLoRA: &v1.MultiLoRASpec{
-				Enabled:                  true,
-				MaxActiveLoRAsPerReplica: 16,
-				MaxCPULoRAsPerReplica:    64,
-				MaxLoRARank:              64,
 			},
 			Autoscaling: &v1.AutoscalingSpec{
 				MinReplicas:                    &minRep,
@@ -111,7 +105,7 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 		t.Fatalf("replicas = %d / %d, want 2 / 1", *primary.Spec.Replicas, *deps[1].Spec.Replicas)
 	}
 	c := primary.Spec.Template.Spec.Containers[0]
-	for _, want := range []string{"--enable-lora", "--max-lora-rank=64", `--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
+	for _, want := range []string{`--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
 		if !slices.Contains(c.Args, want) {
 			t.Errorf("args %v miss %q", c.Args, want)
 		}

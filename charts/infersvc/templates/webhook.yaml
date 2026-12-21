@@ -43,27 +43,12 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: {{ printf "%s-lorabinding" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ printf "%s-validating" (include "infersvc.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
     {{- include "infersvc.labels" . | nindent 4 }}
   annotations:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "infersvc.fullname" . }}-serving-cert
 webhooks:
-  - name: vlorabinding.kb.io
-    admissionReviewVersions: ["v1"]
-    clientConfig:
-      service:
-        name: {{ include "infersvc.fullname" . }}-webhook-service
-        namespace: {{ .Release.Namespace }}
-        path: /validate-infer-scclabs-dev-v1alpha1-lorabinding
-        port: 443
-    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
-    sideEffects: None
-    rules:
-      - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
-        operations: ["CREATE", "UPDATE"]
-        resources: ["lorabindings"]
   - name: vinferenceservice.kb.io
     admissionReviewVersions: ["v1"]
     clientConfig:
@@ -94,21 +79,6 @@ webhooks:
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["modelroutes"]
-  - name: vrolloutchannel.kb.io
-    admissionReviewVersions: ["v1"]
-    clientConfig:
-      service:
-        name: {{ include "infersvc.fullname" . }}-webhook-service
-        namespace: {{ .Release.Namespace }}
-        path: /validate-infer-scclabs-dev-v1alpha1-rolloutchannel
-        port: 443
-    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
-    sideEffects: None
-    rules:
-      - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
-        operations: ["CREATE", "UPDATE"]
-        resources: ["rolloutchannels"]
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration

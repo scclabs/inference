@@ -16,7 +16,7 @@ kubectl -n infersvc-system get deploy,pod
 kubectl get crd | grep infer.scclabs.dev
 ```
 
-预期输出 4 个 CRD：`inferenceservices`、`lorabindings`、`rolloutchannels`、`modelroutes`。
+预期输出 2 个 CRD：`inferenceservices`、`modelroutes`。
 
 ## 2. 创建第一个推理服务
 
@@ -84,5 +84,3 @@ spec:
 - 集群标准机型引用：`infer_v1alpha1_inferenceservice_instancetyperef.yaml`
 - 多机分布式（LWS + Ray）：`infer_v1alpha1_inferenceservice_multinode.yaml`
 - Prefill/Decode 分离 + PD Router：`infer_v1alpha1_inferenceservice_disaggregated.yaml`
-- RL 逐 Pod 权重同步 + Sleep Level 2 + Rendezvous：`infer_v1alpha1_rolloutchannel.yaml`
-- 多租户 LoRA 热挂载：`infer_v1alpha1_lorabinding.yaml`

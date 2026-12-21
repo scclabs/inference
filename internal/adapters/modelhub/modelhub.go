@@ -15,8 +15,7 @@ limitations under the License.
 */
 
 // Package modelhub implements optional ModelHub (modelhub.scclabs.dev/v1alpha1)
-// ClusterModel/Model/ClusterModelPool and legacy ModelArtifact/ModelCache resolution,
-// plus LoRA adapter compatibility checks.
+// ClusterModel/Model/ClusterModelPool and legacy ModelArtifact/ModelCache resolution.
 package modelhub
 
 import (
@@ -76,8 +75,7 @@ func ShadowPVCName(pool string) string {
 	return ShadowPVCClaimPrefix + pool
 }
 
-// Resolver implements ports.ModelSourceResolver and ports.AdapterArtifactResolver
-// against an optional ModelHub installation.
+// Resolver implements ports.ModelSourceResolver against an optional ModelHub installation.
 type Resolver struct {
 	Reader    client.Reader
 	Authorize ports.AuthorizeCrossNamespaceFunc
@@ -698,97 +696,6 @@ func (r *Resolver) resolveLegacyModelArtifact(
 		}
 	}
 	return ports.ModelMountResult{Mount: mount, Ready: true, Message: "ModelArtifact resolved"}, nil
-}
-
-// LookupAdapterArtifact fetches the ModelArtifact named by binding.Spec.AdapterArtifactRef.
-// Returns (nil, nil) when AdapterArtifactRef.Name is empty, ModelHub CRD is absent,
-// or the artifact does not exist.
-func LookupAdapterArtifact(
-	ctx context.Context,
-	reader client.Reader,
-	binding *v1.LoRABinding,
-) (*unstructured.Unstructured, error) {
-	if strings.TrimSpace(binding.Spec.AdapterArtifactRef.Name) == "" {
-		return nil, nil
-	}
-	artNS := defaultNS(binding.Spec.AdapterArtifactRef.Namespace, binding.Namespace)
-	art := &unstructured.Unstructured{}
-	art.SetGroupVersionKind(schema.GroupVersionKind{
-		Group: APIGroup, Version: APIVersion, Kind: KindModelArtifact,
-	})
-	err := reader.Get(ctx, types.NamespacedName{Namespace: artNS, Name: binding.Spec.AdapterArtifactRef.Name}, art)
-	if isKindUnavailable(err) || apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return art, nil
-}
-
-// ValidateAdapter checks cross-namespace authorization, adapter rank, and base model
-// digest compatibility when AdapterArtifactRef is set.
-func (r *Resolver) ValidateAdapter(
-	ctx context.Context,
-	binding *v1.LoRABinding,
-	baseSvc *v1.InferenceService,
-) (string, error) {
-	if err := inferpack.ValidateLoRABinding(binding); err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	if strings.TrimSpace(binding.Spec.AdapterArtifactRef.Name) == "" {
-		return "", nil
-	}
-	artNS := defaultNS(binding.Spec.AdapterArtifactRef.Namespace, binding.Namespace)
-	art, err := LookupAdapterArtifact(ctx, r.Reader, binding)
-	if err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	if denied, authErr := r.checkCrossNS(ctx, binding.Namespace, "LoRABinding", art, artNS, binding.Spec.AdapterArtifactRef.Name); authErr != nil {
-		return ports.ReasonCrossNamespaceDenied, authErr
-	} else if denied {
-		return ports.ReasonCrossNamespaceDenied, fmt.Errorf(
-			"cross-namespace AdapterArtifactRef %s/%s is not authorized by target policy",
-			artNS, binding.Spec.AdapterArtifactRef.Name)
-	}
-	if art == nil {
-		return "", nil
-	}
-	if err := CheckAdapterRank(art, baseSvc); err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	if err := CheckAdapterBaseDigest(art, baseSvc); err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	return "", nil
-}
-
-// CheckAdapterRank rejects an adapter whose spec.loraSpec.rank exceeds base maxLoRARank.
-func CheckAdapterRank(art *unstructured.Unstructured, baseSvc *v1.InferenceService) error {
-	if baseSvc == nil || baseSvc.Spec.MultiLoRA == nil {
-		return nil
-	}
-	if maxRank := baseSvc.Spec.MultiLoRA.MaxLoRARank; maxRank > 0 {
-		rank, found, _ := unstructured.NestedInt64(art.Object, "spec", "loraSpec", "rank")
-		if found && int32(rank) > maxRank {
-			return fmt.Errorf("adapter lora rank %d exceeds base maxLoRARank %d", rank, maxRank)
-		}
-	}
-	return nil
-}
-
-// CheckAdapterBaseDigest rejects an adapter whose baseModelRef.ociDigest differs
-// from baseSvc.Status.ActiveModelDigest.
-func CheckAdapterBaseDigest(art *unstructured.Unstructured, baseSvc *v1.InferenceService) error {
-	if baseSvc == nil {
-		return nil
-	}
-	adapterDigest, _, _ := unstructured.NestedString(art.Object, "spec", "baseModelRef", "ociDigest")
-	running := baseSvc.Status.ActiveModelDigest
-	if adapterDigest == "" || running == "" || adapterDigest == running {
-		return nil
-	}
-	return fmt.Errorf("adapter base digest %s does not match base running digest %s", adapterDigest, running)
 }
 
 func (r *Resolver) checkCrossNS(

@@ -30,14 +30,12 @@ const (
 	DesiredStateStopped DesiredState = "Stopped"
 )
 
-// +kubebuilder:validation:Enum=DedicatedTenant;PublicMaaS;SharedMultiLoRA;RLRollout
+// +kubebuilder:validation:Enum=DedicatedTenant;PublicMaaS
 type PoolMode string
 
 const (
 	PoolModeDedicatedTenant PoolMode = "DedicatedTenant"
 	PoolModePublicMaaS      PoolMode = "PublicMaaS"
-	PoolModeSharedMultiLoRA PoolMode = "SharedMultiLoRA"
-	PoolModeRLRollout       PoolMode = "RLRollout"
 )
 
 // +kubebuilder:validation:Enum=OnDemand;Spot
@@ -356,18 +354,6 @@ type RoutingAndCacheSpec struct {
 	SharedEPPServiceRef *ObjectRef `json:"sharedEPPServiceRef,omitempty"`
 }
 
-// MultiLoRASpec declares capacity bounds for dynamically loaded LoRA adapters.
-type MultiLoRASpec struct {
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// +optional
-	MaxActiveLoRAsPerReplica int32 `json:"maxActiveLoRAsPerReplica,omitempty"`
-	// +optional
-	MaxCPULoRAsPerReplica int32 `json:"maxCPULoRAsPerReplica,omitempty"`
-	// +optional
-	MaxLoRARank int32 `json:"maxLoRARank,omitempty"`
-}
-
 // InferCronSchedule overrides autoscaling bounds during a UTC hour window.
 type InferCronSchedule struct {
 	Name string `json:"name"`
@@ -545,8 +531,6 @@ type InferenceServiceSpec struct {
 	// +optional
 	RoutingAndCache RoutingAndCacheSpec `json:"routingAndCache,omitempty"`
 	// +optional
-	MultiLoRA *MultiLoRASpec `json:"multiLoRA,omitempty"`
-	// +optional
 	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
 	// +optional
 	Rollout *RolloutSpec `json:"rollout,omitempty"`
@@ -607,7 +591,6 @@ type InferenceServiceStatus struct {
 	CanaryReadyReplicas int32              `json:"canaryReadyReplicas,omitempty"`
 	DesiredReplicas     int32              `json:"desiredReplicas,omitempty"`
 	IsolatedPods        int32              `json:"isolatedPods,omitempty"`
-	ActiveLoRABindings  int32              `json:"activeLoRABindings,omitempty"`
 	CurrentRevision     string             `json:"currentRevision,omitempty"`
 	CanaryRevision      string             `json:"canaryRevision,omitempty"`
 	ReadySince          *metav1.Time       `json:"readySince,omitempty"`

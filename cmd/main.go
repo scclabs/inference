@@ -36,7 +36,6 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/controller"
 	"github.com/scclabs/infersvc/internal/metrics"
-	"github.com/scclabs/infersvc/internal/rollout"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -62,12 +61,6 @@ func main() {
 	var kubeAPIBurst int
 	var maxConcurrentReconciles int
 	var prometheusAddress string
-	var enableRolloutHTTP bool
-	var rolloutTLSCAFile string
-	var rolloutClientCertFile string
-	var rolloutClientKeyFile string
-	var rolloutBearerTokenFile string
-	var rolloutMaxConcurrency int
 	var defaultEPPMode string
 	var sharedEPPService string
 	var defaultGatewayName string
@@ -90,8 +83,6 @@ func main() {
 	var spotTolerationKey string
 	var defaultRDMAMode string
 	var unhealthyNodeTaints string
-	var defaultTrainTaskGroup string
-	var defaultTrainTaskKind string
 	var allowedFetcherPrefixes string
 	var allowedEPPPrefixes string
 	var allowedPromHosts string
@@ -116,18 +107,6 @@ func main() {
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8, "Maximum concurrent reconciles per controller.")
 	flag.StringVar(&prometheusAddress, "prometheus-address", inferpack.DefaultPrometheusAddress,
 		"Default Prometheus server address for KEDA autoscaling triggers.")
-	flag.BoolVar(&enableRolloutHTTP, "enable-rollout-http-control", false,
-		"Enable direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.")
-	flag.StringVar(&rolloutTLSCAFile, "rollout-tls-ca-file", "",
-		"Optional CA bundle file enabling HTTPS for RolloutChannel control calls.")
-	flag.StringVar(&rolloutClientCertFile, "rollout-client-cert-file", "",
-		"Optional mTLS client certificate file for RolloutChannel control calls.")
-	flag.StringVar(&rolloutClientKeyFile, "rollout-client-key-file", "",
-		"Optional mTLS client key file for RolloutChannel control calls.")
-	flag.StringVar(&rolloutBearerTokenFile, "rollout-bearer-token-file", "",
-		"Optional file containing a Bearer token for RolloutChannel control calls.")
-	flag.IntVar(&rolloutMaxConcurrency, "rollout-max-concurrency", rollout.DefaultMaxBroadcastConcurrency,
-		"Maximum concurrent HTTP control requests per RolloutChannel broadcast.")
 	flag.StringVar(&defaultEPPMode, "default-epp-mode", string(v1.EPPModeDedicated),
 		"Default EPP mode for InferenceServices: Dedicated, Shared, or Disabled.")
 	flag.StringVar(&sharedEPPService, "shared-epp-service", "infersvc-system/infersvc-shared-epp",
@@ -174,10 +153,6 @@ func main() {
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
 		strings.Join(controller.DefaultUnhealthyNodeTaints, ","),
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
-	flag.StringVar(&defaultTrainTaskGroup, "default-traintask-group", "trainjob.scclabs.dev",
-		"Default upstream API group for RolloutChannel.spec.trainTaskRef when omitted.")
-	flag.StringVar(&defaultTrainTaskKind, "default-traintask-kind", "TrainTask",
-		"Default upstream Kind for RolloutChannel.spec.trainTaskRef when omitted.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
 	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
@@ -266,16 +241,6 @@ func main() {
 	}
 
 	recorder := mgr.GetEventRecorder("infersvc")
-	var rolloutCoord rollout.Coordinator = rollout.NoopCoordinator{}
-	if enableRolloutHTTP {
-		rolloutCoord = &rollout.HTTPCoordinator{
-			BearerTokenFile: rolloutBearerTokenFile,
-			TLSCAFile:       rolloutTLSCAFile,
-			TLSClientCert:   rolloutClientCertFile,
-			TLSClientKey:    rolloutClientKeyFile,
-			MaxConcurrency:  rolloutMaxConcurrency,
-		}
-	}
 
 	var sharedEPPRef *v1.ObjectRef
 	if parts := strings.SplitN(strings.TrimSpace(sharedEPPService), "/", 2); len(parts) == 2 && parts[1] != "" {
@@ -314,34 +279,6 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "inferenceservice")
 		os.Exit(1)
 	}
-	if err := (&controller.LoRABindingReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-		ShardID:                 resolvedShardID,
-		TotalShards:             totalShards,
-		DisableModelHubAdapter:  !enableModelHubAdapter,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "lorabinding")
-		os.Exit(1)
-	}
-	if err := (&controller.RolloutChannelReconciler{
-		Client:                  mgr.GetClient(),
-		APIReader:               mgr.GetAPIReader(),
-		Scheme:                  mgr.GetScheme(),
-		Recorder:                recorder,
-		Coordinator:             rolloutCoord,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
-		ShardID:                 resolvedShardID,
-		TotalShards:             totalShards,
-		DefaultTrainTaskGroup:   defaultTrainTaskGroup,
-		DefaultTrainTaskKind:    defaultTrainTaskKind,
-		UseTLS:                  rolloutTLSCAFile != "",
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "rolloutchannel")
-		os.Exit(1)
-	}
 	if err := (&controller.ModelRouteReconciler{
 		Client:                    mgr.GetClient(),
 		APIReader:                 mgr.GetAPIReader(),
@@ -361,15 +298,6 @@ func main() {
 	}
 
 	if enableWebhooks {
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
-			WithValidator(&controller.LoRABindingValidator{
-				Reader:                 mgr.GetAPIReader(),
-				DisableModelHubAdapter: !enableModelHubAdapter,
-			}).
-			Complete(); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "lorabinding")
-			os.Exit(1)
-		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
 			WithDefaulter(&controller.InferenceServiceDefaulter{
 				TotalShards:     totalShards,
@@ -387,12 +315,6 @@ func main() {
 			WithValidator(&controller.ModelRouteValidator{}).
 			Complete(); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "modelroute")
-			os.Exit(1)
-		}
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).
-			WithValidator(&controller.RolloutChannelValidator{}).
-			Complete(); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "rolloutchannel")
 			os.Exit(1)
 		}
 	}

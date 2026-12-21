@@ -13,7 +13,7 @@ metadata:
 spec:
   displayName: "Qwen3-32B 共享基座推理池"
   desiredState: Running                  # Running | Stopped
-  poolMode: SharedMultiLoRA              # DedicatedTenant | PublicMaaS | SharedMultiLoRA | RLRollout
+  poolMode: DedicatedTenant              # DedicatedTenant | PublicMaaS
   billingMode: OnDemand                  # OnDemand | Spot
   queueName: ondemand                    # 可选：Kueue LocalQueue / Volcano Queue
   instanceTypeRef: gpu-5090-2x           # 可选：引用集群级 workspace InstanceType
@@ -61,11 +61,6 @@ spec:
     kvCacheRoutingMode: Heuristic        # Heuristic | PreciseEvents
     enforceTenantCacheSalt: true
     priority: 100                        # 映射至 GAIE InferenceObjective.spec.priority
-  multiLoRA:
-    enabled: true
-    maxActiveLoRAsPerReplica: 16
-    maxCPULoRAsPerReplica: 64
-    maxLoRARank: 64
   autoscaling:
     minReplicas: 1
     maxReplicas: 8
@@ -79,64 +74,8 @@ spec:
 - `failureDiagnosis`、`isolatedPods`、`readySince`、`lastActiveTime`
 - `activeModelDigest`、`instanceType`、`boundModelCache`
 - `inferencePoolName`、`eppServiceEndpoint`
-- `readyReplicas`、`desiredReplicas`、`activeLoRABindings`
+- `readyReplicas`、`desiredReplicas`
 - `currentRevision`、`canaryRevision`、`conditions[]`
-
-## LoRABinding
-
-将 LoRA 适配器挂载至 `SharedMultiLoRA` 基座池（支持通过 `adapterSource` 直挂 PVC/URI 零依赖运行，或开启 `ModelHub` 后通过 `adapterArtifactRef` 绑定）：
-
-```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
-kind: LoRABinding
-metadata:
-  name: acme-finance-copilot-v1
-  namespace: forge-acme
-spec:
-  exposedModelName: "acme/finance-copilot:v1.2"
-  adapterSource:                         # 独立集群推荐：无需 ModelHub
-    pvcName: lora-adapters-pvc
-    subPath: finance-v1.2
-  # adapterArtifactRef:                  # 开启 ModelHub 适配器时可选
-  #   namespace: forge-acme
-  #   name: finance-qwen3-lora-r32
-  targetBaseServiceRef:
-    namespace: infer-shared
-    name: qwen3-32b-shared-base
-```
-
-## RolloutChannel
-
-协调上游训练任务与 `poolMode: RLRollout` `InferenceService` 的逐 Pod 并发权重同步：
-
-```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
-kind: RolloutChannel
-metadata:
-  name: grpo-finance-rollout-chan
-  namespace: forge-acme
-spec:
-  trainTaskRef:
-    namespace: forge-acme
-    name: grpo-finance-run04
-  rolloutServiceRef:
-    name: qwen3-32b-rl-rollout-pool
-  targetPolicyVersion: "step-1200"
-  checkpointPath: "/checkpoints/grpo-run04/step-1200"
-  transport:
-    protocol: nccl-rdma                  # nccl-rdma | nixl-rdma
-    sleepLevel: 2                        # 1: 卸载至 CPU RAM; 2: 彻底清空权重供共卡训练复用
-    drainTimeoutSeconds: 30
-    abortInFlightOnTimeout: true
-    flushEPPAndEngineKVCache: true
-    rendezvous:
-      masterAddr: grpo-run04-master.forge-acme.svc
-      masterPort: 29500
-      worldSize: 8
-      groupName: grpo-sync-group
-```
-
-`status`：`phase`（`Idle` / `Draining` / `SyncingWeights` / `FlushingCache` / `Serving` / `Faulted`）、`activePolicyVersion`、`syncedEndpoints`、`totalSyncCount`。
 
 ## ModelRoute
 

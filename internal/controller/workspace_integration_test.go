@@ -175,7 +175,6 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 	var applies atomic.Int64
 	cl := fake.NewClientBuilder().WithScheme(s).
 		WithStatusSubresource(svc, route).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithIndex(&corev1.Pod{}, podServiceIndex, indexPodService).
 		WithObjects(ns, pool, cm, svc, route).
 		WithInterceptorFuncs(workspaceServicePolicyInterceptor(&applies)).

@@ -106,16 +106,6 @@ var _ = BeforeSuite(func() {
 		Scheme:    mgr.GetScheme(),
 	}).SetupWithManager(mgr)).To(Succeed())
 
-	Expect((&LoRABindingReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-	}).SetupWithManager(mgr)).To(Succeed())
-
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.LoRABinding{}).
-		WithValidator(&LoRABindingValidator{Reader: mgr.GetAPIReader()}).
-		Complete()).To(Succeed())
-
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
 		WithDefaulter(&InferenceServiceDefaulter{}).
 		WithValidator(&InferenceServiceValidator{}).
@@ -124,15 +114,6 @@ var _ = BeforeSuite(func() {
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.ModelRoute{}).
 		WithValidator(&ModelRouteValidator{}).
 		Complete()).To(Succeed())
-
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.RolloutChannel{}).
-		WithValidator(&RolloutChannelValidator{}).
-		Complete()).To(Succeed())
-
-	Expect((&RolloutChannelReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr)).To(Succeed())
 
 	Expect((&ModelRouteReconciler{
 		Client: mgr.GetClient(),

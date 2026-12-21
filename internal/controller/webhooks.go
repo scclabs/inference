@@ -36,7 +36,6 @@ import (
 // +kubebuilder:webhook:path=/mutate-infer-scclabs-dev-v1alpha1-inferenceservice,mutating=true,failurePolicy=ignore,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha1,name=minferenceservice.kb.io,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-inferenceservice,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha1,name=vinferenceservice.kb.io,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-modelroute,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=modelroutes,verbs=create;update,versions=v1alpha1,name=vmodelroute.kb.io,admissionReviewVersions=v1
-// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-rolloutchannel,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=rolloutchannels,verbs=create;update,versions=v1alpha1,name=vrolloutchannel.kb.io,admissionReviewVersions=v1
 
 // InferenceServiceDefaulter fills standard enum defaults on InferenceService without
 // touching instanceTypeRef (which is expanded strictly in memory during reconcile).
@@ -181,61 +180,6 @@ func (v *ModelRouteValidator) validate(route *v1.ModelRoute) error {
 			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "ModelRoute"},
 			route.Name,
 			field.ErrorList{field.Invalid(field.NewPath("spec"), route.Name, err.Error())},
-		)
-	}
-	return nil
-}
-
-// RolloutChannelValidator rejects invalid transport parameters at admission time.
-type RolloutChannelValidator struct{}
-
-var _ admission.Validator[*v1.RolloutChannel] = &RolloutChannelValidator{}
-
-func (v *RolloutChannelValidator) ValidateCreate(_ context.Context, ch *v1.RolloutChannel) (admission.Warnings, error) {
-	return nil, v.validate(ch)
-}
-
-func (v *RolloutChannelValidator) ValidateUpdate(_ context.Context, _, ch *v1.RolloutChannel) (admission.Warnings, error) {
-	return nil, v.validate(ch)
-}
-
-func (v *RolloutChannelValidator) ValidateDelete(_ context.Context, _ *v1.RolloutChannel) (admission.Warnings, error) {
-	return nil, nil
-}
-
-const kindRolloutChannel = "RolloutChannel"
-
-func (v *RolloutChannelValidator) validate(ch *v1.RolloutChannel) error {
-	if ch.Spec.Transport.DrainTimeoutSeconds < 0 {
-		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindRolloutChannel},
-			ch.Name,
-			field.ErrorList{field.Invalid(field.NewPath("spec", "transport", "drainTimeoutSeconds"),
-				ch.Spec.Transport.DrainTimeoutSeconds, "must be non-negative")},
-		)
-	}
-	if p := ch.Spec.Transport.Protocol; p != "" && p != rolloutProtocolNCCL && p != rolloutProtocolNIXL {
-		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindRolloutChannel},
-			ch.Name,
-			field.ErrorList{field.NotSupported(field.NewPath("spec", "transport", "protocol"),
-				p, []string{rolloutProtocolNCCL, rolloutProtocolNIXL})},
-		)
-	}
-	if lvl := ch.Spec.Transport.SleepLevel; lvl != 0 && lvl != 1 && lvl != 2 {
-		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindRolloutChannel},
-			ch.Name,
-			field.ErrorList{field.NotSupported(field.NewPath("spec", "transport", "sleepLevel"),
-				lvl, []string{"1", "2"})},
-		)
-	}
-	if rdzv := ch.Spec.Transport.Rendezvous; rdzv != nil && rdzv.MasterPort != 0 && (rdzv.MasterPort < 1 || rdzv.MasterPort > 65535) {
-		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindRolloutChannel},
-			ch.Name,
-			field.ErrorList{field.Invalid(field.NewPath("spec", "transport", "rendezvous", "masterPort"),
-				rdzv.MasterPort, "must be in [1, 65535]")},
 		)
 	}
 	return nil

@@ -18,10 +18,6 @@ package controller
 
 import (
 	"context"
-	"errors"
-	"net/http"
-	"net/http/httptest"
-	"slices"
 	"testing"
 	"time"
 
@@ -36,11 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/rollout"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -162,120 +155,6 @@ func TestNextServiceCronRequeue(t *testing.T) {
 	}
 }
 
-type fakeRolloutCoordinator struct {
-	steps   []string
-	failOn  string
-	lastReq rollout.SyncRequest
-}
-
-func (f *fakeRolloutCoordinator) Drain(_ context.Context, req rollout.SyncRequest) error {
-	f.lastReq = req
-	f.steps = append(f.steps, "drain")
-	if f.failOn == "drain" {
-		return errors.New("drain timeout")
-	}
-	return nil
-}
-
-func (f *fakeRolloutCoordinator) SyncWeights(_ context.Context, _ rollout.SyncRequest) error {
-	f.steps = append(f.steps, "sync")
-	if f.failOn == "sync" {
-		return errors.New("nccl failure")
-	}
-	return nil
-}
-
-func (f *fakeRolloutCoordinator) FlushCache(_ context.Context, _ rollout.SyncRequest) error {
-	f.steps = append(f.steps, "flush")
-	if f.failOn == "flush" {
-		return errors.New("flush error")
-	}
-	return nil
-}
-
-func TestRolloutChannelCoordinatorStateMachine(t *testing.T) {
-	s := newFeaturesScheme(t)
-	svc := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-pool", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
-			PoolMode: v1.PoolModeRLRollout,
-			Engine:   v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
-		},
-	}
-	ch := &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-chan", Namespace: "default"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:        v1.ObjectRef{Name: "grpo-1"},
-			RolloutServiceRef:   v1.ObjectRef{Name: "rl-pool"},
-			TargetPolicyVersion: "step-100",
-		},
-	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, ch).WithStatusSubresource(ch).Build()
-	coord := &fakeRolloutCoordinator{}
-	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
-
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan"}}
-	for range 3 {
-		if _, err := r.Reconcile(context.Background(), req); err != nil {
-			t.Fatalf("Reconcile error: %v", err)
-		}
-	}
-	if !slices.Equal(coord.steps, []string{"drain", "sync", "flush"}) {
-		t.Errorf("steps = %v, want [drain sync flush]", coord.steps)
-	}
-	var cur v1.RolloutChannel
-	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "rl-chan"}, &cur)
-	if cur.Status.Phase != v1.RolloutChannelServing || cur.Status.ActivePolicyVersion != "step-100" || cur.Status.TotalSyncCount != 1 {
-		t.Errorf("unexpected status: %+v", cur.Status)
-	}
-
-	// Failure path enters Faulted on step 2 (sync).
-	coord.failOn = "sync"
-	cur.Spec.TargetPolicyVersion = "step-200"
-	_ = cl.Update(context.Background(), &cur)
-	for range 2 {
-		if _, err := r.Reconcile(context.Background(), req); err != nil {
-			t.Fatalf("Reconcile failure path error: %v", err)
-		}
-	}
-	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "rl-chan"}, &cur)
-	if cur.Status.Phase != v1.RolloutChannelFaulted {
-		t.Errorf("phase = %s, want Faulted", cur.Status.Phase)
-	}
-}
-
-func TestHTTPCoordinatorCallsEndpoints(t *testing.T) {
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.Path)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	coord := &rollout.HTTPCoordinator{Client: srv.Client()}
-	req := rollout.SyncRequest{
-		EngineEndpoints:          []string{srv.URL},
-		Protocol:                 "nccl-rdma",
-		SleepLevel:               1,
-		TargetPolicyVersion:      "step-50",
-		DrainTimeout:             10 * time.Second,
-		FlushEPPAndEngineKVCache: true,
-	}
-	if err := coord.Drain(context.Background(), req); err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if err := coord.SyncWeights(context.Background(), req); err != nil {
-		t.Fatalf("SyncWeights: %v", err)
-	}
-	if err := coord.FlushCache(context.Background(), req); err != nil {
-		t.Fatalf("FlushCache: %v", err)
-	}
-	want := []string{"/sleep", "/update_weights", "/reset_prefix_cache", "/wake_up"}
-	if !slices.Equal(paths, want) {
-		t.Errorf("called paths = %v, want %v", paths, want)
-	}
-}
-
 func TestAllAdmissionWebhooks(t *testing.T) {
 	ctx := context.Background()
 
@@ -310,27 +189,5 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 		},
 	}); err == nil {
 		t.Errorf("expected ModelRouteValidator to reject total weight 0")
-	}
-
-	// RolloutChannelValidator rejects unsupported protocol and invalid sleepLevel.
-	if _, err := (&RolloutChannelValidator{}).ValidateCreate(ctx, &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:      v1.ObjectRef{Name: "t1"},
-			RolloutServiceRef: v1.ObjectRef{Name: "s1"},
-			Transport:         v1.RolloutTransportSpec{Protocol: "grpc-invalid"},
-		},
-	}); err == nil {
-		t.Errorf("expected RolloutChannelValidator to reject invalid protocol")
-	}
-	if _, err := (&RolloutChannelValidator{}).ValidateCreate(ctx, &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "c2", Namespace: "default"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:      v1.ObjectRef{Name: "t1"},
-			RolloutServiceRef: v1.ObjectRef{Name: "s1"},
-			Transport:         v1.RolloutTransportSpec{SleepLevel: 3},
-		},
-	}); err == nil {
-		t.Errorf("expected RolloutChannelValidator to reject sleepLevel=3")
 	}
 }

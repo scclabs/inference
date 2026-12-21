@@ -100,15 +100,6 @@ var (
 		[]string{labelNamespace, labelName},
 	)
 
-	// ServiceActiveLoRAs reports the number of active LoRA adapters attached to a base InferenceService.
-	ServiceActiveLoRAs = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "infersvc_service_active_loras",
-			Help: "Number of active LoRABindings attached to an InferenceService.",
-		},
-		[]string{labelNamespace, labelName},
-	)
-
 	// ColdStartDuration observes the time from InferenceService creation to Ready phase.
 	ColdStartDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -154,7 +145,6 @@ func init() {
 		ServicePhase,
 		ServiceReadyReplicas,
 		ServiceDesiredReplicas,
-		ServiceActiveLoRAs,
 		ColdStartDuration,
 		ReconcileErrors,
 		HardwareFaultIsolations,
@@ -193,7 +183,6 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	}
 	ServiceReadyReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.ReadyReplicas))
 	ServiceDesiredReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.DesiredReplicas))
-	ServiceActiveLoRAs.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.ActiveLoRABindings))
 }
 
 func updateAggregatedPhase(namespace, name, poolMode, engine string, phase v1.ServicePhase) {
@@ -239,5 +228,4 @@ func DeleteServiceMetrics(namespace, name string) {
 	ServicePhase.DeletePartialMatch(match)
 	ServiceReadyReplicas.DeleteLabelValues(namespace, name)
 	ServiceDesiredReplicas.DeleteLabelValues(namespace, name)
-	ServiceActiveLoRAs.DeleteLabelValues(namespace, name)
 }

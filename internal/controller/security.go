@@ -35,7 +35,6 @@ const (
 	crossNamespaceDeniedReason = "CrossNamespaceDenied"
 	gatewayAPIGroup            = "gateway.networking.k8s.io"
 	gatewayAPIV1Beta1          = "v1beta1"
-	trainJobAPIGroup           = "trainjob.scclabs.dev"
 )
 
 var referenceGrantGVKs = []schema.GroupVersionKind{

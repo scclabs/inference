@@ -294,7 +294,6 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(s).
 		WithStatusSubresource(svc).
-		WithIndex(&v1.LoRABinding{}, loRABindingBaseIndex, indexLoRABindingBase).
 		WithIndex(&corev1.Pod{}, podServiceIndex, indexPodService).
 		WithObjects(ns, pool, cm, svc).
 		Build()

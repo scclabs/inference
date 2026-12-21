@@ -124,15 +124,6 @@ security:
 # Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
 
-# Direct HTTP engine control calls (/sleep, /update_weights, /reset_prefix_cache, /wake_up) in RolloutChannel.
-rolloutHTTPControl: false
-rollout:
-  maxConcurrency: 32
-  defaultTrainTaskGroup: "trainjob.scclabs.dev"
-  defaultTrainTaskKind: "TrainTask"
-  tlsSecretName: ""
-  bearerTokenSecretName: ""
-
 metrics:
   enabled: true
   port: 8080

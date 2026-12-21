@@ -140,99 +140,16 @@ var _ = Describe("InferSvc controllers", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
-	It("reconciles LoRABinding for SharedMultiLoRA and rejects non-MultiLoRA targets", func() {
-		baseSvc := &v1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "lora-base", Namespace: "default"},
+	It("reconciles ModelRoute", func() {
+		servingSvc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "qwen-serving-pool", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				PoolMode: v1.PoolModeSharedMultiLoRA,
-				Engine:   v1.InferEngineSpec{Image: testEngineImage},
-				MultiLoRA: &v1.MultiLoRASpec{
-					Enabled:                  true,
-					MaxActiveLoRAsPerReplica: 8,
-					MaxLoRARank:              64,
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, baseSvc)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, baseSvc) })
-
-		binding := &v1.LoRABinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "finance-lora", Namespace: "default"},
-			Spec: v1.LoRABindingSpec{
-				ExposedModelName:     "llama-finance-v1",
-				AdapterArtifactRef:   v1.ObjectRef{Name: "finance-adapter"},
-				TargetBaseServiceRef: v1.ObjectRef{Name: baseSvc.Name},
-			},
-		}
-		Expect(k8sClient.Create(ctx, binding)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
-
-		Eventually(func(g Gomega) {
-			var cur v1.LoRABinding
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: binding.Name, Namespace: binding.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.LoRAPhaseActive))
-			g.Expect(cur.Status.RegisteredInEPP).To(BeTrue())
-		}, testTimeout, testInterval).Should(Succeed())
-
-		var cm corev1.ConfigMap
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: baseSvc.Name + "-lora-bindings", Namespace: "default"}, &cm)
-		}, testTimeout, testInterval).Should(Succeed())
-		Expect(cm.Data["adapters.json"]).To(ContainSubstring("llama-finance-v1"))
-
-		badBinding := &v1.LoRABinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "missing-target-lora", Namespace: "default"},
-			Spec: v1.LoRABindingSpec{
-				ExposedModelName:     "orphan-lora",
-				AdapterArtifactRef:   v1.ObjectRef{Name: "orphan-adapter"},
-				TargetBaseServiceRef: v1.ObjectRef{Name: "nonexistent-svc"},
-			},
-		}
-		Expect(k8sClient.Create(ctx, badBinding)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, badBinding) })
-
-		Eventually(func(g Gomega) {
-			var cur v1.LoRABinding
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: badBinding.Name, Namespace: badBinding.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.LoRAPhaseFailed))
-		}, testTimeout, testInterval).Should(Succeed())
-	})
-
-	It("reconciles RolloutChannel and ModelRoute", func() {
-		rlSvc := &v1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "rl-actor-pool", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
-				PoolMode: v1.PoolModeRLRollout,
+				PoolMode: v1.PoolModePublicMaaS,
 				Engine:   v1.InferEngineSpec{Image: testEngineImage},
 			},
 		}
-		Expect(k8sClient.Create(ctx, rlSvc)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, rlSvc) })
-
-		rchan := &v1.RolloutChannel{
-			ObjectMeta: metav1.ObjectMeta{Name: "grpo-sync", Namespace: "default"},
-			Spec: v1.RolloutChannelSpec{
-				TrainTaskRef:        v1.ObjectRef{Name: "grpo-step-1"},
-				RolloutServiceRef:   v1.ObjectRef{Name: rlSvc.Name},
-				TargetPolicyVersion: "step-100",
-				CheckpointPath:      "/checkpoints/step-100",
-				Transport: v1.RolloutTransportSpec{
-					Protocol:   "nccl-rdma",
-					SleepLevel: 2,
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, rchan)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, rchan) })
-
-		Eventually(func(g Gomega) {
-			var cur v1.RolloutChannel
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: rchan.Name, Namespace: rchan.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.RolloutChannelServing))
-			g.Expect(cur.Status.ActivePolicyVersion).To(Equal("step-100"))
-			g.Expect(cur.Status.SyncedEndpoints).To(Equal(int32(1)))
-			g.Expect(cur.Status.TotalSyncCount).To(Equal(int64(1)))
-		}, testTimeout, testInterval).Should(Succeed())
+		Expect(k8sClient.Create(ctx, servingSvc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, servingSvc) })
 
 		mroute := &v1.ModelRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-public", Namespace: "default"},
@@ -240,7 +157,7 @@ var _ = Describe("InferSvc controllers", func() {
 				ModelName:  "qwen-72b",
 				Visibility: v1.RouteVisibilityPublic,
 				Backends: []v1.RouteBackend{
-					{ServiceRef: v1.ObjectRef{Name: rlSvc.Name}, Weight: 100},
+					{ServiceRef: v1.ObjectRef{Name: servingSvc.Name}, Weight: 100},
 				},
 			},
 		}

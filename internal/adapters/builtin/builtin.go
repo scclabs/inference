@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package builtin provides standalone, zero-external-CRD resolvers for PVC/StorageURI
-// models, native LoRA sources, and disabled flavor adapters.
+// models and disabled flavor adapters.
 package builtin
 
 import (
@@ -70,17 +70,6 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceServ
 		Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve modelRef.name %q",
 			svc.Spec.ModelRef.Name),
 	}, nil
-}
-
-// AdapterArtifactResolver validates native LoRAAdapterSource bindings without touching ModelHub.
-type AdapterArtifactResolver struct{}
-
-// ValidateAdapter implements ports.AdapterArtifactResolver.
-func (AdapterArtifactResolver) ValidateAdapter(_ context.Context, binding *v1.LoRABinding, _ *v1.InferenceService) (string, error) {
-	if err := inferpack.ValidateLoRABinding(binding); err != nil {
-		return ports.ReasonIncompatibleAdapter, err
-	}
-	return "", nil
 }
 
 // DisabledFlavorResolver reports an explicit error whenever spec.instanceTypeRef is

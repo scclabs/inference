@@ -18,7 +18,6 @@ package inferpack
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -229,30 +228,6 @@ func TestCompileDeterminismAndNoInputMutation(t *testing.T) {
 	}
 }
 
-func TestValidateLoRABindingNativeAdapterSource(t *testing.T) {
-	b := &v1.LoRABinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "pvc-lora", Namespace: "team-a"},
-		Spec: v1.LoRABindingSpec{
-			ExposedModelName: "team-a/lora-v1",
-			AdapterSource:    &v1.LoRAAdapterSource{PVCName: "lora-pvc", SubPath: "v1"},
-			TargetBaseServiceRef: v1.ObjectRef{
-				Name: "base-svc",
-			},
-		},
-	}
-	if err := ValidateLoRABinding(b); err != nil {
-		t.Fatalf("native PVC LoRABinding should validate: %v", err)
-	}
-	b.Spec.AdapterSource.SubPath = "../escape"
-	if err := ValidateLoRABinding(b); err == nil {
-		t.Fatal("expected path traversal in adapterSource.subPath to be rejected")
-	}
-	b.Spec.AdapterSource = nil
-	if err := ValidateLoRABinding(b); err == nil {
-		t.Fatal("expected LoRABinding with neither adapterArtifactRef nor adapterSource to be rejected")
-	}
-}
-
 func TestRenderHTTPRouteDefaultGatewaySectionNameAndBackendKindFallback(t *testing.T) {
 	route := &v1.ModelRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-llm-route", Namespace: "infra-llm"},
@@ -337,14 +312,6 @@ func FuzzSecurityAndRouteValidators(f *testing.F) {
 			Spec: v1.ModelRouteSpec{
 				ModelName: modelName,
 				Backends:  []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Name: "svc"}, Weight: weight}},
-			},
-		})
-		_ = ValidateLoRABinding(&v1.LoRABinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "l", Namespace: ns},
-			Spec: v1.LoRABindingSpec{
-				ExposedModelName:     modelName,
-				AdapterSource:        &v1.LoRAAdapterSource{StorageURI: rawURL, SubPath: strings.TrimSpace(query)},
-				TargetBaseServiceRef: v1.ObjectRef{Name: "base"},
 			},
 		})
 	})

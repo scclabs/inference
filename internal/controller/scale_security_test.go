@@ -23,8 +23,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/metrics"
@@ -120,49 +118,6 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 	svc.Spec.Autoscaling.PrometheusAddress = "http://mrm-prom-server.mon.svc:80"
 	if _, err := v.ValidateCreate(ctx, svc); err != nil {
 		t.Errorf("expected allowlisted config to pass, got %v", err)
-	}
-}
-
-func TestRolloutChannelAsyncStepwiseStateMachine(t *testing.T) {
-	s := newFeaturesScheme(t)
-	svc := &v1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-pool-async", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
-			PoolMode: v1.PoolModeRLRollout,
-			Engine:   v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
-		},
-	}
-	ch := &v1.RolloutChannel{
-		ObjectMeta: metav1.ObjectMeta{Name: "rl-chan-async", Namespace: "default"},
-		Spec: v1.RolloutChannelSpec{
-			TrainTaskRef:        v1.ObjectRef{Name: "actor-1"},
-			TrainTaskAPIGroup:   "custom.ai",
-			TrainTaskKind:       "ActorJob",
-			RolloutServiceRef:   v1.ObjectRef{Name: "rl-pool-async"},
-			TargetPolicyVersion: "step-99",
-		},
-	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, ch).WithStatusSubresource(ch).Build()
-	coord := &fakeRolloutCoordinator{}
-	r := &RolloutChannelReconciler{Client: cl, APIReader: cl, Scheme: s, Coordinator: coord}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "rl-chan-async"}}
-
-	res1, err := r.Reconcile(context.Background(), req)
-	if err != nil || res1.RequeueAfter == 0 {
-		t.Fatalf("step 1: res=%+v err=%v, want RequeueAfter>0", res1, err)
-	}
-	res2, err := r.Reconcile(context.Background(), req)
-	if err != nil || res2.RequeueAfter == 0 {
-		t.Fatalf("step 2: res=%+v err=%v, want RequeueAfter>0", res2, err)
-	}
-	res3, err := r.Reconcile(context.Background(), req)
-	if err != nil || res3.RequeueAfter != 0 {
-		t.Fatalf("step 3: res=%+v err=%v, want final Serving", res3, err)
-	}
-	var cur v1.RolloutChannel
-	_ = cl.Get(context.Background(), req.NamespacedName, &cur)
-	if cur.Status.Phase != v1.RolloutChannelServing || cur.Status.ActivePolicyVersion != "step-99" {
-		t.Errorf("final status = %+v", cur.Status)
 	}
 }
 

@@ -1,8 +1,6 @@
 # This yaml file is used to manage CRDs via kustomize.
 resources:
 - bases/infer.scclabs.dev_inferenceservices.yaml
-- bases/infer.scclabs.dev_lorabindings.yaml
-- bases/infer.scclabs.dev_rolloutchannels.yaml
 - bases/infer.scclabs.dev_modelroutes.yaml
 
 configurations:

@@ -56,26 +56,6 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha1-lorabinding
-  failurePolicy: Fail
-  name: vlorabinding.kb.io
-  rules:
-  - apiGroups:
-    - infer.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - lorabindings
-  sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
       path: /validate-infer-scclabs-dev-v1alpha1-modelroute
   failurePolicy: Fail
   name: vmodelroute.kb.io
@@ -89,24 +69,4 @@ webhooks:
     - UPDATE
     resources:
     - modelroutes
-  sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha1-rolloutchannel
-  failurePolicy: Fail
-  name: vrolloutchannel.kb.io
-  rules:
-  - apiGroups:
-    - infer.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - rolloutchannels
   sideEffects: None

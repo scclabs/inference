@@ -32,8 +32,6 @@ const (
 	ReasonModelSourceUnavailable = "ModelSourceUnavailable"
 	// ReasonCrossNamespaceDenied indicates a cross-namespace reference was rejected by policy.
 	ReasonCrossNamespaceDenied = "CrossNamespaceDenied"
-	// ReasonIncompatibleAdapter indicates a LoRA adapter violates rank or base model digest constraints.
-	ReasonIncompatibleAdapter = "IncompatibleAdapter"
 )
 
 // ModelMountResult reports resolved weight storage and readiness for an InferenceService.
@@ -57,11 +55,6 @@ type AuthorizeCrossNamespaceFunc func(
 // ModelSourceResolver resolves spec.modelRef into a mountable ModelMountSpec.
 type ModelSourceResolver interface {
 	ResolveModel(ctx context.Context, svc *v1.InferenceService) (ModelMountResult, error)
-}
-
-// AdapterArtifactResolver validates a LoRABinding's adapter artifact against a base InferenceService.
-type AdapterArtifactResolver interface {
-	ValidateAdapter(ctx context.Context, binding *v1.LoRABinding, baseSvc *v1.InferenceService) (reason string, err error)
 }
 
 // FlavorResolver resolves spec.instanceTypeRef into a read-only in-memory InstanceTypeShape

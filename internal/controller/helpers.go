@@ -117,8 +117,6 @@ func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
 		return &appsv1.Deployment{}, true
 	case *corev1.Service:
 		return &corev1.Service{}, true
-	case *corev1.ConfigMap:
-		return &corev1.ConfigMap{}, true
 	case *corev1.ServiceAccount:
 		return &corev1.ServiceAccount{}, true
 	case *policyv1.PodDisruptionBudget:
@@ -172,29 +170,6 @@ func invalidateFingerprintOnDrift(base predicate.Predicate, fp *FingerprintCache
 			return base.Generic(e)
 		},
 	}
-}
-
-// applyConfigMapIfChanged skips server-side apply when the cached ConfigMap
-// already has matching Data, Labels, and controller OwnerReference.
-func applyConfigMapIfChanged(
-	ctx context.Context,
-	c client.Client,
-	scheme *runtime.Scheme,
-	owner client.Object,
-	cm *corev1.ConfigMap,
-) error {
-	var existing corev1.ConfigMap
-	err := c.Get(ctx, client.ObjectKeyFromObject(cm), &existing)
-	if err == nil &&
-		metav1.IsControlledBy(&existing, owner) &&
-		maps.Equal(existing.Data, cm.Data) &&
-		maps.Equal(existing.Labels, cm.Labels) {
-		return nil
-	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return applyOwnedTyped(ctx, c, scheme, owner, cm)
 }
 
 func serverSideApplyOwned(
@@ -292,39 +267,14 @@ func ensureFieldIndex(mgr ctrl.Manager, obj client.Object, field string, extract
 
 // specOrMetaChangedPredicate triggers reconciliation on Create, Delete, Spec
 // Generation changes, Label changes, or Annotation changes, suppressing status-only
-// update storms. Do NOT attach this to ConfigMap or Service watches because Kubernetes
-// does not increment metadata.generation when ConfigMap.Data or Service.Spec changes.
+// update storms. Do NOT attach this to Service watches because Kubernetes does not
+// increment metadata.generation when Service.Spec changes.
 func specOrMetaChangedPredicate() predicate.Predicate {
 	return predicate.Or(
 		predicate.GenerationChangedPredicate{},
 		predicate.LabelChangedPredicate{},
 		predicate.AnnotationChangedPredicate{},
 	)
-}
-
-// configMapChangedPredicate wakes reconcilers on external ConfigMap Data, BinaryData,
-// Labels, Annotations, or OwnerReferences drift even though metadata.generation stays constant.
-func configMapChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
-				return true
-			}
-			oldCM, ok1 := e.ObjectOld.(*corev1.ConfigMap)
-			newCM, ok2 := e.ObjectNew.(*corev1.ConfigMap)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return !maps.Equal(oldCM.Data, newCM.Data) ||
-				!equality.Semantic.DeepEqual(oldCM.BinaryData, newCM.BinaryData) ||
-				!maps.Equal(oldCM.Labels, newCM.Labels) ||
-				!maps.Equal(oldCM.Annotations, newCM.Annotations) ||
-				!equality.Semantic.DeepEqual(oldCM.OwnerReferences, newCM.OwnerReferences)
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
 }
 
 // serviceChangedPredicate wakes InferenceService on external Service Spec, Labels,
@@ -390,53 +340,6 @@ func lwsChangedPredicate() predicate.Predicate {
 			oldReady, _, _ := unstructured.NestedInt64(oldU.Object, "status", "readyReplicas")
 			newReady, _, _ := unstructured.NestedInt64(newU.Object, "status", "readyReplicas")
 			return oldReady != newReady
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
-}
-
-// loRABindingChangedPredicate wakes InferenceService when a LoRABinding changes
-// generation or transitions into/out of Active phase.
-func loRABindingChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
-				return true
-			}
-			oldB, ok1 := e.ObjectOld.(*v1.LoRABinding)
-			newB, ok2 := e.ObjectNew.(*v1.LoRABinding)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return (oldB.Status.Phase == v1.LoRAPhaseActive) != (newB.Status.Phase == v1.LoRAPhaseActive)
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
-}
-
-// baseServiceForLoRAPredicate wakes LoRABindingReconciler only when the target
-// InferenceService changes generation, annotations (cross-namespace policy), or
-// LoRA-relevant status fields (ReadyReplicas, ActiveModelDigest).
-func baseServiceForLoRAPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
-				return true
-			}
-			if !maps.Equal(e.ObjectNew.GetAnnotations(), e.ObjectOld.GetAnnotations()) {
-				return true
-			}
-			oldSvc, ok1 := e.ObjectOld.(*v1.InferenceService)
-			newSvc, ok2 := e.ObjectNew.(*v1.InferenceService)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return oldSvc.Status.ReadyReplicas != newSvc.Status.ReadyReplicas ||
-				oldSvc.Status.ActiveModelDigest != newSvc.Status.ActiveModelDigest
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

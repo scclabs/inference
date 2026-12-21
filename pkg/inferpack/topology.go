@@ -651,18 +651,6 @@ func engineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32, mn mul
 		if svc.Spec.Engine.GPUMemoryUtilization != "" {
 			args = append(args, "--gpu-memory-utilization="+svc.Spec.Engine.GPUMemoryUtilization)
 		}
-		if svc.Spec.MultiLoRA != nil && svc.Spec.MultiLoRA.Enabled {
-			args = append(args, "--enable-lora")
-			if svc.Spec.MultiLoRA.MaxActiveLoRAsPerReplica > 0 {
-				args = append(args, "--max-loras="+strconv.Itoa(int(svc.Spec.MultiLoRA.MaxActiveLoRAsPerReplica)))
-			}
-			if svc.Spec.MultiLoRA.MaxCPULoRAsPerReplica > 0 {
-				args = append(args, "--max-cpu-loras="+strconv.Itoa(int(svc.Spec.MultiLoRA.MaxCPULoRAsPerReplica)))
-			}
-			if svc.Spec.MultiLoRA.MaxLoRARank > 0 {
-				args = append(args, "--max-lora-rank="+strconv.Itoa(int(svc.Spec.MultiLoRA.MaxLoRARank)))
-			}
-		}
 		if svc.Spec.RoutingAndCache.KVCacheRoutingMode == v1.KVCacheRoutingPreciseEvents {
 			args = append(args, `--kv-events-config={"enable_kv_cache_events":true}`)
 		}

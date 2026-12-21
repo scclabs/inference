@@ -3,7 +3,7 @@
 ## 常用检查命令
 
 ```bash
-kubectl get isvc,lora,rchan,mroute -A
+kubectl get isvc,mroute -A
 kubectl get isvc <name> -o jsonpath='{.status}' | jq .
 kubectl get podgroups.scheduling.volcano.sh -A
 kubectl get inferencepools.inference.networking.k8s.io -A
