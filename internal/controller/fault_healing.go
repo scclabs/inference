@@ -45,7 +45,6 @@ var defaultUnhealthyNodeConditions = []string{
 // DefaultUnhealthyNodeTaints lists node taint key[=value] pairs recognized as fatal hardware faults.
 var DefaultUnhealthyNodeTaints = []string{
 	"nvidia.com/gpu=unhealthy",
-	"nodehealth.scclabs.dev/unhealthy",
 	"node.kubernetes.io/out-of-service",
 }
 

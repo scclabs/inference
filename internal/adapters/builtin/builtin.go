@@ -35,14 +35,27 @@ type ModelSourceResolver struct{}
 // ResolveModel implements spi.ModelSourceResolver.
 func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
 	mount := inferpack.ModelMountSpec{
-		PVCName:   svc.Spec.ModelRef.PVCName,
-		SubPath:   svc.Spec.ModelRef.SubPath,
-		MountPath: svc.Spec.ModelRef.MountPath,
+		PVCName:            svc.Spec.ModelRef.PVCName,
+		SubPath:            svc.Spec.ModelRef.SubPath,
+		MountPath:          svc.Spec.ModelRef.MountPath,
+		OCIImage:           strings.TrimSpace(svc.Spec.ModelRef.OCIImage),
+		OCIImagePullPolicy: svc.Spec.ModelRef.OCIImagePullPolicy,
 	}
 	if mount.MountPath == "" {
 		mount.MountPath = inferpack.DefaultModelMountPath
 	}
-	if svc.Spec.ModelRef.Name == "" {
+	if mount.OCIImage != "" {
+		return spi.ModelMountResult{
+			Mount:   mount,
+			Ready:   true,
+			Message: "Native OCI ImageVolume configured",
+		}, nil
+	}
+	extName := strings.TrimSpace(svc.Spec.ModelRef.Name)
+	if extName == "" && svc.Spec.ModelRef.ExternalRef != nil {
+		extName = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Name)
+	}
+	if extName == "" {
 		if svc.Spec.ModelRef.StorageURI != "" && mount.PVCName == "" {
 			return spi.ModelMountResult{
 				Mount:   mount,
@@ -60,15 +73,15 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceServ
 		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
-			Message: "ModelHub adapter disabled; proceeding with direct PVC configuration",
+			Message: "External model adapter disabled; proceeding with direct PVC configuration",
 		}, nil
 	}
 	return spi.ModelMountResult{
 		Mount:  mount,
 		Ready:  false,
 		Reason: spi.ReasonModelSourceUnavailable,
-		Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve modelRef.name %q",
-			svc.Spec.ModelRef.Name),
+		Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve external model %q",
+			extName),
 	}, nil
 }
 

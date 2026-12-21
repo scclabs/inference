@@ -329,7 +329,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	}
 	hasSpotTol := false
 	for _, tol := range podSpec.Tolerations {
-		if tol.Key == "scclabs.dev/spot" {
+		if tol.Key == DefaultSpotTolerationKey {
 			hasSpotTol = true
 		}
 	}

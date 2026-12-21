@@ -116,7 +116,7 @@ func (p *PrometheusActivityProbe) LastActiveTime(ctx context.Context, svc *v1.In
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode >= 300 {
-		return annTS, fmt.Errorf("Prometheus activity query returned HTTP %d", resp.StatusCode)
+		return annTS, fmt.Errorf("prometheus activity query returned HTTP %d", resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPromResponseBytes))
@@ -128,7 +128,7 @@ func (p *PrometheusActivityProbe) LastActiveTime(ctx context.Context, svc *v1.In
 		return annTS, fmt.Errorf("decode Prometheus activity response: %w", err)
 	}
 	if parsed.Status != "success" {
-		return annTS, fmt.Errorf("Prometheus activity query status %q", parsed.Status)
+		return annTS, fmt.Errorf("prometheus activity query status %q", parsed.Status)
 	}
 
 	active := false

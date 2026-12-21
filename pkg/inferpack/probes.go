@@ -68,12 +68,10 @@ func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
 	return nil
 }
 
-// engineHTTPProbes returns the readiness, startup, and liveness probes for an engine container.
-func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *corev1.Probe) {
-	return engineHTTPProbesWithRegistry(svc, nil)
-}
-
-func engineHTTPProbesWithRegistry(svc *v1.InferenceService, reg *EngineProfileRegistry) (readiness, startup, liveness *corev1.Probe) {
+func engineHTTPProbesWithRegistry(
+	svc *v1.InferenceService,
+	reg *EngineProfileRegistry,
+) (readiness, startup, liveness *corev1.Probe) {
 	port := EffectiveServingPort(svc)
 	defaultReadyPath := engineHealthPath
 	defaultLivePath := engineHealthPath

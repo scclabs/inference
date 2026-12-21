@@ -2,6 +2,205 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
+  name: clusterinferenceflavors.infer.scclabs.dev
+  labels:
+    {{- include "infersvc.labels" . | nindent 4 }}
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+    {{- if .Values.crds.keep }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+spec:
+  group: infer.scclabs.dev
+  names:
+    kind: ClusterInferenceFlavor
+    listKind: ClusterInferenceFlavorList
+    plural: clusterinferenceflavors
+    shortNames:
+    - cif
+    singular: clusterinferenceflavor
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.cpu
+      name: CPU
+      type: string
+    - jsonPath: .spec.memory
+      name: Memory
+      type: string
+    - jsonPath: .spec.accelerator.count
+      name: Accel
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ClusterInferenceFlavor is a built-in cluster-scoped read-only compute flavor
+          referenced by InferenceService.spec.flavorRef.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ClusterInferenceFlavorSpec defines a cluster-administrator-curated compute,
+              accelerator, high-speed fabric, and placement profile expanded read-only into
+              referencing InferenceServices in memory.
+            properties:
+              accelerator:
+                description: Accelerator specifies the per-worker accelerator shape
+                  (GPU/NPU/TPU or DRA claim).
+                properties:
+                  count:
+                    description: Count sets the number of accelerators requested per
+                      worker Pod.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  productLabelKey:
+                    description: |-
+                      ProductLabelKey explicitly names the node product selector label key
+                      (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+                      inferred when omitted.
+                    type: string
+                  productLabelValue:
+                    description: ProductLabelValue sets the node product selector
+                      label value paired with ProductLabelKey.
+                    type: string
+                  resourceClaimTemplateName:
+                    description: ResourceClaimTemplateName wires a Kubernetes DRA
+                      ResourceClaimTemplate onto worker Pods.
+                    type: string
+                  resourceName:
+                    default: nvidia.com/gpu
+                    description: |-
+                      ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+                      or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+                    type: string
+                required:
+                - count
+                type: object
+              cpu:
+                description: CPU specifies the per-worker CPU request/limit quantity
+                  (e.g. "16").
+                type: string
+              memory:
+                description: Memory specifies the per-worker memory request/limit
+                  quantity (e.g. "128Gi").
+                type: string
+              networkDevice:
+                description: NetworkDevice specifies the per-worker high-speed fabric
+                  shape (IB, Multus, HostNetwork, EFA).
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: Annotations carries Multus CNI Pod annotations when
+                      Mode is Multus.
+                    type: object
+                  count:
+                    description: Count sets the number of fabric devices requested
+                      per worker Pod.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  envOverrides:
+                    additionalProperties:
+                      type: string
+                    description: EnvOverrides injects fabric-specific environment
+                      variables (replacing default NCCL_* hints).
+                    type: object
+                  mode:
+                    description: 'Mode selects how the fabric attaches to worker Pods:
+                      IB (secure default), Multus, or HostNetwork.'
+                    enum:
+                    - HostNetwork
+                    - Multus
+                    - IB
+                    type: string
+                  resourceName:
+                    default: rdma/hca
+                    description: |-
+                      ResourceName selects the extended network device resource (default "rdma/hca",
+                      or e.g. "vpc.amazonaws.com/efa").
+                    type: string
+                type: object
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: NodeSelector constrains worker Pods to matching nodes.
+                type: object
+              shmRatio:
+                description: ShmRatio sets /dev/shm size relative to Memory (default
+                  "0.5").
+                type: string
+              tolerations:
+                description: Tolerations allow worker Pods to schedule onto tainted
+                  accelerator nodes.
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
   name: inferenceservices.infer.scclabs.dev
   labels:
     {{- include "infersvc.labels" . | nindent 4 }}
@@ -567,6 +766,27 @@ spec:
                   - port
                   type: object
                 type: array
+              flavorRef:
+                description: |-
+                  FlavorRef references a cluster-scoped compute flavor (defaults to built-in
+                  ClusterInferenceFlavor, or an external flavor adapter via apiGroup/kind).
+                  Expanded strictly in memory without mutating user spec; recorded in status.flavor.
+                properties:
+                  apiGroup:
+                    description: APIGroup selects the target resource API group (defaults
+                      to infer.scclabs.dev when empty).
+                    type: string
+                  kind:
+                    description: Kind selects the target resource kind (defaults to
+                      ClusterInferenceFlavor when empty).
+                    type: string
+                  name:
+                    description: Name of the target resource.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
               initContainers:
                 description: InitContainers declares extra init containers run before
                   the engine container.
@@ -2151,10 +2371,8 @@ spec:
                 type: array
               instanceTypeRef:
                 description: |-
-                  InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
-                  InstanceType flavor. When set, the flavor seeds
-                  topology.resourcesPerWorker (and each disaggregated pool that leaves them
-                  unset) and contributes its nodeSelector and tolerations to scheduling in memory only.
+                  InstanceTypeRef names a cluster-scoped flavor resolved via the optional external
+                  flavor adapter. Expanded strictly in memory and recorded in status.instanceType.
                 type: string
               lifecycle:
                 description: Lifecycle configures automatic TTL and idle shutdown.
@@ -2176,9 +2394,9 @@ spec:
                 type: object
               modelRef:
                 description: |-
-                  ModelRef locates model weights via ModelHub ClusterModel/Model (or legacy
-                  ModelArtifact/ModelCache), a direct PVC (optionally selecting a training
-                  checkpoint subdirectory), or a remote storageUri.
+                  ModelRef locates model weights via an OCI ImageVolume (ociImage), a direct PVC
+                  (optionally selecting a training checkpoint subdirectory), a remote storageUri,
+                  or an optional external model catalog reference (externalRef or legacy name/version).
                 properties:
                   checkpointSubPath:
                     description: |-
@@ -2191,6 +2409,33 @@ spec:
                       CredentialsSecretRef names a Secret in the same namespace mounted read-only into
                       the model-fetcher init container at /var/run/model-credentials.
                     type: string
+                  externalRef:
+                    description: ExternalRef locates model weights via a pluggable
+                      external model registry adapter.
+                    properties:
+                      apiGroup:
+                        description: APIGroup optionally specifies the external model
+                          CRD API group.
+                        type: string
+                      kind:
+                        description: Kind optionally specifies the external model
+                          CRD kind.
+                        type: string
+                      name:
+                        description: Name identifies the external model resource.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace optionally specifies the namespace
+                          of a namespaced external model object.
+                        type: string
+                      version:
+                        description: Version optionally pins a specific model version.
+                        maxLength: 63
+                        type: string
+                    required:
+                    - name
+                    type: object
                   fetcherImage:
                     description: FetcherImage overrides the default model-fetcher
                       init container image.
@@ -2200,13 +2445,22 @@ spec:
                       inside engine containers.
                     type: string
                   name:
-                    description: Name of the ModelHub ClusterModel, namespaced Model,
-                      or legacy ModelArtifact resource.
+                    description: Name references an external model catalog entry when
+                      an external model adapter is enabled.
                     type: string
                   namespace:
                     description: |-
-                      Namespace containing the namespaced Model, legacy ModelArtifact, or PVC.
+                      Namespace containing a namespaced external model or PVC.
                       Defaults to the InferenceService namespace.
+                    type: string
+                  ociImage:
+                    description: |-
+                      OCIImage mounts an OCI model artifact directly via Kubernetes native ImageVolume,
+                      avoiding init-container downloads and duplicate EmptyDir copies.
+                    type: string
+                  ociImagePullPolicy:
+                    description: OCIImagePullPolicy controls the kubelet pull policy
+                      for OCIImage (default IfNotPresent).
                     type: string
                   pvcName:
                     description: PVCName mounts an existing PVC directly without requiring
@@ -2222,9 +2476,8 @@ spec:
                       CAS/PVC volume.
                     type: string
                   version:
-                    description: |-
-                      Version selects a specific ModelHub ClusterModel or Model version.
-                      Defaults to the model's spec.defaultVersion when omitted.
+                    description: Version selects a specific external model version
+                      when Name is used.
                     maxLength: 63
                     type: string
                 type: object
@@ -2348,13 +2601,13 @@ spec:
                   action:
                     description: |-
                       Action accepts "promote" or "rollback" for Canary transitions.
-                      Deprecated: imperative rollout actions are superseded by declarative ModelRoute weights.
+                      Legacy (planned for removal in v1alpha2): imperative rollout actions are superseded by declarative ModelRoute weights.
                     type: string
                   canaryEngineOverrides:
                     description: |-
                       CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
                       independently from the primary Deployment.
-                      Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
+                      Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
                     properties:
                       args:
                         description: Args overrides spec.engine.args for canary pods.
@@ -2377,8 +2630,8 @@ spec:
                         type: string
                     type: object
                   canaryWeight:
-                    description: 'Deprecated: split traffic across separate InferenceServices
-                      via ModelRoute.'
+                    description: 'Legacy (planned for removal in v1alpha2): split
+                      traffic across separate InferenceServices via ModelRoute.'
                     format: int32
                     maximum: 100
                     minimum: 0
@@ -6113,6 +6366,8 @@ spec:
               eppServiceEndpoint:
                 type: string
               failureDiagnosis:
+                type: string
+              flavor:
                 type: string
               inferencePoolName:
                 type: string

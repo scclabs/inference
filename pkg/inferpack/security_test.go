@@ -216,8 +216,8 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 	for _, ev := range c.Env {
 		if ev.Name == "VLLM_CACHE_SALT" {
 			saltCount++
-			if ev.Value != "platform" {
-				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'platform'", ev.Value)
+			if ev.Value != "infer-shared" {
+				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'infer-shared'", ev.Value)
 			}
 		}
 		if ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" {

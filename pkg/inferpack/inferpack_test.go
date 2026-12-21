@@ -34,7 +34,7 @@ func baseService() *v1.InferenceService {
 			Name:      "qwen3-32b",
 			Namespace: "infer-shared",
 			Labels: map[string]string{
-				v1.LabelWorkspaceName: "platform",
+				"kueue.x-k8s.io/priority-class": "high",
 			},
 		},
 		Spec: v1.InferenceServiceSpec{
@@ -110,7 +110,7 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 			t.Errorf("args %v miss %q", c.Args, want)
 		}
 	}
-	if primary.Labels[v1.LabelInstanceType] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
+	if primary.Labels[v1.LabelFlavor] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
 		t.Errorf("labels = %+v", primary.Labels)
 	}
 	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)

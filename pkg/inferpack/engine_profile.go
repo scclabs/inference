@@ -167,7 +167,8 @@ func ValidateEngineProfileCapabilities(svc *v1.InferenceService, reg *EngineProf
 	profile, ok := resolveEngineProfile(svc, reg)
 	if !ok {
 		if len(svc.Spec.Engine.Command) == 0 && len(svc.Spec.Engine.Args) == 0 {
-			return fmt.Errorf("spec.engine.type %q is not a registered EngineProfile; register it or specify explicit command/args",
+			return fmt.Errorf(
+				"spec.engine.type %q is not a registered EngineProfile; register it or specify explicit command/args",
 				svc.Spec.Engine.Type)
 		}
 		return nil
@@ -177,13 +178,19 @@ func ValidateEngineProfileCapabilities(svc *v1.InferenceService, reg *EngineProf
 	}
 	caps := profile.Capabilities
 	if svc.Spec.Engine.MaxModelLen > 0 && !caps.MaxModelLen {
-		return fmt.Errorf("spec.engine.maxModelLen is not supported by engine profile %q (override spec.engine.args explicitly if needed)", profile.Name)
+		return fmt.Errorf(
+			"spec.engine.maxModelLen is not supported by engine profile %q (override spec.engine.args if needed)",
+			profile.Name)
 	}
 	if strings.TrimSpace(svc.Spec.Engine.GPUMemoryUtilization) != "" && !caps.GPUMemoryUtilization {
-		return fmt.Errorf("spec.engine.gpuMemoryUtilization is not supported by engine profile %q (override spec.engine.args explicitly if needed)", profile.Name)
+		return fmt.Errorf(
+			"spec.engine.gpuMemoryUtilization is not supported by engine profile %q (override spec.engine.args if needed)",
+			profile.Name)
 	}
 	if svc.Spec.RoutingAndCache.KVCacheRoutingMode == v1.KVCacheRoutingPreciseEvents && !caps.PreciseKVCacheEvents {
-		return fmt.Errorf("spec.routingAndCache.kvCacheRoutingMode=PreciseEvents is not supported by engine profile %q", profile.Name)
+		return fmt.Errorf(
+			"spec.routingAndCache.kvCacheRoutingMode=PreciseEvents is not supported by engine profile %q",
+			profile.Name)
 	}
 	if svc.Spec.RoutingAndCache.CPUOffloadGiB > 0 && !caps.CPUOffload {
 		return fmt.Errorf("spec.routingAndCache.cpuOffloadGiB is not supported by engine profile %q", profile.Name)
@@ -251,13 +258,13 @@ func vllmProfile() EngineProfile {
 		},
 		BuildMultiNodeSpec: func(ctx EngineRenderContext, baseArgs []string) ([]string, []string, error) {
 			if ctx.Role == MultiNodeRoleWorker {
-				return []string{"/bin/sh", "-c"}, []string{rayWorkerScript}, nil
+				return []string{defaultShellBin, "-c"}, []string{rayWorkerScript}, nil
 			}
 			script, err := rayLeaderScript(baseArgs)
 			if err != nil {
 				return nil, nil, err
 			}
-			return []string{"/bin/sh", "-c"}, []string{script}, nil
+			return []string{defaultShellBin, "-c"}, []string{script}, nil
 		},
 	}
 }

@@ -115,7 +115,7 @@ func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 			// env from spec, tenant cache salt and the KV transfer backend.
 			for name, want := range map[string]string{
 				"HF_HOME":                      "/models/.hf",
-				"VLLM_CACHE_SALT":              "platform",
+				"VLLM_CACHE_SALT":              "infer-shared",
 				"INFERSVC_KV_TRANSFER_BACKEND": "nixl-rdma",
 			} {
 				env := itemNamed(t, container["env"], name)
@@ -443,8 +443,8 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 				t.Errorf("role %s: labels[%s] = %q, want %q", role, key, labels[key], want)
 			}
 		}
-		if labels[v1.LabelWorkspaceName] != svc.Labels[v1.LabelWorkspaceName] {
-			t.Errorf("role %s: workspace label was dropped: %#v", role, labels)
+		if labels["kueue.x-k8s.io/priority-class"] != svc.Labels["kueue.x-k8s.io/priority-class"] {
+			t.Errorf("role %s: propagated kueue label was dropped: %#v", role, labels)
 		}
 	}
 

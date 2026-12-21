@@ -58,35 +58,36 @@ func DefaultUnhealthyNodeTaints() []string {
 // Options configures infersvc controllers, webhooks, integrations, security policy,
 // and pluggable SPI implementations.
 type Options struct {
-	Now                           func() time.Time
-	MaxConcurrentReconciles       int
-	DefaultPrometheusAddress      string
-	DefaultEPPMode                v1.EPPMode
-	SharedEPPServiceRef           *v1.ObjectRef
-	DefaultGatewayName            string
-	DefaultGatewayNamespace       string
-	DefaultGatewaySectionName     string
-	ShardID                       int
-	TotalShards                   int
-	EnableShardLabelFilter        bool
-	EnableWebhooks                bool
-	EnableModelHubAdapter         bool
-	EnableWorkspaceAdapter        bool
-	EnableGangIntegration         bool
-	EnableLWSIntegration          bool
-	EnableGatewayIntegration      bool
-	EnableKEDAIntegration         bool
-	EnableHardwareFaultHealing    bool
-	EnablePrometheusActivityProbe bool
-	ActivityProbePromQL           string
-	ActivityProbeWindow           time.Duration
-	SecurityPolicy                inferpack.SecurityPolicy
-	PropagateLabelPrefixes        []string
-	PropagateAnnotationPrefixes   []string
-	TenantLabelKey                string
-	SpotTolerationKey             string
-	DefaultRDMAMode               string
-	UnhealthyNodeTaints           []string
+	Now                            func() time.Time
+	MaxConcurrentReconciles        int
+	DefaultPrometheusAddress       string
+	DefaultEPPMode                 v1.EPPMode
+	SharedEPPServiceRef            *v1.ObjectRef
+	DefaultGatewayName             string
+	DefaultGatewayNamespace        string
+	DefaultGatewaySectionName      string
+	ShardID                        int
+	TotalShards                    int
+	EnableShardLabelFilter         bool
+	EnableWebhooks                 bool
+	EnableModelHubAdapter          bool
+	EnableWorkspaceAdapter         bool
+	EnableGangIntegration          bool
+	EnableLWSIntegration           bool
+	EnableGatewayIntegration       bool
+	EnableKEDAIntegration          bool
+	EnableHardwareFaultHealing     bool
+	EnablePrometheusActivityProbe  bool
+	ActivityProbePromQL            string
+	ActivityProbeWindow            time.Duration
+	SecurityPolicy                 inferpack.SecurityPolicy
+	PropagateLabelPrefixes         []string
+	PropagateAnnotationPrefixes    []string
+	TenantLabelKey                 string
+	SpotTolerationKey              string
+	DefaultRDMAMode                string
+	DefaultStorageInitializerImage string
+	UnhealthyNodeTaints            []string
 
 	// Optional SPI and engine profile overrides injected by downstream Go operators.
 	ModelResolver  spi.ModelSourceResolver
@@ -111,38 +112,39 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 	}
 
 	if err := (&controller.InferenceServiceReconciler{
-		Client:                      mgr.GetClient(),
-		APIReader:                   mgr.GetAPIReader(),
-		Scheme:                      mgr.GetScheme(),
-		Recorder:                    recorder,
-		Now:                         opts.Now,
-		MaxConcurrentReconciles:     opts.MaxConcurrentReconciles,
-		DefaultPrometheusAddress:    opts.DefaultPrometheusAddress,
-		DefaultEPPMode:              opts.DefaultEPPMode,
-		SharedEPPServiceRef:         opts.SharedEPPServiceRef,
-		Fingerprints:                controller.NewFingerprintCache(),
-		PodIndex:                    controller.NewPodHealthIndex(),
-		NodeIndex:                   controller.NewNodeHealthIndex(),
-		ShardID:                     opts.ShardID,
-		TotalShards:                 opts.TotalShards,
-		DisableModelHubAdapter:      !opts.EnableModelHubAdapter,
-		DisableWorkspaceAdapter:     !opts.EnableWorkspaceAdapter,
-		DisableGangIntegration:      !opts.EnableGangIntegration,
-		DisableLWSIntegration:       !opts.EnableLWSIntegration,
-		DisableGatewayIntegration:   !opts.EnableGatewayIntegration,
-		DisableKEDAIntegration:      !opts.EnableKEDAIntegration,
-		DisableHardwareFaultHealing: !opts.EnableHardwareFaultHealing,
-		ModelResolver:               opts.ModelResolver,
-		FlavorResolver:              opts.FlavorResolver,
-		ActivityProbe:               activityProbe,
-		EngineProfiles:              opts.EngineProfiles,
-		SecurityPolicy:              opts.SecurityPolicy,
-		PropagateLabelPrefixes:      opts.PropagateLabelPrefixes,
-		PropagateAnnotationPrefixes: opts.PropagateAnnotationPrefixes,
-		TenantLabelKey:              opts.TenantLabelKey,
-		SpotTolerationKey:           opts.SpotTolerationKey,
-		DefaultRDMAMode:             opts.DefaultRDMAMode,
-		UnhealthyNodeTaints:         opts.UnhealthyNodeTaints,
+		Client:                         mgr.GetClient(),
+		APIReader:                      mgr.GetAPIReader(),
+		Scheme:                         mgr.GetScheme(),
+		Recorder:                       recorder,
+		Now:                            opts.Now,
+		MaxConcurrentReconciles:        opts.MaxConcurrentReconciles,
+		DefaultPrometheusAddress:       opts.DefaultPrometheusAddress,
+		DefaultEPPMode:                 opts.DefaultEPPMode,
+		SharedEPPServiceRef:            opts.SharedEPPServiceRef,
+		Fingerprints:                   controller.NewFingerprintCache(),
+		PodIndex:                       controller.NewPodHealthIndex(),
+		NodeIndex:                      controller.NewNodeHealthIndex(),
+		ShardID:                        opts.ShardID,
+		TotalShards:                    opts.TotalShards,
+		DisableModelHubAdapter:         !opts.EnableModelHubAdapter,
+		DisableWorkspaceAdapter:        !opts.EnableWorkspaceAdapter,
+		DisableGangIntegration:         !opts.EnableGangIntegration,
+		DisableLWSIntegration:          !opts.EnableLWSIntegration,
+		DisableGatewayIntegration:      !opts.EnableGatewayIntegration,
+		DisableKEDAIntegration:         !opts.EnableKEDAIntegration,
+		DisableHardwareFaultHealing:    !opts.EnableHardwareFaultHealing,
+		ModelResolver:                  opts.ModelResolver,
+		FlavorResolver:                 opts.FlavorResolver,
+		ActivityProbe:                  activityProbe,
+		EngineProfiles:                 opts.EngineProfiles,
+		SecurityPolicy:                 opts.SecurityPolicy,
+		PropagateLabelPrefixes:         opts.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes:    opts.PropagateAnnotationPrefixes,
+		TenantLabelKey:                 opts.TenantLabelKey,
+		SpotTolerationKey:              opts.SpotTolerationKey,
+		DefaultRDMAMode:                opts.DefaultRDMAMode,
+		DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
+		UnhealthyNodeTaints:            opts.UnhealthyNodeTaints,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferenceservice controller: %w", err)
 	}

@@ -64,38 +64,39 @@ const (
 // gang PodGroups, llm-d objects, KEDA autoscalers, and runtime fault/diagnosis status.
 type InferenceServiceReconciler struct {
 	client.Client
-	APIReader                   client.Reader
-	Scheme                      *runtime.Scheme
-	Recorder                    events.EventRecorder
-	Now                         func() time.Time
-	MaxConcurrentReconciles     int
-	DefaultPrometheusAddress    string
-	DefaultEPPMode              v1.EPPMode
-	SharedEPPServiceRef         *v1.ObjectRef
-	Fingerprints                *FingerprintCache
-	PodIndex                    *PodHealthIndex
-	NodeIndex                   *NodeHealthIndex
-	ShardID                     int
-	TotalShards                 int
-	DisableModelHubAdapter      bool
-	DisableWorkspaceAdapter     bool
-	DisableGangIntegration      bool
-	DisableLWSIntegration       bool
-	DisableGatewayIntegration   bool
-	DisableKEDAIntegration      bool
-	DisableHardwareFaultHealing bool
-	ModelResolver               spi.ModelSourceResolver
-	FlavorResolver              spi.FlavorResolver
-	ActivityProbe               spi.ActivityProbe
-	EngineProfiles              *inferpack.EngineProfileRegistry
-	SecurityPolicy              inferpack.SecurityPolicy
-	PropagateLabelPrefixes      []string
-	PropagateAnnotationPrefixes []string
-	TenantLabelKey              string
-	SpotTolerationKey           string
-	DefaultRDMAMode             string
-	UnhealthyNodeTaints         []string
-	DetectedGangProvider        string
+	APIReader                      client.Reader
+	Scheme                         *runtime.Scheme
+	Recorder                       events.EventRecorder
+	Now                            func() time.Time
+	MaxConcurrentReconciles        int
+	DefaultPrometheusAddress       string
+	DefaultEPPMode                 v1.EPPMode
+	SharedEPPServiceRef            *v1.ObjectRef
+	Fingerprints                   *FingerprintCache
+	PodIndex                       *PodHealthIndex
+	NodeIndex                      *NodeHealthIndex
+	ShardID                        int
+	TotalShards                    int
+	DisableModelHubAdapter         bool
+	DisableWorkspaceAdapter        bool
+	DisableGangIntegration         bool
+	DisableLWSIntegration          bool
+	DisableGatewayIntegration      bool
+	DisableKEDAIntegration         bool
+	DisableHardwareFaultHealing    bool
+	ModelResolver                  spi.ModelSourceResolver
+	FlavorResolver                 spi.FlavorResolver
+	ActivityProbe                  spi.ActivityProbe
+	EngineProfiles                 *inferpack.EngineProfileRegistry
+	SecurityPolicy                 inferpack.SecurityPolicy
+	PropagateLabelPrefixes         []string
+	PropagateAnnotationPrefixes    []string
+	TenantLabelKey                 string
+	SpotTolerationKey              string
+	DefaultRDMAMode                string
+	DefaultStorageInitializerImage string
+	UnhealthyNodeTaints            []string
+	DetectedGangProvider           string
 }
 
 type workloadReadiness struct {
@@ -123,7 +124,7 @@ type applyPlanResult struct {
 	sharedEPPBlockedMsg string
 }
 
-// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;modelroutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;modelroutes;clusterinferenceflavors,verbs=get;list;watch
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices/status;modelroutes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
@@ -170,11 +171,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	origStatus := svc.Status.DeepCopy()
 	now := r.now()
 
-	flavorRV, err := r.resolveInstanceType(ctx, &svc)
+	flavorRV, usedFlavorRef, err := r.resolveInstanceType(ctx, &svc)
 	if err != nil {
-		r.markInstanceTypeFailed(&svc, err)
-		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "InstanceTypeUnavailable", "ResolveInstanceType", err.Error())
-		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "InstanceTypeUnavailable").Inc()
+		r.markInstanceTypeFailed(&svc, usedFlavorRef, err)
+		reason := "InstanceTypeUnavailable"
+		if usedFlavorRef {
+			reason = "FlavorUnavailable"
+		}
+		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, reason, "ResolveFlavor", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("inferenceservice", reason).Inc()
 		metrics.ObserveServiceStatus(&svc)
 		if !equalServiceStatus(origStatus, &svc.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &svc)
@@ -439,7 +444,9 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 		ModelPVC:        mount.PVCName,
 		ModelSubPath:    mount.SubPath,
 		ModelMountPath:  mount.MountPath,
+		ModelOCIImage:   mount.OCIImage,
 		ModelDigest:     mount.ActiveDigest,
+		Flavor:          svc.Status.Flavor,
 		InstanceType:    svc.Status.InstanceType,
 		InstanceTypeRV:  flavorRV,
 		CronMin:         cronMin,
@@ -454,14 +461,20 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 }
 
 func (r *InferenceServiceReconciler) buildRenderOptions(gangProvider string) inferpack.RenderOptions {
+	extraFlavorLabel := ""
+	if !r.DisableWorkspaceAdapter {
+		extraFlavorLabel = workspace.LabelInstanceType
+	}
 	return inferpack.RenderOptions{
-		GangProvider:                gangProvider,
-		PropagateLabelPrefixes:      r.PropagateLabelPrefixes,
-		PropagateAnnotationPrefixes: r.PropagateAnnotationPrefixes,
-		TenantLabelKey:              r.TenantLabelKey,
-		SpotTolerationKey:           r.SpotTolerationKey,
-		DefaultRDMAMode:             r.DefaultRDMAMode,
-		EngineProfiles:              r.EngineProfiles,
+		GangProvider:                   gangProvider,
+		PropagateLabelPrefixes:         r.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes:    r.PropagateAnnotationPrefixes,
+		TenantLabelKey:                 r.TenantLabelKey,
+		SpotTolerationKey:              r.SpotTolerationKey,
+		DefaultRDMAMode:                r.DefaultRDMAMode,
+		DefaultStorageInitializerImage: r.DefaultStorageInitializerImage,
+		ExtraFlavorLabelKey:            extraFlavorLabel,
+		EngineProfiles:                 r.EngineProfiles,
 	}
 }
 
@@ -1258,6 +1271,7 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.FailureDiagnosis != b.FailureDiagnosis ||
 		a.ObservedGeneration != b.ObservedGeneration ||
 		a.ActiveModelDigest != b.ActiveModelDigest ||
+		a.Flavor != b.Flavor ||
 		a.InstanceType != b.InstanceType ||
 		a.BoundModelCache != b.BoundModelCache ||
 		a.InferencePoolName != b.InferencePoolName ||
@@ -1342,6 +1356,10 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		bldr = bldr.Watches(&corev1.Node{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForNode),
 			builder.WithPredicates(nodeHealthPredicate(r.NodeIndex)))
+	}
+
+	if _, err := mgr.GetRESTMapper().RESTMapping(v1.GroupVersion.WithKind("ClusterInferenceFlavor").GroupKind()); err == nil {
+		bldr = bldr.Watches(&v1.ClusterInferenceFlavor{}, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
 	}
 
 	if !r.DisableWorkspaceAdapter {

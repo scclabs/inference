@@ -66,7 +66,11 @@ func ValidateInferenceServiceWithPolicy(svc *v1.InferenceService, policy Securit
 
 // ValidateInferenceServiceWithOptions validates structural, SecurityPolicy, and EngineProfile
 // capability constraints consistently across webhooks and reconcilers.
-func ValidateInferenceServiceWithOptions(svc *v1.InferenceService, policy SecurityPolicy, reg *EngineProfileRegistry) error {
+func ValidateInferenceServiceWithOptions(
+	svc *v1.InferenceService,
+	policy SecurityPolicy,
+	reg *EngineProfileRegistry,
+) error {
 	if err := ValidateInferenceService(svc); err != nil {
 		return err
 	}
@@ -103,7 +107,8 @@ func validateSecurityImages(svc *v1.InferenceService, policy SecurityPolicy) err
 			}
 		}
 		for i, sc := range svc.Spec.Sidecars {
-			if img := strings.TrimSpace(sc.Container.Image); img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+			img := strings.TrimSpace(sc.Container.Image)
+			if img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
 				return fmt.Errorf("spec.sidecars[%d].container.image %q is not in allowed sidecar image prefixes", i, img)
 			}
 		}
@@ -182,10 +187,12 @@ func validateSecurityHostNetwork(svc *v1.InferenceService, policy SecurityPolicy
 	if !policy.DenyTenantHostNetwork {
 		return nil
 	}
-	// Cluster-scoped InstanceType flavors are managed by cluster administrators, so
-	// HostNetwork inherited via instanceTypeRef is permitted. Direct tenant specs
-	// requesting HostNetwork without instanceTypeRef are rejected to prevent CNI/NetworkPolicy bypass.
-	if strings.TrimSpace(svc.Spec.InstanceTypeRef) != "" {
+	// Cluster-scoped flavors (ClusterInferenceFlavor or external InstanceType) are
+	// managed by cluster administrators, so HostNetwork inherited via flavorRef or
+	// instanceTypeRef is permitted. Direct tenant specs requesting HostNetwork without
+	// a cluster flavor are rejected to prevent CNI/NetworkPolicy bypass.
+	if strings.TrimSpace(svc.Spec.InstanceTypeRef) != "" ||
+		(svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "") {
 		return nil
 	}
 	checkRes := func(path string, res v1.WorkerResources) error {

@@ -33,6 +33,13 @@ import (
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
+const (
+	// LabelWorkspaceName identifies the Workspace name on a Namespace or CR.
+	LabelWorkspaceName = "workspace.scclabs.dev/name"
+	// LabelInstanceType stamps the requested Workspace InstanceType onto Pods.
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+)
+
 // InstanceTypeGVK identifies the cluster-scoped workspace flavor read by
 // spec.instanceTypeRef.
 var InstanceTypeGVK = schema.GroupVersionKind{

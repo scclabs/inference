@@ -258,7 +258,12 @@ func RenderHTTPScaledObject(
 	)
 }
 
-func buildKEDATriggers(svc *v1.InferenceService, as *v1.AutoscalingSpec, defaultPromAddr string, reg *EngineProfileRegistry) []any {
+func buildKEDATriggers(
+	svc *v1.InferenceService,
+	as *v1.AutoscalingSpec,
+	defaultPromAddr string,
+	reg *EngineProfileRegistry,
+) []any {
 	promAddr := strings.TrimSpace(as.PrometheusAddress)
 	if promAddr == "" {
 		promAddr = strings.TrimSpace(defaultPromAddr)

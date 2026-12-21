@@ -132,7 +132,9 @@ type serviceFingerprintInput struct {
 	ModelPVC        string
 	ModelSubPath    string
 	ModelMountPath  string
+	ModelOCIImage   string
 	ModelDigest     string
+	Flavor          string
 	InstanceType    string
 	InstanceTypeRV  string
 	CronMin         int32
@@ -172,7 +174,9 @@ func computeServiceFingerprint(in serviceFingerprintInput) string {
 	writeStr(in.ModelPVC)
 	writeStr(in.ModelSubPath)
 	writeStr(in.ModelMountPath)
+	writeStr(in.ModelOCIImage)
 	writeStr(in.ModelDigest)
+	writeStr(in.Flavor)
 	writeStr(in.InstanceType)
 	writeStr(in.InstanceTypeRV)
 	writeInt(int64(in.CronMin))

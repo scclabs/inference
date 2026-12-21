@@ -92,6 +92,7 @@ rules:
 - apiGroups:
   - infer.scclabs.dev
   resources:
+  - clusterinferenceflavors
   - inferenceservices
   - modelroutes
   verbs:

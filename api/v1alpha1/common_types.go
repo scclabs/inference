@@ -16,11 +16,11 @@ limitations under the License.
 
 package v1alpha1
 
+import corev1 "k8s.io/api/core/v1"
+
 const (
-	// LabelWorkspaceName identifies the Workspace name on a Namespace or CR.
-	LabelWorkspaceName = "workspace.scclabs.dev/name"
-	// LabelInstanceType stamps the requested Workspace InstanceType onto Pods.
-	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+	// LabelFlavor stamps the resolved cluster compute flavor name onto Pods.
+	LabelFlavor = "infer.scclabs.dev/flavor"
 	// LabelQueueName is the standard Kueue LocalQueue label.
 	LabelQueueName = "kueue.x-k8s.io/queue-name"
 	// LabelManagedBy identifies Kubernetes objects managed by InferSvc.
@@ -114,19 +114,49 @@ type TypedObjectRef struct {
 	Name string `json:"name"`
 }
 
-// ModelRef locates model weights via ModelHub ClusterModel/Model (or legacy
-// ModelArtifact/ModelCache), a direct PVC (optionally selecting a training
-// checkpoint subdirectory), or a remote storageUri.
+// ExternalModelRef references a model managed by an external registry/catalog CRD
+// (such as Kubeflow Model Registry, Fluid Dataset, or an optional platform ModelHub adapter).
+type ExternalModelRef struct {
+	// APIGroup optionally specifies the external model CRD API group.
+	// +optional
+	APIGroup string `json:"apiGroup,omitempty"`
+	// Kind optionally specifies the external model CRD kind.
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// Namespace optionally specifies the namespace of a namespaced external model object.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Name identifies the external model resource.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Version optionally pins a specific model version.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Version string `json:"version,omitempty"`
+}
+
+// ModelRef locates model weights via an OCI ImageVolume (ociImage), a direct PVC
+// (optionally selecting a training checkpoint subdirectory), a remote storageUri,
+// or an optional external model catalog reference (externalRef or legacy name/version).
 type ModelRef struct {
-	// Namespace containing the namespaced Model, legacy ModelArtifact, or PVC.
+	// OCIImage mounts an OCI model artifact directly via Kubernetes native ImageVolume,
+	// avoiding init-container downloads and duplicate EmptyDir copies.
+	// +optional
+	OCIImage string `json:"ociImage,omitempty"`
+	// OCIImagePullPolicy controls the kubelet pull policy for OCIImage (default IfNotPresent).
+	// +optional
+	OCIImagePullPolicy corev1.PullPolicy `json:"ociImagePullPolicy,omitempty"`
+	// ExternalRef locates model weights via a pluggable external model registry adapter.
+	// +optional
+	ExternalRef *ExternalModelRef `json:"externalRef,omitempty"`
+	// Namespace containing a namespaced external model or PVC.
 	// Defaults to the InferenceService namespace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
-	// Name of the ModelHub ClusterModel, namespaced Model, or legacy ModelArtifact resource.
+	// Name references an external model catalog entry when an external model adapter is enabled.
 	// +optional
 	Name string `json:"name,omitempty"`
-	// Version selects a specific ModelHub ClusterModel or Model version.
-	// Defaults to the model's spec.defaultVersion when omitted.
+	// Version selects a specific external model version when Name is used.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	Version string `json:"version,omitempty"`

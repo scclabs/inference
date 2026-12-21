@@ -30,7 +30,7 @@ import (
 
 func flavorTestObject(spec map[string]any) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "workspace.scclabs.dev/v1alpha1",
+		"apiVersion": "example.com/v1alpha1",
 		"kind":       "InstanceType",
 		"metadata":   map[string]any{"name": "h100-1x"},
 		"spec":       spec,

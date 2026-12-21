@@ -114,11 +114,27 @@ func (r *Resolver) getModelHubObject(
 
 // ResolveModel resolves spec.modelRef via ModelHub v0.3+ Model/ClusterModel
 // (with ClusterModelPool Shadow PVC projection) or legacy ModelArtifact/ModelCache,
-// falling back to direct PVC/StorageURI when spec.modelRef.name is empty.
+// falling back to direct OCIImage/PVC/StorageURI when no external model name is set.
 func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
-	if svc.Spec.ModelRef.Name == "" {
+	if strings.TrimSpace(svc.Spec.ModelRef.OCIImage) != "" {
 		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
 	}
+	effectiveSvc := svc
+	if svc.Spec.ModelRef.Name == "" && svc.Spec.ModelRef.ExternalRef != nil && strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Name) != "" {
+		cp := svc.DeepCopy()
+		cp.Spec.ModelRef.Name = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Name)
+		if cp.Spec.ModelRef.Namespace == "" {
+			cp.Spec.ModelRef.Namespace = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Namespace)
+		}
+		if cp.Spec.ModelRef.Version == "" {
+			cp.Spec.ModelRef.Version = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Version)
+		}
+		effectiveSvc = cp
+	}
+	if effectiveSvc.Spec.ModelRef.Name == "" {
+		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
+	}
+	svc = effectiveSvc
 	mount := inferpack.ModelMountSpec{
 		PVCName:   svc.Spec.ModelRef.PVCName,
 		SubPath:   svc.Spec.ModelRef.SubPath,

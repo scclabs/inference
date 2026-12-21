@@ -67,7 +67,10 @@ type ModelSourceResolver interface {
 // Kueue ResourceFlavor, or an external InstanceType) in read-only fashion, returning its
 // expanded shape and resourceVersion for desired-state fingerprint invalidation.
 type FlavorResolver interface {
-	ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (shape inferpack.InstanceTypeShape, resourceVersion string, err error)
+	ResolveFlavor(
+		ctx context.Context,
+		ref v1.TypedObjectRef,
+	) (shape inferpack.InstanceTypeShape, resourceVersion string, err error)
 }
 
 // ActivityProbe reports the latest observed traffic timestamp for an InferenceService,

@@ -90,8 +90,8 @@ type RolloutStrategy string
 
 const (
 	RolloutRollingUpdate RolloutStrategy = "RollingUpdate"
-	// Deprecated: multi-version canary traffic splitting is moving to separate
-	// InferenceService pools fronted by ModelRoute.spec.backends weights.
+	// Legacy (planned for removal in v1alpha2): multi-version canary traffic splitting
+	// is moving to separate InferenceService pools fronted by ModelRoute.spec.backends weights.
 	RolloutCanary RolloutStrategy = "Canary"
 )
 
@@ -464,7 +464,7 @@ type AutoscalingSpec struct {
 // checkpoint subdirectory on the Canary Deployment so canary rollouts can test a
 // new revision side-by-side with the primary serving pool.
 //
-// Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
+// Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
 type CanaryEngineOverrides struct {
 	// Image overrides spec.engine.image for canary pods.
 	// +optional
@@ -485,14 +485,14 @@ type RolloutSpec struct {
 	// +kubebuilder:default=RollingUpdate
 	// +optional
 	Strategy RolloutStrategy `json:"strategy,omitempty"`
-	// Deprecated: split traffic across separate InferenceServices via ModelRoute.
+	// Legacy (planned for removal in v1alpha2): split traffic across separate InferenceServices via ModelRoute.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	CanaryWeight int32 `json:"canaryWeight,omitempty"`
 	// CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
 	// independently from the primary Deployment.
-	// Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
+	// Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
 	// +optional
 	CanaryEngineOverrides *CanaryEngineOverrides `json:"canaryEngineOverrides,omitempty"`
 	// +optional
@@ -500,7 +500,7 @@ type RolloutSpec struct {
 	// +optional
 	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
 	// Action accepts "promote" or "rollback" for Canary transitions.
-	// Deprecated: imperative rollout actions are superseded by declarative ModelRoute weights.
+	// Legacy (planned for removal in v1alpha2): imperative rollout actions are superseded by declarative ModelRoute weights.
 	// +optional
 	Action string `json:"action,omitempty"`
 }
@@ -579,10 +579,13 @@ type InferenceServiceSpec struct {
 	BillingMode BillingMode `json:"billingMode,omitempty"`
 	// +optional
 	QueueName string `json:"queueName,omitempty"`
-	// InstanceTypeRef names a cluster-scoped workspace.scclabs.dev/v1alpha1
-	// InstanceType flavor. When set, the flavor seeds
-	// topology.resourcesPerWorker (and each disaggregated pool that leaves them
-	// unset) and contributes its nodeSelector and tolerations to scheduling in memory only.
+	// FlavorRef references a cluster-scoped compute flavor (defaults to built-in
+	// ClusterInferenceFlavor, or an external flavor adapter via apiGroup/kind).
+	// Expanded strictly in memory without mutating user spec; recorded in status.flavor.
+	// +optional
+	FlavorRef *TypedObjectRef `json:"flavorRef,omitempty"`
+	// InstanceTypeRef names a cluster-scoped flavor resolved via the optional external
+	// flavor adapter. Expanded strictly in memory and recorded in status.instanceType.
 	// +optional
 	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
 	// +optional
@@ -654,6 +657,7 @@ type InferenceServiceStatus struct {
 	FailureDiagnosis    string             `json:"failureDiagnosis,omitempty"`
 	ObservedGeneration  int64              `json:"observedGeneration,omitempty"`
 	ActiveModelDigest   string             `json:"activeModelDigest,omitempty"`
+	Flavor              string             `json:"flavor,omitempty"`
 	InstanceType        string             `json:"instanceType,omitempty"`
 	BoundModelCache     string             `json:"boundModelCache,omitempty"`
 	InferencePoolName   string             `json:"inferencePoolName,omitempty"`

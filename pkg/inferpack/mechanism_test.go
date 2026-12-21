@@ -108,7 +108,7 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	if syncer.Name != "lora-syncer" {
 		t.Fatalf("expected lora-syncer at index 1, got %s", syncer.Name)
 	}
-	var mountPaths []string
+	mountPaths := make([]string, 0, len(syncer.VolumeMounts))
 	for _, vm := range syncer.VolumeMounts {
 		mountPaths = append(mountPaths, vm.MountPath)
 	}
@@ -243,7 +243,7 @@ func TestNetworkPolicyExtraIngressRulesIsolateExtraPorts(t *testing.T) {
 		peerRule.From[0].PodSelector.MatchLabels["app"] != "verl" {
 		t.Errorf("unexpected peer selector: %+v", peerRule.From)
 	}
-	var ports []int32
+	ports := make([]int32, 0, len(peerRule.Ports))
 	for _, p := range peerRule.Ports {
 		ports = append(ports, p.Port.IntVal)
 	}

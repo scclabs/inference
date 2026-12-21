@@ -37,6 +37,7 @@ import (
 type InstanceTypeShape struct {
 	CPU             string
 	Memory          string
+	ShmRatio        string
 	GPUs            int32
 	GPUModel        string
 	RDMA            bool
@@ -50,6 +51,43 @@ type InstanceTypeShape struct {
 
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
+}
+
+// ShapeFromClusterInferenceFlavor converts a built-in ClusterInferenceFlavor into
+// an InstanceTypeShape for read-only in-memory expansion.
+func ShapeFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (InstanceTypeShape, error) {
+	if f == nil {
+		return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor is required")
+	}
+	shape := InstanceTypeShape{
+		CPU:          strings.TrimSpace(f.Spec.CPU),
+		Memory:       strings.TrimSpace(f.Spec.Memory),
+		ShmRatio:     strings.TrimSpace(f.Spec.ShmRatio),
+		NodeSelector: maps.Clone(f.Spec.NodeSelector),
+		Tolerations:  dedupeTolerations(f.Spec.Tolerations),
+	}
+	if shape.CPU != "" {
+		if q, err := apiresource.ParseQuantity(shape.CPU); err != nil || q.Sign() <= 0 {
+			return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.cpu %q", f.Name, f.Spec.CPU)
+		}
+	}
+	if shape.Memory != "" {
+		if q, err := apiresource.ParseQuantity(shape.Memory); err != nil || q.Sign() <= 0 {
+			return InstanceTypeShape{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.memory %q", f.Name, f.Spec.Memory)
+		}
+	}
+	if f.Spec.Accelerator != nil {
+		shape.Accelerator = f.Spec.Accelerator.DeepCopy()
+		shape.GPUs = shape.Accelerator.Count
+	}
+	if f.Spec.NetworkDevice != nil {
+		shape.NetworkDevice = f.Spec.NetworkDevice.DeepCopy()
+		shape.RDMA = shape.NetworkDevice.Count > 0 || shape.NetworkDevice.Mode != ""
+		shape.RDMAHCA = shape.NetworkDevice.Count
+		shape.RDMAMode = shape.NetworkDevice.Mode
+		shape.RDMAAnnotations = maps.Clone(shape.NetworkDevice.Annotations)
+	}
+	return shape, nil
 }
 
 // ParseInstanceType maps a workspace InstanceType object onto the shape an
@@ -293,6 +331,10 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 		}
 		if shape.Memory != "" && res.Memory != shape.Memory {
 			res.Memory = shape.Memory
+			changed = true
+		}
+		if shape.ShmRatio != "" && res.ShmRatio != shape.ShmRatio {
+			res.ShmRatio = shape.ShmRatio
 			changed = true
 		}
 		if shape.Accelerator != nil {

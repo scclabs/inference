@@ -86,6 +86,7 @@ func main() {
 	var tenantLabelKey string
 	var spotTolerationKey string
 	var defaultRDMAMode string
+	var defaultStorageInitializerImage string
 	var unhealthyNodeTaints string
 	var allowedFetcherPrefixes string
 	var allowedEPPPrefixes string
@@ -155,12 +156,15 @@ func main() {
 	flag.StringVar(&propagateAnnotationPrefixes, "propagate-annotation-prefixes",
 		strings.Join(inferpack.DefaultPropagateAnnotationPrefixes, ","),
 		"Comma-separated annotation prefixes propagated from InferenceService metadata to workload Pods.")
-	flag.StringVar(&tenantLabelKey, "tenant-label-key", v1.LabelWorkspaceName,
+	flag.StringVar(&tenantLabelKey, "tenant-label-key", "",
 		"Optional metadata label key used for TenantCacheSalt before falling back to namespace.")
 	flag.StringVar(&spotTolerationKey, "spot-toleration-key", inferpack.DefaultSpotTolerationKey,
 		"Node taint key automatically tolerated by billingMode=Spot InferenceServices.")
 	flag.StringVar(&defaultRDMAMode, "default-rdma-mode", v1.RDMAModeIB,
 		"Default RDMA networking mode when WorkerResources.RDMAMode is omitted (IB, Multus, or HostNetwork).")
+	flag.StringVar(
+		&defaultStorageInitializerImage, "default-storage-initializer-image", inferpack.DefaultModelFetcherImage,
+		"Default container image used for spec.modelRef.storageURI initialization when fetcherImage is omitted.")
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
 		strings.Join(infersvcmanager.DefaultUnhealthyNodeTaints(), ","),
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
@@ -280,12 +284,13 @@ func main() {
 			DenyTenantHostNetwork:       !allowTenantHostNetwork,
 			RequireSecretMountLabel:     requireSecretMountLabel,
 		},
-		PropagateLabelPrefixes:      splitCSV(propagateLabelPrefixes),
-		PropagateAnnotationPrefixes: splitCSV(propagateAnnotationPrefixes),
-		TenantLabelKey:              tenantLabelKey,
-		SpotTolerationKey:           spotTolerationKey,
-		DefaultRDMAMode:             defaultRDMAMode,
-		UnhealthyNodeTaints:         splitCSV(unhealthyNodeTaints),
+		PropagateLabelPrefixes:         splitCSV(propagateLabelPrefixes),
+		PropagateAnnotationPrefixes:    splitCSV(propagateAnnotationPrefixes),
+		TenantLabelKey:                 tenantLabelKey,
+		SpotTolerationKey:              spotTolerationKey,
+		DefaultRDMAMode:                defaultRDMAMode,
+		DefaultStorageInitializerImage: defaultStorageInitializerImage,
+		UnhealthyNodeTaints:            splitCSV(unhealthyNodeTaints),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register controllers")
 		os.Exit(1)

@@ -117,7 +117,8 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		Expect(podSpec.Tolerations).To(ContainElement(corev1.Toleration{
 			Key: "scclabs.dev/bare-metal", Operator: corev1.TolerationOpExists,
 		}))
-		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(v1.LabelInstanceType, flavor.GetName()))
+		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(v1.LabelFlavor, flavor.GetName()))
+		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(workspace.LabelInstanceType, flavor.GetName()))
 
 		Eventually(func(g Gomega) {
 			var cur v1.InferenceService
@@ -205,5 +206,127 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)).To(Succeed())
 			g.Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue("scclabs.dev/pool", "bare-metal"))
 		}, testTimeout, testInterval).Should(Succeed())
+	})
+})
+
+var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
+	It("expands built-in ClusterInferenceFlavor read-only in memory, renders native ImageVolume, and degrades when absent", func() {
+		cif := &v1.ClusterInferenceFlavor{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-amd-efa-2x"},
+			Spec: v1.ClusterInferenceFlavorSpec{
+				CPU:      "32",
+				Memory:   "128Gi",
+				ShmRatio: "0.25",
+				Accelerator: &v1.AcceleratorSpec{
+					ResourceName:      "amd.com/gpu",
+					Count:             2,
+					ProductLabelKey:   "amd.com/gpu.product-name",
+					ProductLabelValue: "MI300X",
+				},
+				NetworkDevice: &v1.NetworkDeviceSpec{
+					ResourceName: "vpc.amazonaws.com/efa",
+					Count:        2,
+					Mode:         v1.RDMAModeIB,
+					EnvOverrides: map[string]string{"FI_PROVIDER": "efa"},
+				},
+				NodeSelector: map[string]string{"pool": "mi300x"},
+				Tolerations: []corev1.Toleration{{
+					Key: "amd.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, cif)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cif) })
+
+		svc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "oci-cif-svc", Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				FlavorRef: &v1.TypedObjectRef{Name: cif.Name},
+				ModelRef: v1.ModelRef{
+					OCIImage:           "ghcr.io/models/qwen3-8b:fp8",
+					OCIImagePullPolicy: corev1.PullIfNotPresent,
+				},
+				Engine: v1.InferEngineSpec{Image: testEngineImage},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
+
+		var dep appsv1.Deployment
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &dep)
+		}, testTimeout, testInterval).Should(Succeed())
+
+		c := dep.Spec.Template.Spec.Containers[0]
+		Expect(c.Resources.Requests.Cpu().String()).To(Equal("32"))
+		Expect(c.Resources.Requests.Memory().String()).To(Equal("128Gi"))
+		Expect(c.Resources.Requests).To(HaveKeyWithValue(corev1.ResourceName("amd.com/gpu"), resource.MustParse("2")))
+		Expect(c.Resources.Requests).To(HaveKeyWithValue(corev1.ResourceName("vpc.amazonaws.com/efa"), resource.MustParse("2")))
+		Expect(c.Env).To(ContainElement(corev1.EnvVar{Name: "FI_PROVIDER", Value: "efa"}))
+		Expect(dep.Spec.Template.Spec.InitContainers).To(BeEmpty(), "native OCI ImageVolume must not spawn model-fetcher")
+		Expect(dep.Spec.Template.Spec.Volumes).To(ContainElement(And(
+			HaveField("Name", "model-weights"),
+			HaveField("VolumeSource.Image", And(
+				Not(BeNil()),
+				HaveField("Reference", "ghcr.io/models/qwen3-8b:fp8"),
+				HaveField("PullPolicy", corev1.PullIfNotPresent),
+			)),
+		)))
+		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(v1.LabelFlavor, cif.Name))
+		Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue("pool", "mi300x"))
+		Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue("amd.com/gpu.product-name", "MI300X"))
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(cur.Status.Flavor).To(Equal(cif.Name))
+			g.Expect(cur.Spec.Topology.ResourcesPerWorker.CPU).To(Equal("8"),
+				"stored spec must remain untouched")
+			g.Expect(cur.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", "FlavorReady"),
+				HaveField("Status", metav1.ConditionTrue),
+				HaveField("Reason", "FlavorResolved"),
+			)))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		By("re-reconciling automatically when ClusterInferenceFlavor changes")
+		Eventually(func(g Gomega) {
+			var curCIF v1.ClusterInferenceFlavor
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cif.Name}, &curCIF)).To(Succeed())
+			curCIF.Spec.CPU = "48"
+			g.Expect(k8sClient.Update(ctx, &curCIF)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			var updated appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &updated)).To(Succeed())
+			g.Expect(updated.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String()).To(Equal("48"))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		By("degrading with FlavorUnavailable when ClusterInferenceFlavor is missing")
+		missingSvc := &v1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-cif-svc", Namespace: "default"},
+			Spec: v1.InferenceServiceSpec{
+				FlavorRef: &v1.TypedObjectRef{Name: "does-not-exist-cif"},
+				Engine:    v1.InferEngineSpec{Image: testEngineImage},
+			},
+		}
+		Expect(k8sClient.Create(ctx, missingSvc)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, missingSvc) })
+
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceService
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: missingSvc.Name, Namespace: "default"}, &cur)).To(Succeed())
+			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
+			g.Expect(cur.Status.Conditions).To(ContainElement(And(
+				HaveField("Type", "FlavorReady"),
+				HaveField("Status", metav1.ConditionFalse),
+				HaveField("Reason", "FlavorUnavailable"),
+			)))
+		}, testTimeout, testInterval).Should(Succeed())
+
+		var missingDep appsv1.Deployment
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: missingSvc.Name, Namespace: "default"}, &missingDep)).
+			To(HaveOccurred(), "missing ClusterInferenceFlavor must not render workload")
 	})
 })

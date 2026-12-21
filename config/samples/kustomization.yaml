@@ -1,6 +1,8 @@
 ## Sample CRs for the infer.scclabs.dev/v1alpha1 API.
 resources:
+- infer_v1alpha1_clusterinferenceflavor.yaml
 - infer_v1alpha1_inferenceservice.yaml
+- infer_v1alpha1_inferenceservice_oci_flavor.yaml
 - infer_v1alpha1_inferenceservice_custom.yaml
 - infer_v1alpha1_inferenceservice_canary_hardened.yaml
 - infer_v1alpha1_inferenceservice_instancetyperef.yaml

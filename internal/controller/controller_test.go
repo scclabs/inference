@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/workspace"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -48,7 +49,7 @@ var _ = Describe("InferSvc controllers", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "llama-chat",
 				Namespace: "default",
-				Labels:    map[string]string{v1.LabelWorkspaceName: "ws-alpha"},
+				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
 			},
 			Spec: v1.InferenceServiceSpec{
 				PoolMode: v1.PoolModeDedicatedTenant,
