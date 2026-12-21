@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 	infersvcmanager "github.com/scclabs/infersvc/pkg/manager"
 	"github.com/scclabs/infersvc/pkg/spi"
@@ -155,8 +155,8 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 	svc := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "spi-demo", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			InstanceTypeRef: "custom-flavor-2x",
-			Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+			FlavorRef: &v1.TypedObjectRef{Name: "custom-flavor-2x"},
+			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 		},
 	}
 	if err := cl.Create(ctx, svc); err != nil {
@@ -174,7 +174,7 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 			var gotSvc v1.InferenceService
 			if err := cl.Get(ctx, types.NamespacedName{Namespace: "default", Name: "spi-demo"}, &gotSvc); err == nil &&
 				gotSvc.Status.ActiveModelDigest == "sha256:spidigest" &&
-				gotSvc.Status.InstanceType == "custom-flavor-2x" {
+				gotSvc.Status.Flavor == "custom-flavor-2x" {
 				return
 			}
 		}

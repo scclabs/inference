@@ -4,7 +4,7 @@
 
 ```text
 cmd/main.go                    独立运行 Manager CLI 入口（薄封装 pkg/manager）
-api/v1alpha1/*_types.go        3 个 CRD Schema（InferenceService、ModelRoute、ClusterInferenceFlavor）与 common_types.go
+api/v1alpha2/*_types.go        3 个 CRD Schema（InferenceService、ModelRoute、ClusterInferenceFlavor）与 common_types.go
 pkg/spi/                       公开可插拔 SPI 接口（ModelSourceResolver、FlavorResolver、ActivityProbe）
 pkg/manager/                   公开可嵌入 Manager 装配助手（RegisterControllers、CacheOptions、Options）
 pkg/inferpack/                 无 I/O 纯函数编译器（Compile 管线、EngineProfile 注册表、拓扑、llm-d/EPP、Gang、探针、Gateway、KEDA 原生 Cron、安全策略）
@@ -18,7 +18,7 @@ test/samples/                  envtest 样例校验测试
 
 ## 规则
 
-- 严禁手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`api/v1alpha1/zz_generated.*.go`、`charts/infersvc/templates/crd.yaml`。
+- 严禁手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`api/v1alpha2/zz_generated.*.go`、`charts/infersvc/templates/crd.yaml`。
 - 修改 `*_types.go` 或 RBAC/Webhook 注解后，运行 `make manifests generate`（会自动同步 Chart CRD）。
 - 核心包 `api/` 与 `pkg/` 严禁出现外部私有平台域名（由 `hack/check-consistency.sh` 守护）。
 - 遵循 Kubernetes 日志规范：首字母大写、结尾不加句号、指明对象类型、键值对成对平衡。

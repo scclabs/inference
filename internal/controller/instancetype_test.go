@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/workspace"
 )
 
@@ -82,8 +82,12 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "flavored-svc", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				Engine:          v1.InferEngineSpec{Image: testEngineImage},
-				InstanceTypeRef: flavor.GetName(),
+				Engine: v1.InferEngineSpec{Image: testEngineImage},
+				FlavorRef: &v1.TypedObjectRef{
+					APIGroup: workspace.InstanceTypeGVK.Group,
+					Kind:     workspace.InstanceTypeGVK.Kind,
+					Name:     flavor.GetName(),
+				},
 				Scheduling: v1.InferSchedulingSpec{
 					NodeSelector: map[string]string{"topology.kubernetes.io/zone": "z1"},
 				},
@@ -123,8 +127,8 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		Eventually(func(g Gomega) {
 			var cur v1.InferenceService
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
-			g.Expect(cur.Status.InstanceType).To(Equal(flavor.GetName()))
-			g.Expect(cur.Spec.InstanceTypeRef).To(Equal(flavor.GetName()))
+			g.Expect(cur.Status.Flavor).To(Equal(flavor.GetName()))
+			g.Expect(cur.Spec.FlavorRef.Name).To(Equal(flavor.GetName()))
 			g.Expect(cur.Spec.Topology.ResourcesPerWorker.CPU).To(Equal("8"),
 				"the stored spec must keep the user's bytes, not the resolved flavor")
 			g.Expect(cur.Spec.Topology.ResourcesPerWorker.Memory).To(Equal("32Gi"))
@@ -146,8 +150,12 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "multus-svc", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				Engine:          v1.InferEngineSpec{Image: testEngineImage},
-				InstanceTypeRef: flavor.GetName(),
+				Engine: v1.InferEngineSpec{Image: testEngineImage},
+				FlavorRef: &v1.TypedObjectRef{
+					APIGroup: workspace.InstanceTypeGVK.Group,
+					Kind:     workspace.InstanceTypeGVK.Kind,
+					Name:     flavor.GetName(),
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
@@ -173,8 +181,12 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "missing-flavor-svc", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				Engine:          v1.InferEngineSpec{Image: testEngineImage},
-				InstanceTypeRef: flavor.GetName() + "-absent",
+				Engine: v1.InferEngineSpec{Image: testEngineImage},
+				FlavorRef: &v1.TypedObjectRef{
+					APIGroup: workspace.InstanceTypeGVK.Group,
+					Kind:     workspace.InstanceTypeGVK.Kind,
+					Name:     flavor.GetName() + "-absent",
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
@@ -185,8 +197,8 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
 			g.Expect(cur.Status.Conditions).To(ContainElement(And(
-				HaveField("Type", "InstanceTypeReady"),
-				HaveField("Reason", "InstanceTypeUnavailable"),
+				HaveField("Type", "FlavorReady"),
+				HaveField("Reason", "FlavorUnavailable"),
 			)))
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -198,7 +210,7 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		Eventually(func(g Gomega) {
 			var cur v1.InferenceService
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
-			cur.Spec.InstanceTypeRef = flavor.GetName()
+			cur.Spec.FlavorRef.Name = flavor.GetName()
 			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -242,7 +254,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "oci-cif-svc", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
 				FlavorRef: &v1.TypedObjectRef{Name: cif.Name},
-				ModelRef: v1.ModelRef{
+				ModelSource: v1.ModelSource{
 					OCIImage:           "ghcr.io/models/qwen3-8b:fp8",
 					OCIImagePullPolicy: corev1.PullIfNotPresent,
 				},

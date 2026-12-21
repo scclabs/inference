@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // Only Pod events that reflect workload health, fault isolation, or disruption reach the queue.
@@ -50,7 +50,7 @@ var _ = Describe("Pod watch filtering", func() {
 		p := workloadPodPredicate(nil)
 
 		It("admits workload-role Pods on create and delete", func() {
-			for _, role := range []string{"serving", "canary", "prefill", "decode", "pd-router"} {
+			for _, role := range []string{"serving", "prefill", "decode", "pd-router"} {
 				pod := podWith("svc", role, corev1.PodPending)
 				Expect(p.Create(event.CreateEvent{Object: pod})).To(BeTrue(), "create %s", role)
 				Expect(p.Delete(event.DeleteEvent{Object: pod})).To(BeTrue(), "delete %s", role)

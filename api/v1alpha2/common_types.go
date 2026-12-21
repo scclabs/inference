@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1alpha1
+package v1alpha2
 
 import corev1 "k8s.io/api/core/v1"
 
@@ -35,7 +35,7 @@ const (
 	ManagedBy = "infersvc"
 	// LabelService links workloads, Services, and EPP objects back to their InferenceService.
 	LabelService = "infer.scclabs.dev/service"
-	// LabelRole identifies the serving role ("serving", "canary", "prefill", "decode", "pd-router", "epp").
+	// LabelRole identifies the serving role ("serving", "prefill", "decode", "pd-router", "epp").
 	LabelRole = "infer.scclabs.dev/role"
 	// LabelPDRole identifies the disaggregated role ("prefill" or "decode") on Pods and Services.
 	LabelPDRole = "infer.scclabs.dev/pd-role"
@@ -44,13 +44,13 @@ const (
 	// LabelPDRoleDecode marks Decode pool pods in Disaggregated topology.
 	LabelPDRoleDecode = "decode"
 	// LabelServing marks Pods that accept external user traffic ("true").
-	// Canary, LWS worker, isolated, and EPP Pods do not carry it.
+	// LWS worker, isolated, and EPP Pods do not carry it.
 	LabelServing = "infer.scclabs.dev/serving"
 	// LabelServingValue is the LabelServing value that marks a Pod as accepting user traffic.
 	LabelServingValue = "true"
 	// LabelEngineWorker marks Pods running actual inference engine workers across every
 	// topology (SingleNode, MultiNode LWS leader+worker, Disaggregated prefill+decode),
-	// strictly excluding pd-router, canary, and EPP Pods.
+	// strictly excluding pd-router and EPP Pods.
 	LabelEngineWorker = "infer.scclabs.dev/engine-worker"
 	// LabelEngineWorkerValue is the LabelEngineWorker value stamped onto engine worker Pods.
 	LabelEngineWorkerValue = "true"
@@ -63,7 +63,7 @@ const (
 	LabelLWSNodeLeader = "leader"
 	// LabelLWSNodeWorker is the LabelLWSNode value for LWS worker Pods.
 	LabelLWSNodeWorker = "worker"
-	// LabelRevision records the revision hash on rollout deployments.
+	// LabelRevision records the revision hash on workload deployments.
 	LabelRevision = "infer.scclabs.dev/revision"
 	// LabelIsolate marks a Pod isolated from serving traffic (e.g. due to hardware fault).
 	LabelIsolate = "infer.scclabs.dev/isolated"
@@ -76,9 +76,7 @@ const (
 	// AnnotationSpecHash records a deterministic content hash on managed resources so controllers
 	// can skip redundant APIServer applies and reflection in steady state.
 	AnnotationSpecHash = "infer.scclabs.dev/spec-hash"
-	// AnnotationVisibility records the declared ModelRoute visibility onto the rendered HTTPRoute.
-	AnnotationVisibility = "infer.scclabs.dev/visibility"
-	// AnnotationAllowCrossNamespace opts a target InferenceService or ModelArtifact
+	// AnnotationAllowCrossNamespace opts a target InferenceService or external model object
 	// into cross-namespace references when set to "true".
 	AnnotationAllowCrossNamespace = "infer.scclabs.dev/allow-cross-namespace"
 	// AnnotationAllowedNamespaces specifies a comma-separated allowlist of source
@@ -115,7 +113,7 @@ type TypedObjectRef struct {
 }
 
 // ExternalModelRef references a model managed by an external registry/catalog CRD
-// (such as Kubeflow Model Registry, Fluid Dataset, or an optional platform ModelHub adapter).
+// (such as Kubeflow Model Registry, Fluid Dataset, or an optional platform adapter).
 type ExternalModelRef struct {
 	// APIGroup optionally specifies the external model CRD API group.
 	// +optional
@@ -153,10 +151,23 @@ type RouteMatchSpec struct {
 	EmitInferenceModelRewrite bool `json:"emitInferenceModelRewrite,omitempty"`
 }
 
-// ModelRef locates model weights via an OCI ImageVolume (ociImage), a direct PVC
-// (optionally selecting a training checkpoint subdirectory), a remote storageUri,
-// or an optional external model catalog reference (externalRef or legacy name/version).
-type ModelRef struct {
+// PVCModelSource locates model weights on a PersistentVolumeClaim in the service namespace.
+type PVCModelSource struct {
+	// ClaimName names an existing PersistentVolumeClaim mounted read-only into worker Pods.
+	// +kubebuilder:validation:MinLength=1
+	ClaimName string `json:"claimName"`
+	// SubPath specifies an optional directory inside the PVC.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
+	// under SubPath on a shared PVC, enabling direct checkpoint hot-switching.
+	// +optional
+	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
+}
+
+// ModelSource locates model weights via a native OCI ImageVolume (ociImage), a direct
+// PersistentVolumeClaim (pvc), a remote storageUri, or a pluggable external registry (externalRef).
+type ModelSource struct {
 	// OCIImage mounts an OCI model artifact directly via Kubernetes native ImageVolume,
 	// avoiding init-container downloads and duplicate EmptyDir copies.
 	// +optional
@@ -164,52 +175,35 @@ type ModelRef struct {
 	// OCIImagePullPolicy controls the kubelet pull policy for OCIImage (default IfNotPresent).
 	// +optional
 	OCIImagePullPolicy corev1.PullPolicy `json:"ociImagePullPolicy,omitempty"`
-	// ExternalRef locates model weights via a pluggable external model registry adapter.
+	// PVC mounts model weights directly from an existing PersistentVolumeClaim.
 	// +optional
-	ExternalRef *ExternalModelRef `json:"externalRef,omitempty"`
-	// Namespace containing a namespaced external model or PVC.
-	// Defaults to the InferenceService namespace.
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-	// Name references an external model catalog entry when an external model adapter is enabled.
-	// +optional
-	Name string `json:"name,omitempty"`
-	// Version selects a specific external model version when Name is used.
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	Version string `json:"version,omitempty"`
-	// PVCName mounts an existing PVC directly without requiring ModelHub CRDs.
-	// +optional
-	PVCName string `json:"pvcName,omitempty"`
-	// SubPath specifies a directory inside the resolved CAS/PVC volume.
-	// +optional
-	SubPath string `json:"subPath,omitempty"`
-	// CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
-	// under SubPath on a shared PVC, enabling direct checkpoint hot-switching without
-	// repackaging into ModelHub.
-	// +optional
-	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
-	// MountPath overrides the default /models mount path inside engine containers.
-	// +optional
-	MountPath string `json:"mountPath,omitempty"`
+	PVC *PVCModelSource `json:"pvc,omitempty"`
 	// StorageURI specifies a remote model source (e.g. s3://..., hf://..., gs://...)
-	// fetched by an init container when neither ModelHub name nor pvcName is set.
+	// fetched by a storage initializer initContainer when neither ociImage nor pvc is set.
 	// +optional
 	StorageURI string `json:"storageUri,omitempty"`
 	// CredentialsSecretRef names a Secret in the same namespace mounted read-only into
-	// the model-fetcher init container at /var/run/model-credentials.
+	// the storage initializer initContainer at /var/run/model-credentials.
 	// +optional
 	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
-	// FetcherImage overrides the default model-fetcher init container image.
+	// FetcherImage overrides the default storage initializer initContainer image.
 	// +optional
 	FetcherImage string `json:"fetcherImage,omitempty"`
+	// ExternalRef locates model weights via a pluggable external model registry adapter.
+	// +optional
+	ExternalRef *ExternalModelRef `json:"externalRef,omitempty"`
+	// SubPath optionally appends a subdirectory when ExternalRef or OCIImage is used.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+	// MountPath overrides the default /models mount path inside engine containers.
+	// +optional
+	MountPath string `json:"mountPath,omitempty"`
 }
 
-// RDMAMode values select how worker Pods attach the RDMA fabric. The names
-// match workspace InstanceType spec.rdma.mode.
+// RDMAMode values select how worker Pods attach high-speed network fabrics.
 const (
 	// RDMAModeHostNetwork shares the host network namespace (opt-in only; denied for direct tenant
-	// specs by default unless allowed by SecurityPolicy or expanded via a cluster-scoped InstanceType).
+	// specs by default unless allowed by SecurityPolicy or expanded via a cluster-scoped flavor).
 	RDMAModeHostNetwork = "HostNetwork"
 	// RDMAModeMultus attaches a secondary CNI through pod annotations.
 	RDMAModeMultus = "Multus"
@@ -266,10 +260,10 @@ type NetworkDeviceSpec struct {
 
 // WorkerResources declares the per-worker compute, accelerator, high-speed fabric, and /dev/shm shape.
 type WorkerResources struct {
-	// Accelerator configures vendor-neutral accelerator resources (takes precedence over legacy GPUs/GPUModel).
+	// Accelerator configures vendor-neutral accelerator resources (takes precedence over GPUs/GPUModel).
 	// +optional
 	Accelerator *AcceleratorSpec `json:"accelerator,omitempty"`
-	// NetworkDevice configures vendor-neutral high-speed fabric devices (takes precedence over legacy RDMA fields).
+	// NetworkDevice configures vendor-neutral high-speed fabric devices (takes precedence over RDMA shorthands).
 	// +optional
 	NetworkDevice *NetworkDeviceSpec `json:"networkDevice,omitempty"`
 	// +optional
@@ -282,13 +276,13 @@ type WorkerResources struct {
 	// +kubebuilder:validation:Minimum=0
 	RDMAHCA int32 `json:"rdmaHCA,omitempty"`
 	// RDMAMode selects how the RDMA fabric reaches worker Pods: IB
-	// (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
-	// the flavor's rdma.mode when unset.
+	// (secure default when empty), Multus, or HostNetwork. spec.flavorRef fills it from
+	// the flavor's network configuration when unset.
 	// +optional
 	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
 	RDMAMode string `json:"rdmaMode,omitempty"`
 	// RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
-	// the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+	// the flavor's network annotations. They only apply when RDMAMode is Multus.
 	// +optional
 	RDMAAnnotations map[string]string `json:"rdmaAnnotations,omitempty"`
 	// +optional
@@ -299,5 +293,6 @@ type WorkerResources struct {
 	Memory string `json:"memory,omitempty"`
 	// ShmRatio sets /dev/shm size relative to Memory (default "0.5").
 	// +optional
+	// +kubebuilder:default="0.5"
 	ShmRatio string `json:"shmRatio,omitempty"`
 }

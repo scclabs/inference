@@ -33,7 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -221,8 +221,11 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 
 	primary := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "spot-primary", Namespace: "ai"},
-		Spec:       v1.InferenceServiceSpec{BillingMode: v1.BillingModeSpot, Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
+		Spec: v1.InferenceServiceSpec{
+			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
+			Engine:     v1.InferEngineSpec{Image: testEngineImage},
+		},
+		Status: v1.InferenceServiceStatus{Phase: v1.ServicePhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
 	}
 	fallback := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-backup", Namespace: "ai"},
@@ -496,15 +499,15 @@ func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
 	svcWS := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-ws", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			InstanceTypeRef: "gpu-5090-1x",
-			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			FlavorRef: &v1.TypedObjectRef{APIGroup: "workspace.scclabs.dev", Kind: "InstanceType", Name: "gpu-5090-1x"},
+			Engine:    v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	svcMH := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-mh", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			ModelRef: v1.ModelRef{Name: "qwen-art"},
-			Engine:   v1.InferEngineSpec{Image: testEngineImage},
+			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen-art"}},
+			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).

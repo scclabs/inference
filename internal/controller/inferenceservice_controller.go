@@ -41,7 +41,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/activity"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
@@ -106,11 +106,10 @@ type InferenceServiceReconciler struct {
 }
 
 type workloadReadiness struct {
-	readyReplicas       int32
-	canaryReadyReplicas int32
-	rollingOut          bool
-	pdRouterEnabled     bool
-	pdRouterReady       bool
+	readyReplicas   int32
+	rollingOut      bool
+	pdRouterEnabled bool
+	pdRouterReady   bool
 }
 
 const (
@@ -180,15 +179,11 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	origStatus := svc.Status.DeepCopy()
 	now := r.now()
 
-	flavorRV, usedFlavorRef, err := r.resolveInstanceType(ctx, &svc)
+	flavorRV, err := r.resolveFlavor(ctx, &svc)
 	if err != nil {
-		r.markInstanceTypeFailed(&svc, usedFlavorRef, err)
-		reason := "InstanceTypeUnavailable"
-		if usedFlavorRef {
-			reason = "FlavorUnavailable"
-		}
-		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, reason, "ResolveFlavor", err.Error())
-		metrics.ReconcileErrors.WithLabelValues("inferenceservice", reason).Inc()
+		r.markFlavorFailed(&svc, err)
+		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, "FlavorUnavailable", "ResolveFlavor", err.Error())
+		metrics.ReconcileErrors.WithLabelValues("inferenceservice", "FlavorUnavailable").Inc()
 		metrics.ObserveServiceStatus(&svc)
 		if !equalServiceStatus(origStatus, &svc.Status) {
 			return ctrl.Result{}, r.Status().Update(ctx, &svc)
@@ -263,7 +258,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	r.updateCanaryAndRouterStatus(&svc, readiness)
 
 	svc.Status.ReadyReplicas = readiness.readyReplicas
 
@@ -454,8 +448,7 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 		ModelOCIImage:   mount.OCIImage,
 		ModelDigest:     mount.ActiveDigest,
 		Flavor:          svc.Status.Flavor,
-		InstanceType:    svc.Status.InstanceType,
-		InstanceTypeRV:  flavorRV,
+		FlavorRV:        flavorRV,
 		EPPMode:         string(eppMode),
 		SharedEPP:       sharedEPP,
 		GangProvider:    r.DetectedGangProvider,
@@ -911,11 +904,6 @@ func (r *InferenceServiceReconciler) observeWorkloadReadiness(
 			out.rollingOut = true
 		}
 	}
-	if inferpack.IsCanaryActive(svc) {
-		if cur, ok := readDep(svc.Name + "-canary"); ok {
-			out.canaryReadyReplicas = cur.Status.ReadyReplicas
-		}
-	}
 	return out, nil
 }
 
@@ -925,16 +913,6 @@ func isDeploymentRollingOut(dep *appsv1.Deployment) bool {
 	}
 	desired := *dep.Spec.Replicas
 	return dep.Status.ReadyReplicas > 0 && dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired
-}
-
-func (r *InferenceServiceReconciler) updateCanaryAndRouterStatus(svc *v1.InferenceService, w workloadReadiness) {
-	if inferpack.IsCanaryActive(svc) {
-		svc.Status.CanaryRevision = inferpack.CanaryRevisionHash(svc)
-		svc.Status.CanaryReadyReplicas = w.canaryReadyReplicas
-	} else {
-		svc.Status.CanaryRevision = ""
-		svc.Status.CanaryReadyReplicas = 0
-	}
 }
 
 func (r *InferenceServiceReconciler) reconcilePodHealthAndFaults(
@@ -1376,17 +1354,14 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.ObservedGeneration != b.ObservedGeneration ||
 		a.ActiveModelDigest != b.ActiveModelDigest ||
 		a.Flavor != b.Flavor ||
-		a.InstanceType != b.InstanceType ||
 		a.BoundModelCache != b.BoundModelCache ||
 		a.InferencePoolName != b.InferencePoolName ||
 		a.EPPServiceEndpoint != b.EPPServiceEndpoint ||
 		a.HTTPRouteName != b.HTTPRouteName ||
 		a.ReadyReplicas != b.ReadyReplicas ||
-		a.CanaryReadyReplicas != b.CanaryReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
 		a.IsolatedPods != b.IsolatedPods ||
-		a.CurrentRevision != b.CurrentRevision ||
-		a.CanaryRevision != b.CanaryRevision {
+		a.CurrentRevision != b.CurrentRevision {
 		return false
 	}
 	if !equalMetaTimePtr(a.ReadySince, b.ReadySince) || !equalMetaTimePtr(a.LastActiveTime, b.LastActiveTime) {
@@ -1412,7 +1387,7 @@ func equalCondition(a, b metav1.Condition) bool {
 }
 
 func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := ensureFieldIndex(mgr, &v1.InferenceService{}, instanceTypeIndex, indexInferenceServiceInstanceType); err != nil {
+	if err := ensureFieldIndex(mgr, &v1.InferenceService{}, flavorRefIndex, indexInferenceServiceFlavor); err != nil {
 		return err
 	}
 	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podServiceIndex, indexPodService); err != nil {
@@ -1464,14 +1439,14 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	if _, err := mgr.GetRESTMapper().RESTMapping(v1.GroupVersion.WithKind("ClusterInferenceFlavor").GroupKind()); err == nil {
-		bldr = bldr.Watches(&v1.ClusterInferenceFlavor{}, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
+		bldr = bldr.Watches(&v1.ClusterInferenceFlavor{}, handler.EnqueueRequestsFromMapFunc(r.servicesForFlavor))
 	}
 
 	if !r.DisableWorkspaceAdapter {
 		if _, err := mgr.GetRESTMapper().RESTMapping(workspace.InstanceTypeGVK.GroupKind()); err == nil {
 			flavor := &unstructured.Unstructured{}
 			flavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
-			bldr = bldr.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForInstanceType))
+			bldr = bldr.Watches(flavor, handler.EnqueueRequestsFromMapFunc(r.servicesForFlavor))
 		}
 	}
 	if !r.DisableLWSIntegration {

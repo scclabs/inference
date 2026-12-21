@@ -26,7 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // multiNodeService returns a MultiNode service whose PodSpec exercises every field
@@ -429,7 +429,7 @@ func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 // workload Pod must carry them (#64); selectors stay on the infer.scclabs.dev pair.
 func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 	svc := baseService()
-	for _, role := range []string{roleServing, roleCanary, rolePrefill, roleDecode, roleEPP} {
+	for _, role := range []string{roleServing, rolePrefill, roleDecode, roleEPP} {
 		labels := WorkloadLabels(svc, role)
 		for key, want := range map[string]string{
 			v1.LabelAppName:      svc.Name,

@@ -31,7 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/workspace"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -43,7 +43,7 @@ const (
 )
 
 var _ = Describe("InferSvc controllers", func() {
-	It("reconciles InferenceService deployments, EPP, canary, KEDA-absent condition (no CPU HPA), and stop", func() {
+	It("reconciles InferenceService deployments, EPP, KEDA-absent condition (no CPU HPA), and stop", func() {
 		minRep := int32(2)
 		svc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{
@@ -52,7 +52,6 @@ var _ = Describe("InferSvc controllers", func() {
 				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
 			},
 			Spec: v1.InferenceServiceSpec{
-				PoolMode: v1.PoolModeDedicatedTenant,
 				Engine: v1.InferEngineSpec{
 					Type:  v1.EngineVLLM,
 					Image: testEngineImage,
@@ -70,8 +69,8 @@ var _ = Describe("InferSvc controllers", func() {
 					ScaleUpQueueDepthThreshold: 8,
 				},
 				Rollout: &v1.RolloutSpec{
-					Strategy:     v1.RolloutCanary,
-					CanaryWeight: 20,
+					MaxSurge:       1,
+					MaxUnavailable: 0,
 				},
 			},
 		}
@@ -86,7 +85,6 @@ var _ = Describe("InferSvc controllers", func() {
 			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStarting))
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
 			g.Expect(cur.Status.InferencePoolName).To(Equal("ipool-llama-chat"))
-			g.Expect(cur.Status.CanaryRevision).NotTo(BeEmpty())
 			cond := meta.FindStatusCondition(cur.Status.Conditions, condAutoscalingReady)
 			g.Expect(cond).NotTo(BeNil())
 			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
@@ -98,11 +96,6 @@ var _ = Describe("InferSvc controllers", func() {
 			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &dep)
 		}, testTimeout, testInterval).Should(Succeed())
 		Expect(*dep.Spec.Replicas).To(Equal(int32(2)))
-
-		var canaryDep appsv1.Deployment
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name + "-canary", Namespace: svc.Namespace}, &canaryDep)
-		}, testTimeout, testInterval).Should(Succeed())
 
 		var eppSvc corev1.Service
 		Eventually(func() error {
@@ -128,7 +121,6 @@ var _ = Describe("InferSvc controllers", func() {
 				return err
 			}
 			cur.Spec.DesiredState = v1.DesiredStateStopped
-			cur.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 0, Action: "rollback"}
 			return k8sClient.Update(ctx, &cur)
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -137,7 +129,6 @@ var _ = Describe("InferSvc controllers", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStopped))
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(0)))
-			g.Expect(cur.Status.CanaryRevision).To(BeEmpty())
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
@@ -145,8 +136,7 @@ var _ = Describe("InferSvc controllers", func() {
 		servingSvc := &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-serving-pool", Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
-				PoolMode: v1.PoolModePublicMaaS,
-				Engine:   v1.InferEngineSpec{Image: testEngineImage},
+				Engine: v1.InferEngineSpec{Image: testEngineImage},
 			},
 		}
 		Expect(k8sClient.Create(ctx, servingSvc)).To(Succeed())
@@ -155,8 +145,7 @@ var _ = Describe("InferSvc controllers", func() {
 		mroute := &v1.ModelRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-public", Namespace: "default"},
 			Spec: v1.ModelRouteSpec{
-				ModelName:  "qwen-72b",
-				Visibility: v1.RouteVisibilityPublic,
+				ModelNames: []string{"qwen-72b"},
 				Backends: []v1.RouteBackend{
 					{ServiceRef: v1.ObjectRef{Name: servingSvc.Name}, Weight: 100},
 				},

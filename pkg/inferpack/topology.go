@@ -36,7 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
@@ -68,7 +68,6 @@ const (
 	DefaultPreStopSleepSeconds = int32(15)
 
 	roleServing  = "serving"
-	roleCanary   = "canary"
 	rolePrefill  = "prefill"
 	roleDecode   = "decode"
 	rolePDRouter = "pd-router"
@@ -89,7 +88,7 @@ var (
 	// DefaultPropagateAnnotationPrefixes defines the default annotation prefixes copied from
 	// InferenceService metadata onto rendered workload Pod templates.
 	DefaultPropagateAnnotationPrefixes = []string{"kueue.x-k8s.io/"}
-	// DefaultSpotTolerationKey is the default Spot node taint key tolerated by billingMode=Spot services.
+	// DefaultSpotTolerationKey is the default preemptible node taint key tolerated when capacityPolicy=Preemptible.
 	DefaultSpotTolerationKey = "cloud.kubernetes.io/spot"
 )
 
@@ -102,7 +101,7 @@ type RenderOptions struct {
 	// TenantLabelKey optionally names a metadata label key read by TenantCacheSalt
 	// before falling back to svc.Namespace.
 	TenantLabelKey string
-	// SpotTolerationKey optionally overrides the taint key tolerated when billingMode=Spot.
+	// SpotTolerationKey optionally overrides the taint key tolerated when capacityPolicy=Preemptible.
 	SpotTolerationKey string
 	// DefaultRDMAMode selects the RDMA mode used when WorkerResources.RDMAMode is empty.
 	// Defaults to IB (secure by default: requests rdma/hca without enabling hostNetwork).
@@ -224,7 +223,7 @@ func EffectiveServingPort(svc *v1.InferenceService) int32 {
 // IsWorkloadRole reports whether a Pod role belongs to an inference workload (not EPP).
 func IsWorkloadRole(role string) bool {
 	switch role {
-	case roleServing, rolePrefill, roleDecode, roleCanary, rolePDRouter:
+	case roleServing, rolePrefill, roleDecode, rolePDRouter:
 		return true
 	}
 	return false
@@ -332,23 +331,28 @@ func RevisionHash(svc *v1.InferenceService) string {
 	_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(EffectiveServingPort(svc)), 10))
 	_, _ = h.Write([]byte{'|'})
 	_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(svc.Spec.Topology.TensorParallelSize), 10))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write([]byte(svc.Spec.ModelRef.Name))
-	if svc.Spec.ModelRef.Version != "" {
-		_, _ = h.Write([]byte{'@'})
-		_, _ = h.Write([]byte(svc.Spec.ModelRef.Version))
-	}
-	_, _ = h.Write([]byte{':'})
-	_, _ = h.Write([]byte(svc.Spec.ModelRef.PVCName))
-	_, _ = h.Write([]byte{':'})
-	_, _ = h.Write([]byte(svc.Spec.ModelRef.SubPath))
-	_, _ = h.Write([]byte{':'})
-	_, _ = h.Write([]byte(svc.Spec.ModelRef.CheckpointSubPath))
-	if svc.Spec.ModelRef.OCIImage != "" {
+	ms := &svc.Spec.ModelSource
+	if ms.PVC != nil {
 		_, _ = h.Write([]byte{'|'})
-		_, _ = h.Write([]byte(svc.Spec.ModelRef.OCIImage))
+		_, _ = h.Write([]byte(ms.PVC.ClaimName))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(ms.PVC.SubPath))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(ms.PVC.CheckpointSubPath))
 	}
-	if ext := svc.Spec.ModelRef.ExternalRef; ext != nil {
+	if ms.SubPath != "" {
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(ms.SubPath))
+	}
+	if ms.OCIImage != "" {
+		_, _ = h.Write([]byte{'|'})
+		_, _ = h.Write([]byte(ms.OCIImage))
+	}
+	if ms.StorageURI != "" {
+		_, _ = h.Write([]byte{'|'})
+		_, _ = h.Write([]byte(ms.StorageURI))
+	}
+	if ext := ms.ExternalRef; ext != nil {
 		_, _ = h.Write([]byte{'|'})
 		_, _ = h.Write([]byte(ext.APIGroup + "/" + ext.Kind + "/" + ext.Namespace + "/" + ext.Name + "@" + ext.Version))
 	}
@@ -356,37 +360,6 @@ func RevisionHash(svc *v1.InferenceService) string {
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:4])
-}
-
-// CanaryRevisionHash computes the revision tag for a Canary Deployment, incorporating
-// any CanaryEngineOverrides so canary rollouts carry a distinct revision from primary.
-func CanaryRevisionHash(svc *v1.InferenceService) string {
-	if svc.Spec.Rollout == nil || svc.Spec.Rollout.CanaryEngineOverrides == nil {
-		return RevisionHash(svc) + "-canary"
-	}
-	overrideSvc := applyCanaryOverrides(svc)
-	return RevisionHash(overrideSvc) + "-canary"
-}
-
-func applyCanaryOverrides(svc *v1.InferenceService) *v1.InferenceService {
-	if svc.Spec.Rollout == nil || svc.Spec.Rollout.CanaryEngineOverrides == nil {
-		return svc
-	}
-	ov := svc.Spec.Rollout.CanaryEngineOverrides
-	cp := svc.DeepCopy()
-	if strings.TrimSpace(ov.Image) != "" {
-		cp.Spec.Engine.Image = strings.TrimSpace(ov.Image)
-	}
-	if len(ov.Args) > 0 {
-		cp.Spec.Engine.Args = slices.Clone(ov.Args)
-	}
-	if len(ov.ExtraArgs) > 0 {
-		cp.Spec.Engine.ExtraArgs = slices.Clone(ov.ExtraArgs)
-	}
-	if strings.TrimSpace(ov.CheckpointSubPath) != "" {
-		cp.Spec.ModelRef.CheckpointSubPath = strings.TrimSpace(ov.CheckpointSubPath)
-	}
-	return cp
 }
 
 // ValidateInferenceService rejects unsafe paths, control characters, kubelet
@@ -398,10 +371,7 @@ func ValidateInferenceService(svc *v1.InferenceService) error {
 	if err := validateEngineSpec(&svc.Spec.Engine); err != nil {
 		return err
 	}
-	if err := validateModelAndVolumes(svc.Namespace, &svc.Spec.ModelRef, svc.Spec.Volumes); err != nil {
-		return err
-	}
-	if err := validateCanaryOverrides(svc.Spec.Rollout); err != nil {
+	if err := validateModelAndVolumes(&svc.Spec.ModelSource, svc.Spec.Volumes); err != nil {
 		return err
 	}
 	if err := validateAvailabilityAndLifecycle(svc); err != nil {
@@ -420,15 +390,8 @@ func ValidateInferenceService(svc *v1.InferenceService) error {
 }
 
 func validateFlavorRefs(svc *v1.InferenceService) error {
-	hasFlavor := svc.Spec.FlavorRef != nil
-	hasLegacy := strings.TrimSpace(svc.Spec.InstanceTypeRef) != ""
-	if hasFlavor {
-		if strings.TrimSpace(svc.Spec.FlavorRef.Name) == "" {
-			return fmt.Errorf("spec.flavorRef.name must not be empty")
-		}
-		if hasLegacy {
-			return fmt.Errorf("spec.flavorRef and spec.instanceTypeRef are mutually exclusive")
-		}
+	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) == "" {
+		return fmt.Errorf("spec.flavorRef.name must not be empty")
 	}
 	return nil
 }
@@ -504,31 +467,6 @@ func validateNetworkPolicySpec(np *v1.InferNetworkPolicySpec) error {
 	return nil
 }
 
-func validateCanaryOverrides(rollout *v1.RolloutSpec) error {
-	if rollout == nil || rollout.CanaryEngineOverrides == nil {
-		return nil
-	}
-	ov := rollout.CanaryEngineOverrides
-	for i, arg := range ov.Args {
-		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
-			return fmt.Errorf(
-				"spec.rollout.canaryEngineOverrides.args[%d] contains forbidden control characters or $(...) substitution", i)
-		}
-	}
-	for i, arg := range ov.ExtraArgs {
-		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
-			return fmt.Errorf(
-				"spec.rollout.canaryEngineOverrides.extraArgs[%d] contains forbidden control characters or $(...) substitution", i)
-		}
-	}
-	if ov.CheckpointSubPath != "" {
-		if err := validateVolumeSubPath(ov.CheckpointSubPath); err != nil {
-			return fmt.Errorf("spec.rollout.canaryEngineOverrides.checkpointSubPath: %w", err)
-		}
-	}
-	return nil
-}
-
 func validateEngineSpec(eng *v1.InferEngineSpec) error {
 	if eng.ServingPort < 0 || eng.ServingPort > 65535 {
 		return fmt.Errorf("spec.engine.servingPort %d must be in [1, 65535]", eng.ServingPort)
@@ -566,50 +504,50 @@ func validateEngineSpec(eng *v1.InferEngineSpec) error {
 	return nil
 }
 
-func validateModelAndVolumes(svcNamespace string, ref *v1.ModelRef, volumes []v1.InferVolume) error {
-	if ref.PVCName != "" && ref.Name == "" && ref.Namespace != "" && svcNamespace != "" && ref.Namespace != svcNamespace {
-		return fmt.Errorf(
-			"spec.modelRef.namespace %q cannot differ from InferenceService namespace %q when using direct pvcName",
-			ref.Namespace, svcNamespace)
-	}
-	if ref.Version != "" {
-		if err := validateModelVersion(ref.Version); err != nil {
-			return fmt.Errorf("spec.modelRef.version: %w", err)
+func validateModelAndVolumes(src *v1.ModelSource, volumes []v1.InferVolume) error {
+	if src.OCIImage != "" {
+		if strings.ContainsAny(src.OCIImage, "\x00\r\n \t") {
+			return fmt.Errorf("spec.modelSource.ociImage contains forbidden whitespace or control characters")
 		}
 	}
-	if ref.OCIImage != "" {
-		if strings.ContainsAny(ref.OCIImage, "\x00\r\n \t") {
-			return fmt.Errorf("spec.modelRef.ociImage contains forbidden whitespace or control characters")
+	if src.PVC != nil {
+		if strings.TrimSpace(src.PVC.ClaimName) == "" {
+			return fmt.Errorf("spec.modelSource.pvc.claimName must not be empty")
 		}
-	}
-	if ext := ref.ExternalRef; ext != nil {
-		if strings.TrimSpace(ext.Name) == "" {
-			return fmt.Errorf("spec.modelRef.externalRef.name must not be empty")
+		if src.PVC.SubPath != "" {
+			if err := validateVolumeSubPath(src.PVC.SubPath); err != nil {
+				return fmt.Errorf("spec.modelSource.pvc.subPath: %w", err)
+			}
 		}
-		if ext.Version != "" {
-			if err := validateModelVersion(ext.Version); err != nil {
-				return fmt.Errorf("spec.modelRef.externalRef.version: %w", err)
+		if src.PVC.CheckpointSubPath != "" {
+			if err := validateVolumeSubPath(src.PVC.CheckpointSubPath); err != nil {
+				return fmt.Errorf("spec.modelSource.pvc.checkpointSubPath: %w", err)
 			}
 		}
 	}
-	if ref.MountPath != "" {
-		if err := validateContainerMountPath(ref.MountPath); err != nil {
-			return fmt.Errorf("spec.modelRef.mountPath: %w", err)
+	if ext := src.ExternalRef; ext != nil {
+		if strings.TrimSpace(ext.Name) == "" {
+			return fmt.Errorf("spec.modelSource.externalRef.name must not be empty")
+		}
+		if ext.Version != "" {
+			if err := validateModelVersion(ext.Version); err != nil {
+				return fmt.Errorf("spec.modelSource.externalRef.version: %w", err)
+			}
 		}
 	}
-	if ref.SubPath != "" {
-		if err := validateVolumeSubPath(ref.SubPath); err != nil {
-			return fmt.Errorf("spec.modelRef.subPath: %w", err)
+	if src.MountPath != "" {
+		if err := validateContainerMountPath(src.MountPath); err != nil {
+			return fmt.Errorf("spec.modelSource.mountPath: %w", err)
 		}
 	}
-	if ref.CheckpointSubPath != "" {
-		if err := validateVolumeSubPath(ref.CheckpointSubPath); err != nil {
-			return fmt.Errorf("spec.modelRef.checkpointSubPath: %w", err)
+	if src.SubPath != "" {
+		if err := validateVolumeSubPath(src.SubPath); err != nil {
+			return fmt.Errorf("spec.modelSource.subPath: %w", err)
 		}
 	}
-	if ref.StorageURI != "" {
-		if err := validateStorageURI(ref.StorageURI); err != nil {
-			return fmt.Errorf("spec.modelRef.storageUri: %w", err)
+	if src.StorageURI != "" {
+		if err := validateStorageURI(src.StorageURI); err != nil {
+			return fmt.Errorf("spec.modelSource.storageUri: %w", err)
 		}
 	}
 	for i, vol := range volumes {
@@ -945,7 +883,7 @@ func applyMultiNodeCommand(
 	return nil
 }
 
-// RenderDeployments compiles SingleNode (+ optional Canary) or Disaggregated Deployments
+// RenderDeployments compiles SingleNode or Disaggregated Deployments
 // using cluster-resolved render options.
 func RenderDeployments(
 	svc *v1.InferenceService,
@@ -964,14 +902,7 @@ func RenderDeployments(
 		pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
 		primary := renderSingleDeployment(svc, svc.Name, roleServing, replicas, tp, pp,
 			svc.Spec.Topology.ResourcesPerWorker, mount, false, opts)
-		out := []*appsv1.Deployment{primary}
-		if IsCanaryActive(svc) {
-			canaryReplicas := max((replicas*svc.Spec.Rollout.CanaryWeight+99)/100, 1)
-			canarySvc := applyCanaryOverrides(svc)
-			out = append(out, renderSingleDeployment(canarySvc, svc.Name+"-canary", roleCanary, canaryReplicas, tp, pp,
-				canarySvc.Spec.Topology.ResourcesPerWorker, mount, false, opts))
-		}
-		return out
+		return []*appsv1.Deployment{primary}
 	}
 }
 
@@ -1129,8 +1060,8 @@ func renderSingleDeployment(
 				MaxUnavailable: &intstr.IntOrString{Type: intstr.Int, IntVal: svc.Spec.Rollout.MaxUnavailable},
 			},
 		}
-	} else if svc.Spec.BillingMode == v1.BillingModeSpot {
-		// Surge-before-Evict default for Spot pools so replacement pods spin up before eviction.
+	} else if svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible {
+		// Surge-before-Evict default for Preemptible pools so replacement pods spin up before eviction.
 		strategy = appsv1.DeploymentStrategy{
 			Type: appsv1.RollingUpdateDeploymentStrategyType,
 			RollingUpdate: &appsv1.RollingUpdateDeployment{
@@ -1426,18 +1357,22 @@ func buildWorkerVolumesAndInits(
 		},
 	}}
 	mounts := []corev1.VolumeMount{{Name: DefaultShmVolumeName, MountPath: "/dev/shm"}}
-	effectiveSubPath := joinModelSubPath(mount.SubPath, svc.Spec.ModelRef.CheckpointSubPath)
+	checkpointSubPath := ""
+	if svc.Spec.ModelSource.PVC != nil {
+		checkpointSubPath = svc.Spec.ModelSource.PVC.CheckpointSubPath
+	}
+	effectiveSubPath := joinModelSubPath(mount.SubPath, checkpointSubPath)
 
 	var initContainers []corev1.Container
 	ociImage := strings.TrimSpace(mount.OCIImage)
 	if ociImage == "" {
-		ociImage = strings.TrimSpace(svc.Spec.ModelRef.OCIImage)
+		ociImage = strings.TrimSpace(svc.Spec.ModelSource.OCIImage)
 	}
 	switch {
 	case ociImage != "":
 		pullPolicy := mount.OCIImagePullPolicy
 		if pullPolicy == "" {
-			pullPolicy = svc.Spec.ModelRef.OCIImagePullPolicy
+			pullPolicy = svc.Spec.ModelSource.OCIImagePullPolicy
 		}
 		if pullPolicy == "" {
 			pullPolicy = corev1.PullIfNotPresent
@@ -1466,7 +1401,7 @@ func buildWorkerVolumesAndInits(
 		mounts = append(mounts, corev1.VolumeMount{
 			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: effectiveSubPath, ReadOnly: true,
 		})
-	case svc.Spec.ModelRef.StorageURI != "":
+	case svc.Spec.ModelSource.StorageURI != "":
 		volumes = append(volumes, corev1.Volume{
 			Name:         DefaultModelVolumeName,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
@@ -1474,13 +1409,13 @@ func buildWorkerVolumesAndInits(
 		mounts = append(mounts, corev1.VolumeMount{
 			Name: DefaultModelVolumeName, MountPath: mountPath, ReadOnly: true,
 		})
-		if svc.Spec.ModelRef.CredentialsSecretRef != "" {
+		if svc.Spec.ModelSource.CredentialsSecretRef != "" {
 			mode := int32(0o400)
 			volumes = append(volumes, corev1.Volume{
 				Name: DefaultCredentialsVolumeName,
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
-						SecretName:  svc.Spec.ModelRef.CredentialsSecretRef,
+						SecretName:  svc.Spec.ModelSource.CredentialsSecretRef,
 						DefaultMode: &mode,
 					},
 				},
@@ -1751,8 +1686,6 @@ func workloadLabelsWithOptions(svc *v1.InferenceService, role, rev string, opts 
 	flavorName := ""
 	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "" {
 		flavorName = strings.TrimSpace(svc.Spec.FlavorRef.Name)
-	} else if strings.TrimSpace(svc.Spec.InstanceTypeRef) != "" {
-		flavorName = strings.TrimSpace(svc.Spec.InstanceTypeRef)
 	}
 	if flavorName != "" {
 		out[v1.LabelFlavor] = flavorName
@@ -1858,23 +1791,23 @@ func buildGracefulShutdownLifecycle(svc *v1.InferenceService) *corev1.Lifecycle 
 }
 
 func buildModelFetcherInitContainer(svc *v1.InferenceService, mountPath string, opts RenderOptions) corev1.Container {
-	img := strings.TrimSpace(svc.Spec.ModelRef.FetcherImage)
+	img := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
 	if img == "" {
 		img = strings.TrimSpace(opts.DefaultStorageInitializerImage)
 	}
 	if img == "" {
 		img = DefaultModelFetcherImage
 	}
-	args := []string{"--source=" + svc.Spec.ModelRef.StorageURI, "--target=" + mountPath}
+	args := []string{"--source=" + svc.Spec.ModelSource.StorageURI, "--target=" + mountPath}
 	env := []corev1.EnvVar{
-		{Name: "STORAGE_URI", Value: svc.Spec.ModelRef.StorageURI},
+		{Name: "STORAGE_URI", Value: svc.Spec.ModelSource.StorageURI},
 		{Name: "MOUNT_PATH", Value: mountPath},
 	}
 	volMounts := []corev1.VolumeMount{{
 		Name:      DefaultModelVolumeName,
 		MountPath: mountPath,
 	}}
-	if svc.Spec.ModelRef.CredentialsSecretRef != "" {
+	if svc.Spec.ModelSource.CredentialsSecretRef != "" {
 		args = append(args, "--credentials-dir="+DefaultCredentialsMountPath)
 		env = append(env, corev1.EnvVar{Name: "CREDENTIALS_DIR", Value: DefaultCredentialsMountPath})
 		volMounts = append(volMounts, corev1.VolumeMount{
@@ -1922,7 +1855,7 @@ func applySchedulingSpecWithOptions(
 func buildEffectiveTolerationsWithOptions(svc *v1.InferenceService, spotKey string) []corev1.Toleration {
 	out := make([]corev1.Toleration, 0, len(svc.Spec.Scheduling.Tolerations)+1)
 	out = append(out, svc.Spec.Scheduling.Tolerations...)
-	if svc.Spec.BillingMode == v1.BillingModeSpot {
+	if svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible {
 		if strings.TrimSpace(spotKey) == "" {
 			spotKey = DefaultSpotTolerationKey
 		}

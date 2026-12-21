@@ -23,7 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
@@ -38,10 +38,10 @@ type serviceMetricKey struct {
 }
 
 type aggregatedPhaseKey struct {
-	namespace string
-	poolMode  string
-	engine    string
-	phase     v1.ServicePhase
+	namespace      string
+	capacityPolicy string
+	engine         string
+	phase          v1.ServicePhase
 }
 
 var (
@@ -62,14 +62,14 @@ var (
 		v1.ServicePhaseScaledToZero,
 	}
 
-	// ServicesByPhase tracks low-cardinality aggregated service counts by namespace, pool mode, engine, and phase.
+	// ServicesByPhase tracks low-cardinality aggregated service counts by namespace, capacity policy, engine, and phase.
 	// Safe at 100,000+ InferenceService scale without per-service Prometheus cardinality explosion.
 	ServicesByPhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "infersvc_services_by_phase",
-			Help: "Aggregated count of InferenceServices grouped by namespace, pool_mode, engine, and phase.",
+			Help: "Aggregated count of InferenceServices grouped by namespace, capacity_policy, engine, and phase.",
 		},
-		[]string{labelNamespace, "pool_mode", labelEngine, "phase"},
+		[]string{labelNamespace, "capacity_policy", labelEngine, "phase"},
 	)
 
 	// ServicePhase tracks the current phase of each InferenceService (1 for active phase, 0 otherwise)
@@ -79,7 +79,7 @@ var (
 			Name: "infersvc_service_phase",
 			Help: "Current phase of each InferenceService (1 for current phase, 0 otherwise).",
 		},
-		[]string{labelNamespace, labelName, "pool_mode", labelEngine, "phase"},
+		[]string{labelNamespace, labelName, "capacity_policy", labelEngine, "phase"},
 	)
 
 	// ServiceReadyReplicas reports the observed ready replica count for an InferenceService.
@@ -164,12 +164,12 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	if engine == "" {
 		engine = string(v1.EngineVLLM)
 	}
-	poolMode := string(svc.Spec.PoolMode)
-	if poolMode == "" {
-		poolMode = string(v1.PoolModeDedicatedTenant)
+	capacityPolicy := string(svc.Spec.Scheduling.CapacityPolicy)
+	if capacityPolicy == "" {
+		capacityPolicy = string(v1.CapacityPolicyGuaranteed)
 	}
 
-	updateAggregatedPhase(svc.Namespace, svc.Name, poolMode, engine, svc.Status.Phase)
+	updateAggregatedPhase(svc.Namespace, svc.Name, capacityPolicy, engine, svc.Status.Phase)
 
 	if !perServiceMetricsEnabled.Load() {
 		return
@@ -179,15 +179,15 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 		if svc.Status.Phase == p {
 			val = 1
 		}
-		ServicePhase.WithLabelValues(svc.Namespace, svc.Name, poolMode, engine, string(p)).Set(val)
+		ServicePhase.WithLabelValues(svc.Namespace, svc.Name, capacityPolicy, engine, string(p)).Set(val)
 	}
 	ServiceReadyReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.ReadyReplicas))
 	ServiceDesiredReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.DesiredReplicas))
 }
 
-func updateAggregatedPhase(namespace, name, poolMode, engine string, phase v1.ServicePhase) {
+func updateAggregatedPhase(namespace, name, capacityPolicy, engine string, phase v1.ServicePhase) {
 	sk := serviceMetricKey{namespace: namespace, name: name}
-	next := aggregatedPhaseKey{namespace: namespace, poolMode: poolMode, engine: engine, phase: phase}
+	next := aggregatedPhaseKey{namespace: namespace, capacityPolicy: capacityPolicy, engine: engine, phase: phase}
 
 	aggMu.Lock()
 	defer aggMu.Unlock()
@@ -200,16 +200,16 @@ func updateAggregatedPhase(namespace, name, poolMode, engine string, phase v1.Se
 	}
 	servicePrevPhase[sk] = next
 	phaseCounts[next]++
-	ServicesByPhase.WithLabelValues(next.namespace, next.poolMode, next.engine, string(next.phase)).Set(phaseCounts[next])
+	ServicesByPhase.WithLabelValues(next.namespace, next.capacityPolicy, next.engine, string(next.phase)).Set(phaseCounts[next])
 }
 
 func decrementAggregatedLocked(prev aggregatedPhaseKey) {
 	if c := phaseCounts[prev]; c <= 1 {
 		delete(phaseCounts, prev)
-		ServicesByPhase.DeleteLabelValues(prev.namespace, prev.poolMode, prev.engine, string(prev.phase))
+		ServicesByPhase.DeleteLabelValues(prev.namespace, prev.capacityPolicy, prev.engine, string(prev.phase))
 	} else {
 		phaseCounts[prev] = c - 1
-		ServicesByPhase.WithLabelValues(prev.namespace, prev.poolMode, prev.engine, string(prev.phase)).Set(c - 1)
+		ServicesByPhase.WithLabelValues(prev.namespace, prev.capacityPolicy, prev.engine, string(prev.phase)).Set(c - 1)
 	}
 }
 

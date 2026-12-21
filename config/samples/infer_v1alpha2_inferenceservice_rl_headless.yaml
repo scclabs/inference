@@ -1,15 +1,16 @@
 # Pure-mechanism disaggregated RL rollout sampling pool exposing every real GPU
 # worker via <name>-workers Headless Service and granting cross-namespace peer
 # NetworkPolicy access to extra control/rendezvous ports for external RL trainers.
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: qwen3-rl-headless-pool
   namespace: default
 spec:
-  modelRef:
-    pvcName: rl-checkpoints-pvc
-    subPath: policy/init
+  modelSource:
+    pvc:
+      claimName: rl-checkpoints-pvc
+      subPath: policy/init
   engine:
     type: sglang
     image: lmsysorg/sglang:v0.4.5

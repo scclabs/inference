@@ -25,7 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const (
@@ -344,14 +344,6 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 	}
 
 	annotations := maps.Clone(route.Spec.RouteAnnotations)
-	if route.Spec.Visibility != "" {
-		if annotations == nil {
-			annotations = map[string]string{}
-		}
-		if _, exists := annotations[v1.AnnotationVisibility]; !exists {
-			annotations[v1.AnnotationVisibility] = string(route.Spec.Visibility)
-		}
-	}
 
 	return renderHTTPRouteObject(
 		route.Namespace,
@@ -369,7 +361,6 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 		backendRefs,
 		route.Spec.RequestTimeoutSeconds,
 		route.Spec.BackendRequestTimeoutSeconds,
-		route.Spec.CORS,
 	)
 }
 
@@ -423,7 +414,6 @@ func RenderServiceHTTPRoute(svc *v1.InferenceService, opts ServiceExposeOptions)
 		backendRefs,
 		expose.RequestTimeoutSeconds,
 		0,
-		nil,
 	)
 }
 
@@ -477,7 +467,6 @@ func renderHTTPRouteObject(
 	defaultModelHeader string,
 	backendRefs []any,
 	reqTimeout, backendTimeout int32,
-	cors *v1.RouteCORSSpec,
 ) *unstructured.Unstructured {
 	rule := map[string]any{
 		"matches":     buildHTTPRouteMatches(modelNames, match, defaultModelHeader),
@@ -494,10 +483,6 @@ func renderHTTPRouteObject(
 		timeouts["backendRequest"] = fmt.Sprintf("%ds", backendTimeout)
 	}
 	rule["timeouts"] = timeouts
-
-	if filter := buildCORSFilter(cors); filter != nil {
-		rule["filters"] = []any{filter}
-	}
 
 	specMap := map[string]any{
 		"parentRefs": []any{parentRef},
@@ -555,41 +540,6 @@ func buildHTTPRouteMatches(modelNames []string, match *v1.RouteMatchSpec, defaul
 		})
 	}
 	return matches
-}
-
-func buildCORSFilter(cors *v1.RouteCORSSpec) map[string]any {
-	if cors == nil {
-		return nil
-	}
-	corsMap := map[string]any{}
-	if len(cors.AllowOrigins) > 0 {
-		origins := make([]any, len(cors.AllowOrigins))
-		for i, o := range cors.AllowOrigins {
-			origins[i] = o
-		}
-		corsMap["allowOrigins"] = origins
-	}
-	if len(cors.AllowMethods) > 0 {
-		methods := make([]any, len(cors.AllowMethods))
-		for i, m := range cors.AllowMethods {
-			methods[i] = m
-		}
-		corsMap["allowMethods"] = methods
-	}
-	if len(cors.AllowHeaders) > 0 {
-		headers := make([]any, len(cors.AllowHeaders))
-		for i, h := range cors.AllowHeaders {
-			headers[i] = h
-		}
-		corsMap["allowHeaders"] = headers
-	}
-	if cors.MaxAgeSeconds > 0 {
-		corsMap["maxAge"] = int64(cors.MaxAgeSeconds)
-	}
-	return map[string]any{
-		fieldType: "CORS",
-		"cors":    corsMap,
-	}
 }
 
 func resolveRoutePort(ports map[string]int32, ns, name string, fallback int32) int32 {

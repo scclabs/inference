@@ -1,4 +1,4 @@
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ClusterInferenceFlavor
 metadata:
   name: gpu-l20-1x

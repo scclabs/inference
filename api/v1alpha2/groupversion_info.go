@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1alpha1 contains API Schema definitions for the infer.scclabs.dev v1alpha1 API group.
+// Package v1alpha2 contains API Schema definitions for the infer.scclabs.dev v1alpha2 API group.
 // +kubebuilder:object:generate=true
 // +groupName=infer.scclabs.dev
-package v1alpha1
+package v1alpha2
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,7 +27,7 @@ import (
 
 var (
 	// SchemeGroupVersion is group version used to register these objects.
-	SchemeGroupVersion = schema.GroupVersion{Group: "infer.scclabs.dev", Version: "v1alpha1"}
+	SchemeGroupVersion = schema.GroupVersion{Group: "infer.scclabs.dev", Version: "v1alpha2"}
 
 	// GroupVersion is an alias for SchemeGroupVersion.
 	GroupVersion = SchemeGroupVersion

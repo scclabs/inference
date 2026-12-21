@@ -31,7 +31,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -132,8 +132,8 @@ func TestModelRouteGatewayRefRequiredAndDuplicateExposureConflict(t *testing.T) 
 	spotPrimary := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-spot", Namespace: "ai"},
 		Spec: v1.InferenceServiceSpec{
-			BillingMode: v1.BillingModeSpot,
-			Engine:      v1.InferEngineSpec{Image: testEngineImage},
+			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
+			Engine:     v1.InferEngineSpec{Image: testEngineImage},
 			Expose: &v1.InferExposeSpec{
 				Enabled:    true,
 				ModelNames: []string{"lora-a", "lora-c"},

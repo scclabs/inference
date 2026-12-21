@@ -29,7 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // Issue #77: a modelRef.name that resolves to no ModelArtifact must not be
@@ -39,13 +39,12 @@ import (
 var _ = Describe("Model source gate (issue #77)", func() {
 	const missingNS = "default"
 
-	newService := func(name string, ref v1.ModelRef) *v1.InferenceService {
+	newService := func(name string, src v1.ModelSource) *v1.InferenceService {
 		return &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: missingNS},
 			Spec: v1.InferenceServiceSpec{
 				DesiredState: v1.DesiredStateRunning,
-				PoolMode:     v1.PoolModeDedicatedTenant,
-				ModelRef:     ref,
+				ModelSource:  src,
 				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
@@ -56,9 +55,9 @@ var _ = Describe("Model source gate (issue #77)", func() {
 		}
 	}
 
-	It("degrades without a workload when the ModelArtifact does not exist and no pvcName is set", func() {
+	It("degrades without a workload when the ModelArtifact does not exist and no pvc is set", func() {
 		name := "absent-artifact-llm"
-		svc := newService(name, v1.ModelRef{Name: "no-such-artifact"})
+		svc := newService(name, v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "no-such-artifact"}})
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
 		DeferCleanup(func() {
@@ -81,22 +80,25 @@ var _ = Describe("Model source gate (issue #77)", func() {
 		err := k8sClient.Get(ctx, key, &dep)
 		By(fmt.Sprintf("OBSERVED Deployment get err=%v", err))
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(),
-			"no workload may be rendered when the ModelArtifact does not exist and no pvcName is set")
+			"no workload may be rendered when the ModelArtifact does not exist and no pvc is set")
 
 		cond := meta.FindStatusCondition(cur.Status.Conditions, "CacheReady")
 		Expect(cond).NotTo(BeNil())
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 		Expect(cond.Reason).To(Equal(modelSourceUnavailableReason))
-		Expect(cond.Message).To(ContainSubstring("pvcName"))
+		Expect(cond.Message).To(ContainSubstring("pvc"))
 		Expect(cond.Message).To(ContainSubstring("ModelArtifact"))
 		// The object is absent, not the API: the message must not blame a missing CRD.
 		Expect(strings.Contains(cond.Message, "not installed")).To(BeFalse(),
 			"an absent ModelArtifact must not be reported as an uninstalled ModelHub CRD")
 	})
 
-	It("renders the direct PVC workload when the ModelArtifact does not exist but pvcName is set", func() {
+	It("renders the direct PVC workload when the ModelArtifact does not exist but pvc is set", func() {
 		name := "absent-artifact-pvc-llm"
-		svc := newService(name, v1.ModelRef{Name: "no-such-artifact", PVCName: "shared-models", SubPath: "qwen3"})
+		svc := newService(name, v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "no-such-artifact"},
+			PVC:         &v1.PVCModelSource{ClaimName: "shared-models", SubPath: "qwen3"},
+		})
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
 		DeferCleanup(func() {

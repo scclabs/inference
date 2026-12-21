@@ -1,7 +1,6 @@
 # Prefill/Decode disaggregated InferenceService with dedicated P/D data-plane router
-# and gang scheduling. prefillPool and decodePool each carry their own replicas,
-# parallelism and resourcesPerWorker; primary Service routes exclusively to pd-router.
-apiVersion: infer.scclabs.dev/v1alpha1
+# and gang scheduling.
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: qwen3-32b-pd
@@ -9,8 +8,10 @@ metadata:
 spec:
   engine:
     image: vllm/vllm-openai:v0.9.2
-  modelRef:
-    name: qwen3-32b-instruct-bf16
+  modelSource:
+    pvc:
+      claimName: models-pvc
+      subPath: qwen3-32b-instruct-bf16
   topology:
     mode: Disaggregated
     kvTransferBackend: nixl-rdma

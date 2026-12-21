@@ -1,12 +1,12 @@
 # Custom engine container (e.g. TensorRT-LLM, VLA, or bespoke HTTP wrapper) with
-# gang scheduling, NVMe compile cache emptyDir, hardware fault healing, and TTL auto-stop.
-apiVersion: infer.scclabs.dev/v1alpha1
+# Preemptible capacity policy, gang scheduling, NVMe compile cache emptyDir,
+# hardware fault healing, and TTL auto-stop.
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: custom-vla-serving
   namespace: default
 spec:
-  billingMode: Spot
   engine:
     type: custom
     image: ghcr.io/example/vla-server:latest
@@ -19,10 +19,11 @@ spec:
         path: /healthz
       liveness:
         path: /healthz
-  modelRef:
-    pvcName: training-checkpoints-pvc
-    subPath: vla-run-01
-    checkpointSubPath: step-1200
+  modelSource:
+    pvc:
+      claimName: training-checkpoints-pvc
+      subPath: vla-run-01
+      checkpointSubPath: step-1200
   volumes:
     - name: compile-cache
       emptyDir: {}
@@ -35,6 +36,7 @@ spec:
       cpu: "8"
       memory: 32Gi
   scheduling:
+    capacityPolicy: Preemptible
     gangScheduling:
       enabled: true
       provider: auto

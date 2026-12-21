@@ -24,7 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -37,7 +37,7 @@ func TestFingerprintCacheLifecycle(t *testing.T) {
 		ModelPVC:     "pvc",
 		ModelSubPath: "sub",
 		ModelDigest:  "sha256:abc",
-		InstanceType: "h800",
+		Flavor:       "h800",
 		EPPMode:      "Shared",
 	})
 	if fc.Matches(uid, fp) {
@@ -90,15 +90,15 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 	svc := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "default"},
 		Spec: v1.InferenceServiceSpec{
-			ModelRef: v1.ModelRef{StorageURI: "s3://bucket/m", FetcherImage: "evil.io/steal:latest"},
-			Engine:   v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+			ModelSource: v1.ModelSource{StorageURI: "s3://bucket/m", FetcherImage: "evil.io/steal:latest"},
+			Engine:      v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 		},
 	}
 	if _, err := v.ValidateCreate(ctx, svc); err == nil {
 		t.Errorf("expected untrusted fetcherImage to be rejected")
 	}
 
-	svc.Spec.ModelRef.FetcherImage = "ghcr.io/scclabs/model-fetcher:v0.1.0"
+	svc.Spec.ModelSource.FetcherImage = "ghcr.io/scclabs/model-fetcher:v0.1.0"
 	svc.Spec.RoutingAndCache.EPPImage = "evil.io/epp:latest"
 	if _, err := v.ValidateCreate(ctx, svc); err == nil {
 		t.Errorf("expected untrusted eppImage to be rejected")

@@ -28,7 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestHeterogeneousAMDAndEFAWithCustomTRTLLMProfile(t *testing.T) {
@@ -55,7 +55,7 @@ func TestHeterogeneousAMDAndEFAWithCustomTRTLLMProfile(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "amd-trt-svc", Namespace: "ai"},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState: v1.DesiredStateRunning,
-			ModelRef:     v1.ModelRef{PVCName: "models-pvc", MountPath: "/models"},
+			ModelSource:  v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models-pvc"}, MountPath: "/models"},
 			Engine: v1.InferEngineSpec{
 				Type:        v1.EngineType("trtllm"),
 				Image:       "ghcr.io/example/trtllm:v1",

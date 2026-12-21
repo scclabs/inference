@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // CompileInput bundles all cluster-resolved context needed to deterministically
@@ -142,13 +142,6 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 
 	if !IsDisaggregatedRouterEnabled(svc) {
 		plan.PruneDeployments = append(plan.PruneDeployments, PDRouterName(svc.Name))
-	}
-	if !IsCanaryActive(svc) {
-		plan.PruneDeployments = append(plan.PruneDeployments, svc.Name+"-canary")
-		plan.PruneServices = append(plan.PruneServices, CanaryServiceName(svc.Name))
-	} else if canarySvc := RenderCanaryService(svc); canarySvc != nil {
-		StampSpecHash(canarySvc)
-		plan.Services = append(plan.Services, canarySvc)
 	}
 
 	servingSvc := RenderServingService(svc)

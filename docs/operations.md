@@ -23,6 +23,6 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
 | `AutoscalingReady=False`（`KEDACRDAbsent`） | 集群未安装 KEDA `ScaledObject` CRD，算子不会回退到无效的 CPU HPA |
 | `InferencePoolReady=False`（`InferencePoolCRDAbsent`） | 集群未安装 GAIE `InferencePool` CRD；主 `Service` 仍可直接提供推理流量，安装 GAIE CRD 后自动同步 |
-| `phase=Degraded` 且 `FlavorReady=False` / `InstanceTypeReady=False` | 检查 `spec.flavorRef` 对应的 `ClusterInferenceFlavor`（或旧 `instanceTypeRef` 与 `--enable-workspace-adapter`）是否存在 |
-| `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable`） | 检查外部模型源对象，或改用 `modelRef.ociImage` / `pvcName` / `storageUri` |
+| `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable`） | 检查 `spec.flavorRef` 对应的 `ClusterInferenceFlavor`（或外部 `apiGroup/kind` 适配器开关）是否存在 |
+| `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable`） | 检查外部模型源对象，或改用 `modelSource.{ociImage,pvc,storageUri}` |
 | `CrossNamespaceDenied` | 在目标对象加 `infer.scclabs.dev/allow-cross-namespace: "true"` 或配置 Gateway API `ReferenceGrant` |

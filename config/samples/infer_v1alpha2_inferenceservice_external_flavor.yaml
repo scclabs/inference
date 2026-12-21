@@ -1,0 +1,21 @@
+# InferenceService referencing an external cluster-scoped flavor (e.g. Workspace
+# InstanceType when --enable-workspace-adapter=true) and an external model registry.
+apiVersion: infer.scclabs.dev/v1alpha2
+kind: InferenceService
+metadata:
+  name: qwen3-32b-external-flavor
+  namespace: default
+spec:
+  flavorRef:
+    apiGroup: workspace.scclabs.dev
+    kind: InstanceType
+    name: h800-2x
+  engine:
+    image: vllm/vllm-openai:v0.9.2
+  modelSource:
+    externalRef:
+      apiGroup: modelhub.scclabs.dev
+      kind: ClusterModel
+      name: qwen3-32b-instruct-bf16
+  topology:
+    mode: SingleNode

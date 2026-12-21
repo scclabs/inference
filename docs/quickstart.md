@@ -24,7 +24,7 @@ kubectl get crd | grep infer.scclabs.dev
 使用内置 `ClusterInferenceFlavor` + 原生 OCI `ImageVolume` + `spec.expose` 即可零外部依赖开箱部署并暴露网关：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ClusterInferenceFlavor
 metadata:
   name: gpu-l20-1x
@@ -35,7 +35,7 @@ spec:
     resourceName: nvidia.com/gpu
     count: 1
 ---
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: qwen3-8b
@@ -43,7 +43,7 @@ metadata:
 spec:
   flavorRef:
     name: gpu-l20-1x
-  modelRef:
+  modelSource:
     ociImage: ghcr.io/models/qwen3-8b:fp8
   engine:
     type: vllm
@@ -72,7 +72,7 @@ curl -s localhost:8000/v1/chat/completions \
 需要跨池权重灰度、多逻辑模型名汇聚或 Spot→Guaranteed `autoFailover` 时，关闭各池 `spec.expose` 并创建独立的 `ModelRoute`：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ModelRoute
 metadata:
   name: qwen3-32b-route
@@ -97,9 +97,10 @@ spec:
 ## 4. 常用高阶样例
 
 完整样例位于 [`config/samples/`](../config/samples/)：
-- 内置规格 + OCI 原生镜像卷 + 单池快捷暴露：`infer_v1alpha1_clusterinferenceflavor.yaml`、`infer_v1alpha1_inferenceservice_oci_flavor.yaml`
-- 单基座多 LoRA Sidecar 注入：`infer_v1alpha1_inferenceservice_multilora_sidecar.yaml`
-- RL 后训练 Headless Worker 发现 + 对端端口放行：`infer_v1alpha1_inferenceservice_rl_headless.yaml`
-- 自定义引擎 + Gang 调度 + 编译缓存卷 + 硬件自愈 + TTL 关停：`infer_v1alpha1_inferenceservice_custom.yaml`
-- 多机分布式（LWS + Ray / SGLang）：`infer_v1alpha1_inferenceservice_multinode.yaml`、`infer_v1alpha1_inferenceservice_sglang_multinode.yaml`
-- Prefill/Decode 分离 + PD Router：`infer_v1alpha1_inferenceservice_disaggregated.yaml`
+- 内置规格 + OCI 原生镜像卷 + 单池快捷暴露：`infer_v1alpha2_clusterinferenceflavor.yaml`、`infer_v1alpha2_inferenceservice_oci_flavor.yaml`
+- 单基座多 LoRA Sidecar 注入：`infer_v1alpha2_inferenceservice_multilora_sidecar.yaml`
+- RL 后训练 Headless Worker 发现 + 对端端口放行：`infer_v1alpha2_inferenceservice_rl_headless.yaml`
+- 自定义引擎 + Preemptible + Gang 调度 + 编译缓存卷 + 硬件自愈 + TTL 关停：`infer_v1alpha2_inferenceservice_custom.yaml`
+- 生产加固（RollingUpdate + PDB + NetworkPolicy + 缩零）：`infer_v1alpha2_inferenceservice_hardened.yaml`
+- 多机分布式（LWS + Ray / SGLang）：`infer_v1alpha2_inferenceservice_multinode.yaml`、`infer_v1alpha2_inferenceservice_sglang_multinode.yaml`
+- Prefill/Decode 分离 + PD Router：`infer_v1alpha2_inferenceservice_disaggregated.yaml`

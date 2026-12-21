@@ -24,7 +24,7 @@ import (
 	"strings"
 	"sync"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // MultiNodeRole identifies whether a MultiNode Pod template represents the group

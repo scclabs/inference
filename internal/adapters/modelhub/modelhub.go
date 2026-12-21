@@ -35,7 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 	"github.com/scclabs/infersvc/pkg/spi"
@@ -112,39 +112,37 @@ func (r *Resolver) getModelHubObject(
 	return obj, nil
 }
 
-// ResolveModel resolves spec.modelRef via ModelHub v0.3+ Model/ClusterModel
+// ResolveModel resolves spec.modelSource.externalRef via ModelHub v0.3+ Model/ClusterModel
 // (with ClusterModelPool Shadow PVC projection) or legacy ModelArtifact/ModelCache,
-// falling back to direct OCIImage/PVC/StorageURI when no external model name is set.
+// falling back to direct OCIImage/PVC/StorageURI when no externalRef is set.
 func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
-	if strings.TrimSpace(svc.Spec.ModelRef.OCIImage) != "" {
+	src := &svc.Spec.ModelSource
+	if strings.TrimSpace(src.OCIImage) != "" {
 		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
 	}
-	effectiveSvc := svc
-	if svc.Spec.ModelRef.Name == "" && svc.Spec.ModelRef.ExternalRef != nil && strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Name) != "" {
-		cp := svc.DeepCopy()
-		cp.Spec.ModelRef.Name = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Name)
-		if cp.Spec.ModelRef.Namespace == "" {
-			cp.Spec.ModelRef.Namespace = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Namespace)
-		}
-		if cp.Spec.ModelRef.Version == "" {
-			cp.Spec.ModelRef.Version = strings.TrimSpace(svc.Spec.ModelRef.ExternalRef.Version)
-		}
-		effectiveSvc = cp
-	}
-	if effectiveSvc.Spec.ModelRef.Name == "" {
+	if src.ExternalRef == nil || strings.TrimSpace(src.ExternalRef.Name) == "" {
 		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
 	}
-	svc = effectiveSvc
+	ext := src.ExternalRef
+	modelName := strings.TrimSpace(ext.Name)
+	modelVersion := strings.TrimSpace(ext.Version)
+	explicitSubPath := strings.TrimSpace(src.SubPath)
+
 	mount := inferpack.ModelMountSpec{
-		PVCName:   svc.Spec.ModelRef.PVCName,
-		SubPath:   svc.Spec.ModelRef.SubPath,
-		MountPath: svc.Spec.ModelRef.MountPath,
+		SubPath:   explicitSubPath,
+		MountPath: src.MountPath,
+	}
+	if src.PVC != nil {
+		mount.PVCName = src.PVC.ClaimName
+		if src.PVC.SubPath != "" {
+			mount.SubPath = src.PVC.SubPath
+		}
 	}
 	if mount.MountPath == "" {
 		mount.MountPath = inferpack.DefaultModelMountPath
 	}
 
-	refNS := defaultNS(svc.Spec.ModelRef.Namespace, svc.Namespace)
+	refNS := defaultNS(ext.Namespace, svc.Namespace)
 	crossNS := refNS != svc.Namespace
 	v03Installed := false
 
@@ -152,16 +150,16 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 	// Shadow PVCs are isolated per namespace) and ClusterModels are cluster-scoped, so
 	// only query v0.3+ resources when the reference does not target another namespace.
 	if !crossNS {
-		if nm, err := r.getModelHubObject(ctx, KindModel, refNS, svc.Spec.ModelRef.Name); err == nil {
-			return r.resolveModelHubModel(ctx, svc, nm, mount, KindModel, poolPurposeTenant)
+		if nm, err := r.getModelHubObject(ctx, KindModel, refNS, modelName); err == nil {
+			return r.resolveModelHubModel(ctx, svc, nm, mount, KindModel, poolPurposeTenant, modelVersion, explicitSubPath)
 		} else if apierrors.IsNotFound(err) {
 			v03Installed = true
 		} else if !isKindUnavailable(err) {
 			return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 		}
 
-		if cm, err := r.getModelHubObject(ctx, KindClusterModel, "", svc.Spec.ModelRef.Name); err == nil {
-			return r.resolveModelHubModel(ctx, svc, cm, mount, KindClusterModel, poolPurposePublic)
+		if cm, err := r.getModelHubObject(ctx, KindClusterModel, "", modelName); err == nil {
+			return r.resolveModelHubModel(ctx, svc, cm, mount, KindClusterModel, poolPurposePublic, modelVersion, explicitSubPath)
 		} else if apierrors.IsNotFound(err) {
 			v03Installed = true
 		} else if !isKindUnavailable(err) {
@@ -169,7 +167,7 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 		}
 	}
 
-	return r.resolveLegacyModelArtifact(ctx, svc, mount, refNS, v03Installed)
+	return r.resolveLegacyModelArtifact(ctx, svc, mount, refNS, modelName, v03Installed)
 }
 
 func (r *Resolver) resolveModelHubModel(
@@ -179,6 +177,8 @@ func (r *Resolver) resolveModelHubModel(
 	mount inferpack.ModelMountSpec,
 	kind string,
 	expectedPoolPurpose string,
+	requestedVersion string,
+	explicitSubPath string,
 ) (spi.ModelMountResult, error) {
 	poolRef, _, _ := unstructured.NestedString(obj.Object, "spec", "poolRef")
 	poolRef = strings.TrimSpace(poolRef)
@@ -197,7 +197,7 @@ func (r *Resolver) resolveModelHubModel(
 
 	ver, blocked := selectModelVersion(
 		kind, obj.GetName(), defaultVersion, versions,
-		svc.Spec.ModelRef.Version, svc.Spec.ModelRef.SubPath, mount,
+		requestedVersion, explicitSubPath, mount,
 	)
 	if blocked != nil {
 		return *blocked, nil
@@ -216,7 +216,7 @@ func (r *Resolver) resolveModelHubModel(
 	mount.BoundCache = mount.PVCName
 	mount.ActiveDigest = ver.Digest
 
-	if explicitSubPath := strings.TrimSpace(svc.Spec.ModelRef.SubPath); explicitSubPath != "" {
+	if explicitSubPath != "" {
 		mount.SubPath = explicitSubPath
 	} else {
 		subPath := obj.GetName() + "/" + ver.Version
@@ -590,9 +590,10 @@ func (r *Resolver) resolveLegacyModelArtifact(
 	svc *v1.InferenceService,
 	mount inferpack.ModelMountSpec,
 	refNS string,
+	modelName string,
 	v03Installed bool,
 ) (spi.ModelMountResult, error) {
-	art, err := r.getModelHubObject(ctx, KindModelArtifact, refNS, svc.Spec.ModelRef.Name)
+	art, err := r.getModelHubObject(ctx, KindModelArtifact, refNS, modelName)
 	switch {
 	case isKindUnavailable(err):
 		if mount.PVCName != "" {
@@ -602,15 +603,15 @@ func (r *Resolver) resolveLegacyModelArtifact(
 				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration",
 			}, nil
 		}
-		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, svc.Spec.ModelRef.Name); authErr != nil {
+		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, modelName); authErr != nil {
 			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
 			return spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
 				Reason: spi.ReasonCrossNamespaceDenied,
-				Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-					refNS, svc.Spec.ModelRef.Name),
+				Message: fmt.Sprintf("Cross-namespace externalRef %s/%s is not authorized by target policy",
+					refNS, modelName),
 			}, nil
 		}
 		if v03Installed {
@@ -618,29 +619,29 @@ func (r *Resolver) resolveLegacyModelArtifact(
 				Mount:  mount,
 				Ready:  false,
 				Reason: spi.ReasonModelSourceUnavailable,
-				Message: fmt.Sprintf("Model %s/%s and ClusterModel %q do not exist and spec.modelRef.pvcName is empty; "+
-					"nothing can be mounted for modelRef.name %q",
-					refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name),
+				Message: fmt.Sprintf("Model %s/%s and ClusterModel %q do not exist and spec.modelSource.pvc is empty; "+
+					"nothing can be mounted for externalRef.name %q",
+					refNS, modelName, modelName, modelName),
 			}, nil
 		}
 		return spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
 			Reason: spi.ReasonModelSourceUnavailable,
-			Message: fmt.Sprintf("ModelHub API %s/%s is not installed and spec.modelRef.pvcName is empty; "+
+			Message: fmt.Sprintf("ModelHub API %s/%s is not installed and spec.modelSource.pvc is empty; "+
 				"ModelArtifact/ClusterModel %q cannot be resolved, so no model volume can be mounted",
-				APIGroup, APIVersion, svc.Spec.ModelRef.Name),
+				APIGroup, APIVersion, modelName),
 		}, nil
 	case apierrors.IsNotFound(err):
-		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, svc.Spec.ModelRef.Name); authErr != nil {
+		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, modelName); authErr != nil {
 			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
 			return spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
 				Reason: spi.ReasonCrossNamespaceDenied,
-				Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-					refNS, svc.Spec.ModelRef.Name),
+				Message: fmt.Sprintf("Cross-namespace externalRef %s/%s is not authorized by target policy",
+					refNS, modelName),
 			}, nil
 		}
 		if mount.PVCName != "" {
@@ -654,23 +655,23 @@ func (r *Resolver) resolveLegacyModelArtifact(
 			Mount:  mount,
 			Ready:  false,
 			Reason: spi.ReasonModelSourceUnavailable,
-			Message: fmt.Sprintf("ModelArtifact %s/%s does not exist and spec.modelRef.pvcName is empty; "+
-				"nothing can be mounted for modelRef.name %q",
-				refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name),
+			Message: fmt.Sprintf("ModelArtifact %s/%s does not exist and spec.modelSource.pvc is empty; "+
+				"nothing can be mounted for externalRef.name %q",
+				refNS, modelName, modelName),
 		}, nil
 	case err != nil:
 		return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 	}
 
-	if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", art, refNS, svc.Spec.ModelRef.Name); authErr != nil {
+	if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", art, refNS, modelName); authErr != nil {
 		return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 	} else if denied {
 		return spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
 			Reason: spi.ReasonCrossNamespaceDenied,
-			Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
-				refNS, svc.Spec.ModelRef.Name),
+			Message: fmt.Sprintf("Cross-namespace externalRef %s/%s is not authorized by target policy",
+				refNS, modelName),
 		}, nil
 	}
 
@@ -685,7 +686,7 @@ func (r *Resolver) resolveLegacyModelArtifact(
 		for i := range caches.Items {
 			c := &caches.Items[i]
 			artRef, _, _ := unstructured.NestedString(c.Object, "spec", "artifactRef", "name")
-			if artRef != svc.Spec.ModelRef.Name {
+			if artRef != modelName {
 				continue
 			}
 			mount.BoundCache = c.GetName()

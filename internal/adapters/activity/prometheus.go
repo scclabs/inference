@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 

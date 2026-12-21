@@ -26,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // InferencePoolName returns the deterministic llm-d InferencePool name for svc.
@@ -97,52 +97,9 @@ func resolveSharedEPPRef(svc *v1.InferenceService, defaultRef *v1.ObjectRef) v1.
 	return v1.ObjectRef{Name: "infersvc-shared-epp", Namespace: "infersvc-system"}
 }
 
-// CanaryServiceName returns the deterministic ClusterIP Service name for canary pods.
-func CanaryServiceName(svcName string) string {
-	return svcName + "-canary"
-}
-
 // InferenceObjectiveName returns the deterministic GAIE InferenceObjective name for svc.
 func InferenceObjectiveName(svcName string) string {
 	return "iobj-" + svcName
-}
-
-// RenderCanaryService builds a ClusterIP Service targeting canary pods when Canary rollout is active.
-func RenderCanaryService(svc *v1.InferenceService) *corev1.Service {
-	if !IsCanaryActive(svc) {
-		return nil
-	}
-	port := EffectiveServingPort(svc)
-	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      CanaryServiceName(svc.Name),
-			Namespace: svc.Namespace,
-			Labels:    WorkloadLabels(svc, roleCanary),
-		},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{
-				v1.LabelService: svc.Name,
-				v1.LabelRole:    roleCanary,
-			},
-			Ports: []corev1.ServicePort{{
-				Name:       portNameHTTP,
-				Port:       port,
-				TargetPort: intstr.FromInt32(port),
-				Protocol:   corev1.ProtocolTCP,
-			}},
-		},
-	}
-}
-
-// IsCanaryActive reports whether svc currently expects a canary workload and service.
-func IsCanaryActive(svc *v1.InferenceService) bool {
-	return svc.Spec.DesiredState != v1.DesiredStateStopped &&
-		EffectiveTopology(svc.Spec.Topology) == v1.TopologySingleNode &&
-		svc.Spec.Rollout != nil &&
-		svc.Spec.Rollout.Strategy == v1.RolloutCanary &&
-		svc.Spec.Rollout.CanaryWeight > 0 &&
-		svc.Spec.Rollout.Action != "rollback" &&
-		svc.Spec.Rollout.Action != "promote"
 }
 
 // RenderInferenceObjective emits a GAIE InferenceObjective when TTFT, TPOT, or explicit Priority is set.
@@ -157,13 +114,6 @@ func RenderInferenceObjective(svc *v1.InferenceService) *unstructured.Unstructur
 	priority := int64(0)
 	if rc.Priority != nil {
 		priority = int64(*rc.Priority)
-	} else {
-		switch svc.Spec.PoolMode {
-		case v1.PoolModeDedicatedTenant:
-			priority = 100
-		case v1.PoolModePublicMaaS:
-			priority = 50
-		}
 	}
 	specMap := map[string]any{
 		"poolRef": map[string]any{

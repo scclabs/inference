@@ -4,13 +4,13 @@
 
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
-| Kubernetes | 1.28+（使用 `modelRef.ociImage` 原生卷需 kubelet 支持 `ImageVolume`） | — |
+| Kubernetes | 1.28+（使用 `modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume`） | — |
 | Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
 | Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
 | LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `MultiNode` 拓扑无法创建 `LWS` |
 | KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 启用 `spec.autoscaling` 时上报 `AutoscalingReady=False / KEDACRDAbsent`（不回退 CPU HPA） |
-| ModelHub / Workspace | 可选，**默认关闭**（需通过 `integrations.{modelhub,workspace}.enabled=true` 按需开启） | 纯原生集群可直接使用内置 `ClusterInferenceFlavor` + `ociImage`/`pvcName`/`storageUri` |
+| ModelHub / Workspace | 可选，**默认关闭**（需通过 `integrations.{modelhub,workspace}.enabled=true` 按需开启） | 纯原生集群可直接使用内置 `ClusterInferenceFlavor` + `modelSource.{ociImage,pvc,storageUri}` |
 | cert-manager | 可选，`webhook.enabled=true` 时需要 | 签发准入 Webhook TLS 证书 |
 
 ## Helm 安装与升级

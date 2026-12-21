@@ -10,14 +10,14 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /mutate-infer-scclabs-dev-v1alpha1-inferenceservice
+      path: /mutate-infer-scclabs-dev-v1alpha2-inferenceservice
   failurePolicy: Ignore
   name: minferenceservice.kb.io
   rules:
   - apiGroups:
     - infer.scclabs.dev
     apiVersions:
-    - v1alpha1
+    - v1alpha2
     operations:
     - CREATE
     - UPDATE
@@ -36,14 +36,14 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha1-inferenceservice
+      path: /validate-infer-scclabs-dev-v1alpha2-inferenceservice
   failurePolicy: Fail
   name: vinferenceservice.kb.io
   rules:
   - apiGroups:
     - infer.scclabs.dev
     apiVersions:
-    - v1alpha1
+    - v1alpha2
     operations:
     - CREATE
     - UPDATE
@@ -56,14 +56,14 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha1-modelroute
+      path: /validate-infer-scclabs-dev-v1alpha2-modelroute
   failurePolicy: Fail
   name: vmodelroute.kb.io
   rules:
   - apiGroups:
     - infer.scclabs.dev
     apiVersions:
-    - v1alpha1
+    - v1alpha2
     operations:
     - CREATE
     - UPDATE

@@ -22,7 +22,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // podTemplate is one rendered Pod template label set and whether user traffic should reach it.
@@ -121,10 +121,10 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 	}
 	cases := []tc{
 		{
-			name: "SingleNode with canary",
+			name: "SingleNode",
 			mutate: func(svc *v1.InferenceService) {
 				svc.Spec.Topology.Mode = v1.TopologySingleNode
-				svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
+				svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1}
 			},
 		},
 		{

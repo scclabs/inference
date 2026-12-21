@@ -20,8 +20,8 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.modelName
-      name: Model
+    - jsonPath: .status.httpRouteName
+      name: Route
       type: string
     - jsonPath: .status.activeFailover
       name: Failover
@@ -29,11 +29,11 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
-    name: v1alpha1
+    name: v1alpha2
     schema:
       openAPIV3Schema:
         description: ModelRoute exposes logical models over Gateway API HTTPRoutes
-          with weighted canary backends.
+          with weighted pools and failover.
         properties:
           apiVersion:
             description: |-
@@ -105,28 +105,6 @@ spec:
                   type: object
                 minItems: 1
                 type: array
-              cors:
-                description: |-
-                  CORS optionally adds a CORS response filter to the HTTPRoute.
-                  Legacy (planned for removal in v1alpha2): prefer Gateway API native filters/policies.
-                properties:
-                  allowHeaders:
-                    items:
-                      type: string
-                    type: array
-                  allowMethods:
-                    items:
-                      type: string
-                    type: array
-                  allowOrigins:
-                    items:
-                      type: string
-                    type: array
-                  maxAgeSeconds:
-                    format: int32
-                    minimum: 0
-                    type: integer
-                type: object
               fallbackBackendKind:
                 description: FallbackBackendKind selects whether fallbackServiceRef
                   targets InferencePool (default) or Service.
@@ -218,15 +196,6 @@ spec:
                 description: RouteAnnotations propagates custom annotations onto the
                   generated HTTPRoute.
                 type: object
-              visibility:
-                default: TenantPrivate
-                description: |-
-                  Visibility records a visibility hint annotation.
-                  Legacy (planned for removal in v1alpha2): use RouteAnnotations or Gateway Policy Attachment.
-                enum:
-                - Public
-                - TenantPrivate
-                type: string
             required:
             - backends
             type: object

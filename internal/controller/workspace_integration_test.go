@@ -42,7 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -152,8 +152,7 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen4-35b-a3b-eval", Namespace: "infra-llm", UID: "uid-eval", Generation: 1},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState: v1.DesiredStateRunning,
-			PoolMode:     v1.PoolModeDedicatedTenant,
-			ModelRef:     v1.ModelRef{Name: "qwen4-35b-a3b", Version: "v1"},
+			ModelSource:  v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b", Version: "v1"}},
 			Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage, ServingPort: 8000},
 			Topology:     v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 1, ResourcesPerWorker: v1.WorkerResources{GPUs: 4}},
 		},
@@ -163,7 +162,6 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-llm-route", Namespace: "infra-llm", UID: "uid-route", Generation: 1},
 		Spec: v1.ModelRouteSpec{
 			ModelName:  "infra-llm/qwen4-35b-a3b",
-			Visibility: v1.RouteVisibilityPublic,
 			GatewayRef: &v1.ObjectRef{Name: "shared", Namespace: "gateway-system"},
 			Hostnames:  []string{"qwen4.infra-llm.dev1.bz1.paratera.com"},
 			Backends: []v1.RouteBackend{

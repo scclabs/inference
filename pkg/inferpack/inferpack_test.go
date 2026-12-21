@@ -24,7 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func baseService() *v1.InferenceService {
@@ -39,12 +39,12 @@ func baseService() *v1.InferenceService {
 		},
 		Spec: v1.InferenceServiceSpec{
 			DesiredState: v1.DesiredStateRunning,
-			PoolMode:     v1.PoolModeDedicatedTenant,
-			BillingMode:  v1.BillingModeOnDemand,
 			QueueName:    "infer-queue",
-			ModelRef: v1.ModelRef{
-				PVCName:   "model-cache-pvc",
-				SubPath:   "sha256/abc",
+			ModelSource: v1.ModelSource{
+				PVC: &v1.PVCModelSource{
+					ClaimName: "model-cache-pvc",
+					SubPath:   "sha256/abc",
+				},
 				MountPath: "/models",
 			},
 			Engine: v1.InferEngineSpec{
@@ -82,12 +82,12 @@ func baseService() *v1.InferenceService {
 	}
 }
 
-func TestSingleNodeCanaryAndLLMD(t *testing.T) {
+func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	svc := baseService()
-	svc.Spec.InstanceTypeRef = "gpu.h800.2x"
+	svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu.h800.2x"}
 	minRep := int32(2)
 	svc.Spec.Autoscaling.MinReplicas = &minRep
-	svc.Spec.Rollout = &v1.RolloutSpec{Strategy: v1.RolloutCanary, CanaryWeight: 25}
+	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0}
 
 	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologySingleNode {
 		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
@@ -97,12 +97,12 @@ func TestSingleNodeCanaryAndLLMD(t *testing.T) {
 		SubPath:   "sha256/abc",
 		MountPath: "/models",
 	}, RenderOptions{})
-	if len(deps) != 2 {
-		t.Fatalf("deployments = %d, want 2 (primary + canary)", len(deps))
+	if len(deps) != 1 {
+		t.Fatalf("deployments = %d, want 1", len(deps))
 	}
 	primary := deps[0]
-	if *primary.Spec.Replicas != 2 || *deps[1].Spec.Replicas != 1 {
-		t.Fatalf("replicas = %d / %d, want 2 / 1", *primary.Spec.Replicas, *deps[1].Spec.Replicas)
+	if *primary.Spec.Replicas != 2 {
+		t.Fatalf("replicas = %d, want 2", *primary.Spec.Replicas)
 	}
 	c := primary.Spec.Template.Spec.Containers[0]
 	for _, want := range []string{`--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {

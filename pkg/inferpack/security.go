@@ -26,7 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 const maxCustomMetricQueryLength = 1024
@@ -90,9 +90,10 @@ func ValidateInferenceServiceWithOptions(
 }
 
 func validateSecurityImages(svc *v1.InferenceService, policy SecurityPolicy) error {
-	if img := strings.TrimSpace(svc.Spec.ModelRef.FetcherImage); img != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
-		if !matchesAnyPrefix(img, policy.AllowedFetcherImagePrefixes) {
-			return fmt.Errorf("spec.modelRef.fetcherImage %q is not in allowed image prefixes", img)
+	fetcherImg := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
+	if fetcherImg != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
+		if !matchesAnyPrefix(fetcherImg, policy.AllowedFetcherImagePrefixes) {
+			return fmt.Errorf("spec.modelSource.fetcherImage %q is not in allowed image prefixes", fetcherImg)
 		}
 	}
 	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(policy.AllowedEPPImagePrefixes) > 0 {
@@ -188,11 +189,10 @@ func validateSecurityHostNetwork(svc *v1.InferenceService, policy SecurityPolicy
 		return nil
 	}
 	// Cluster-scoped flavors (ClusterInferenceFlavor or external InstanceType) are
-	// managed by cluster administrators, so HostNetwork inherited via flavorRef or
-	// instanceTypeRef is permitted. Direct tenant specs requesting HostNetwork without
-	// a cluster flavor are rejected to prevent CNI/NetworkPolicy bypass.
-	if strings.TrimSpace(svc.Spec.InstanceTypeRef) != "" ||
-		(svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "") {
+	// managed by cluster administrators, so HostNetwork inherited via flavorRef is
+	// permitted. Direct tenant specs requesting HostNetwork without a cluster flavor
+	// are rejected to prevent CNI/NetworkPolicy bypass.
+	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "" {
 		return nil
 	}
 	checkRes := func(path string, res v1.WorkerResources) error {
@@ -304,7 +304,7 @@ func SecretNamesReferencedByService(svc *v1.InferenceService) []string {
 			out = append(out, name)
 		}
 	}
-	add(svc.Spec.ModelRef.CredentialsSecretRef)
+	add(svc.Spec.ModelSource.CredentialsSecretRef)
 	for _, vol := range svc.Spec.Volumes {
 		add(vol.SecretName)
 	}

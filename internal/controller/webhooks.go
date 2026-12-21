@@ -29,16 +29,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
-// +kubebuilder:webhook:path=/mutate-infer-scclabs-dev-v1alpha1-inferenceservice,mutating=true,failurePolicy=ignore,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha1,name=minferenceservice.kb.io,admissionReviewVersions=v1
-// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-inferenceservice,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha1,name=vinferenceservice.kb.io,admissionReviewVersions=v1
-// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha1-modelroute,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=modelroutes,verbs=create;update,versions=v1alpha1,name=vmodelroute.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/mutate-infer-scclabs-dev-v1alpha2-inferenceservice,mutating=true,failurePolicy=ignore,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha2,name=minferenceservice.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha2-inferenceservice,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=inferenceservices,verbs=create;update,versions=v1alpha2,name=vinferenceservice.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-infer-scclabs-dev-v1alpha2-modelroute,mutating=false,failurePolicy=fail,sideEffects=None,groups=infer.scclabs.dev,resources=modelroutes,verbs=create;update,versions=v1alpha2,name=vmodelroute.kb.io,admissionReviewVersions=v1
 
 // InferenceServiceDefaulter fills standard enum defaults on InferenceService without
-// touching instanceTypeRef (which is expanded strictly in memory during reconcile).
+// touching flavorRef (which is expanded strictly in memory during reconcile).
 // When TotalShards > 1 and StampShardLabel is true, it also stamps infer.scclabs.dev/shard
 // to support shard-scoped informer filtering at 100k+ scale.
 type InferenceServiceDefaulter struct {
@@ -52,17 +52,14 @@ func (d *InferenceServiceDefaulter) Default(_ context.Context, svc *v1.Inference
 	if svc.Spec.DesiredState == "" {
 		svc.Spec.DesiredState = v1.DesiredStateRunning
 	}
-	if svc.Spec.PoolMode == "" {
-		svc.Spec.PoolMode = v1.PoolModeDedicatedTenant
-	}
-	if svc.Spec.BillingMode == "" {
-		svc.Spec.BillingMode = v1.BillingModeOnDemand
-	}
 	if svc.Spec.Engine.Type == "" {
 		svc.Spec.Engine.Type = v1.EngineVLLM
 	}
 	if svc.Spec.Topology.Mode == "" {
 		svc.Spec.Topology.Mode = v1.TopologyAuto
+	}
+	if svc.Spec.Scheduling.CapacityPolicy == "" {
+		svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyGuaranteed
 	}
 	if d.StampShardLabel && d.TotalShards > 1 && svc.Name != "" {
 		for s := range d.TotalShards {

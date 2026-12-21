@@ -55,13 +55,13 @@ webhooks:
       service:
         name: {{ include "infersvc.fullname" . }}-webhook-service
         namespace: {{ .Release.Namespace }}
-        path: /validate-infer-scclabs-dev-v1alpha1-inferenceservice
+        path: /validate-infer-scclabs-dev-v1alpha2-inferenceservice
         port: 443
     failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
+        apiVersions: ["v1alpha2"]
         operations: ["CREATE", "UPDATE"]
         resources: ["inferenceservices"]
   - name: vmodelroute.kb.io
@@ -70,13 +70,13 @@ webhooks:
       service:
         name: {{ include "infersvc.fullname" . }}-webhook-service
         namespace: {{ .Release.Namespace }}
-        path: /validate-infer-scclabs-dev-v1alpha1-modelroute
+        path: /validate-infer-scclabs-dev-v1alpha2-modelroute
         port: 443
     failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
+        apiVersions: ["v1alpha2"]
         operations: ["CREATE", "UPDATE"]
         resources: ["modelroutes"]
 ---
@@ -95,13 +95,13 @@ webhooks:
       service:
         name: {{ include "infersvc.fullname" . }}-webhook-service
         namespace: {{ .Release.Namespace }}
-        path: /mutate-infer-scclabs-dev-v1alpha1-inferenceservice
+        path: /mutate-infer-scclabs-dev-v1alpha2-inferenceservice
         port: 443
     failurePolicy: Ignore
     sideEffects: None
     rules:
       - apiGroups: ["infer.scclabs.dev"]
-        apiVersions: ["v1alpha1"]
+        apiVersions: ["v1alpha2"]
         operations: ["CREATE", "UPDATE"]
         resources: ["inferenceservices"]
 {{- end }}

@@ -22,7 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestValidatePrometheusAddressBlocksSSRF(t *testing.T) {
@@ -115,7 +115,7 @@ func FuzzValidatorsNeverPanic(f *testing.F) {
 		_ = ValidateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: probePath}})
 		svc := baseService()
 		svc.Spec.Engine.GPUMemoryUtilization = gpuUtil
-		svc.Spec.ModelRef.StorageURI = uri
+		svc.Spec.ModelSource.StorageURI = uri
 		_ = ValidateInferenceService(svc)
 	})
 }

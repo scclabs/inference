@@ -1,6 +1,6 @@
 # infersvc
 
-`infersvc` 是面向 Kubernetes 集群的纯粹云原生分布式大模型推理编排 Operator（API 组 `infer.scclabs.dev/v1alpha1`）。它基于 Gateway API / `llm-d`（Gateway API Inference Extension）、`LeaderWorkerSet` 与 Volcano / scheduler-plugins `PodGroup` 编排异构推理工作负载，既可**零外部私有依赖独立部署**，也可通过公开的 [`pkg/spi`](pkg/spi/) 与 [`pkg/manager`](pkg/manager/) Go SDK 嵌入上层平台。
+`infersvc` 是面向 Kubernetes 集群的纯粹云原生分布式大模型推理编排 Operator（API 组 `infer.scclabs.dev/v1alpha2`）。它基于 Gateway API / `llm-d`（Gateway API Inference Extension）、`LeaderWorkerSet` 与 Volcano / scheduler-plugins `PodGroup` 编排异构推理工作负载，既可**零外部私有依赖独立部署**，也可通过公开的 [`pkg/spi`](pkg/spi/) 与 [`pkg/manager`](pkg/manager/) Go SDK 嵌入上层平台。
 
 ## 核心能力与 CRD
 
@@ -15,7 +15,7 @@
 关键特性：
 - **可扩展引擎与异构硬件无关**：声明式 `EngineProfile` 注册表内置 `vllm`、`vllm-mp`、`sglang`、`triton`、`custom` 且允许宿主按需扩展；`AcceleratorSpec`（含 Kubernetes DRA `resourceClaimTemplateName`）与 `NetworkDeviceSpec`（含 `envOverrides`）全面解耦 NVIDIA/NCCL 硬编码。
 - **纯机制扩展与训推协同**：支持 `initContainers` / `sidecars`（按角色定向注入、默认最小安全基线与镜像前缀白名单）、`discovery.headlessService`（跨单机/MultiNode/Disaggregated 暴露真实 GPU Worker 端点）及 `networkPolicy.extraIngressRules`（向 RL 训练或同步对端精细放行高速端口）。
-- **独立运行与灵活模型源**：开箱支持 Kubernetes 原生 OCI `ImageVolume`（`modelRef.ociImage`，免 InitContainer 拷贝）、直挂 `PVC`（含 `checkpointSubPath` 热切换）、中立契约 `storageUri`（`STORAGE_URI`/`MOUNT_PATH`/`CREDENTIALS_DIR`）与可插拔 `externalRef`；`ModelHub` 与 `Workspace InstanceType` 适配器默认关闭。
+- **独立运行与灵活模型源**：开箱支持 Kubernetes 原生 OCI `ImageVolume`（`modelSource.ociImage`，免 InitContainer 拷贝）、直挂 `PVC`（`modelSource.pvc`，含 `checkpointSubPath` 热切换）、中立契约 `storageUri`（`STORAGE_URI`/`MOUNT_PATH`/`CREDENTIALS_DIR`）与可插拔 `externalRef`；`ModelHub` 与 `Workspace InstanceType` 适配器默认关闭。
 - **1:1 快捷暴露 + 1:N 多池编排**：单池服务可直接通过 `InferenceService.spec.expose` 输出 `isvc-route-<name>` `HTTPRoute`；跨池灰度与 Spot→Guaranteed `autoFailover` 交由独立 `ModelRoute` 编排；默认对齐 `X-Gateway-Model-Name` 且移除私有网关名硬编码（缺失时上报 `GatewayRefRequired`）。
 - **大规模调度、韧性自愈与真实闲置停机**：支持 Volcano / scheduler-plugins `PodGroup`、坏卡自动摘流驱逐（`hardwareFaultHealing`）、结构化根因诊断、KEDA 原生 `cron` 触发器（时间无关幂等编译），以及基于外部心跳注解 / Prometheus `ActivityProbe` 的真实 `idleStopSeconds` 停机。
 
@@ -43,8 +43,8 @@ helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
 ```bash
 kubectl -n infersvc-system get deploy,pod
 kubectl get crd | grep infer.scclabs.dev
-kubectl apply -f config/samples/infer_v1alpha1_clusterinferenceflavor.yaml
-kubectl apply -f config/samples/infer_v1alpha1_inferenceservice_oci_flavor.yaml
+kubectl apply -f config/samples/infer_v1alpha2_clusterinferenceflavor.yaml
+kubectl apply -f config/samples/infer_v1alpha2_inferenceservice_oci_flavor.yaml
 kubectl get cif,isvc,mroute -A
 ```
 

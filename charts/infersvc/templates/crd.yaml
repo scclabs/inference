@@ -34,7 +34,7 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
-    name: v1alpha1
+    name: v1alpha2
     schema:
       openAPIV3Schema:
         description: |-
@@ -236,7 +236,7 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
-    name: v1alpha1
+    name: v1alpha2
     schema:
       openAPIV3Schema:
         description: InferenceService declares a distributed inference model pool
@@ -265,12 +265,12 @@ spec:
             properties:
               autoscaling:
                 description: AutoscalingSpec configures KEDA scaling and scheduled
-                  windows.
+                  cron triggers.
                 properties:
                   cronSchedules:
                     items:
-                      description: InferCronSchedule overrides autoscaling bounds
-                        during a UTC hour window.
+                      description: InferCronSchedule defines a recurring UTC schedule
+                        compiled natively into a KEDA cron trigger.
                       properties:
                         daysOfWeek:
                           description: DaysOfWeek uses Go time.Weekday (0=Sunday ..
@@ -401,12 +401,6 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
-              billingMode:
-                default: OnDemand
-                enum:
-                - OnDemand
-                - Spot
-                type: string
               desiredState:
                 default: Running
                 enum:
@@ -421,7 +415,7 @@ spec:
                     description: |-
                       HeadlessService renders <name>-workers (clusterIP: None) selecting every real
                       engine worker Pod across all topologies (SingleNode, MultiNode LWS leader+worker,
-                      Disaggregated prefill+decode) while excluding pd-router, canary, and EPP Pods.
+                      Disaggregated prefill+decode) while excluding pd-router and EPP Pods.
                     type: boolean
                   publishNotReadyAddresses:
                     description: |-
@@ -2448,11 +2442,6 @@ spec:
                   - name
                   type: object
                 type: array
-              instanceTypeRef:
-                description: |-
-                  InstanceTypeRef names a cluster-scoped flavor resolved via the optional external
-                  flavor adapter. Expanded strictly in memory and recorded in status.instanceType.
-                type: string
               lifecycle:
                 description: Lifecycle configures automatic TTL and idle shutdown.
                 properties:
@@ -2471,22 +2460,14 @@ spec:
                     minimum: 1
                     type: integer
                 type: object
-              modelRef:
-                description: |-
-                  ModelRef locates model weights via an OCI ImageVolume (ociImage), a direct PVC
-                  (optionally selecting a training checkpoint subdirectory), a remote storageUri,
-                  or an optional external model catalog reference (externalRef or legacy name/version).
+              modelSource:
+                description: ModelSource locates the model weights mounted into inference
+                  workers.
                 properties:
-                  checkpointSubPath:
-                    description: |-
-                      CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
-                      under SubPath on a shared PVC, enabling direct checkpoint hot-switching without
-                      repackaging into ModelHub.
-                    type: string
                   credentialsSecretRef:
                     description: |-
                       CredentialsSecretRef names a Secret in the same namespace mounted read-only into
-                      the model-fetcher init container at /var/run/model-credentials.
+                      the storage initializer initContainer at /var/run/model-credentials.
                     type: string
                   externalRef:
                     description: ExternalRef locates model weights via a pluggable
@@ -2516,21 +2497,12 @@ spec:
                     - name
                     type: object
                   fetcherImage:
-                    description: FetcherImage overrides the default model-fetcher
-                      init container image.
+                    description: FetcherImage overrides the default storage initializer
+                      initContainer image.
                     type: string
                   mountPath:
                     description: MountPath overrides the default /models mount path
                       inside engine containers.
-                    type: string
-                  name:
-                    description: Name references an external model catalog entry when
-                      an external model adapter is enabled.
-                    type: string
-                  namespace:
-                    description: |-
-                      Namespace containing a namespaced external model or PVC.
-                      Defaults to the InferenceService namespace.
                     type: string
                   ociImage:
                     description: |-
@@ -2541,23 +2513,35 @@ spec:
                     description: OCIImagePullPolicy controls the kubelet pull policy
                       for OCIImage (default IfNotPresent).
                     type: string
-                  pvcName:
-                    description: PVCName mounts an existing PVC directly without requiring
-                      ModelHub CRDs.
-                    type: string
+                  pvc:
+                    description: PVC mounts model weights directly from an existing
+                      PersistentVolumeClaim.
+                    properties:
+                      checkpointSubPath:
+                        description: |-
+                          CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
+                          under SubPath on a shared PVC, enabling direct checkpoint hot-switching.
+                        type: string
+                      claimName:
+                        description: ClaimName names an existing PersistentVolumeClaim
+                          mounted read-only into worker Pods.
+                        minLength: 1
+                        type: string
+                      subPath:
+                        description: SubPath specifies an optional directory inside
+                          the PVC.
+                        type: string
+                    required:
+                    - claimName
+                    type: object
                   storageUri:
                     description: |-
                       StorageURI specifies a remote model source (e.g. s3://..., hf://..., gs://...)
-                      fetched by an init container when neither ModelHub name nor pvcName is set.
+                      fetched by a storage initializer initContainer when neither ociImage nor pvc is set.
                     type: string
                   subPath:
-                    description: SubPath specifies a directory inside the resolved
-                      CAS/PVC volume.
-                    type: string
-                  version:
-                    description: Version selects a specific external model version
-                      when Name is used.
-                    maxLength: 63
+                    description: SubPath optionally appends a subdirectory when ExternalRef
+                      or OCIImage is used.
                     type: string
                 type: object
               networkPolicy:
@@ -2665,68 +2649,22 @@ spec:
                       the serving port from this namespace.
                     type: string
                 type: object
-              poolMode:
-                default: DedicatedTenant
-                enum:
-                - DedicatedTenant
-                - PublicMaaS
-                type: string
               queueName:
                 type: string
               rollout:
-                description: RolloutSpec configures staged deployment updates or canary
-                  splits.
+                description: |-
+                  RolloutSpec configures declarative Deployment RollingUpdate bounds.
+                  Multi-version canary traffic splitting is expressed via separate InferenceServices
+                  weighted under ModelRoute.spec.backends.
                 properties:
-                  action:
-                    description: |-
-                      Action accepts "promote" or "rollback" for Canary transitions.
-                      Legacy (planned for removal in v1alpha2): imperative rollout actions are superseded by declarative ModelRoute weights.
-                    type: string
-                  canaryEngineOverrides:
-                    description: |-
-                      CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
-                      independently from the primary Deployment.
-                      Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
-                    properties:
-                      args:
-                        description: Args overrides spec.engine.args for canary pods.
-                        items:
-                          type: string
-                        type: array
-                      checkpointSubPath:
-                        description: CheckpointSubPath overrides spec.modelRef.checkpointSubPath
-                          for canary pods.
-                        type: string
-                      extraArgs:
-                        description: ExtraArgs appends or overrides spec.engine.extraArgs
-                          for canary pods.
-                        items:
-                          type: string
-                        type: array
-                      image:
-                        description: Image overrides spec.engine.image for canary
-                          pods.
-                        type: string
-                    type: object
-                  canaryWeight:
-                    description: 'Legacy (planned for removal in v1alpha2): split
-                      traffic across separate InferenceServices via ModelRoute.'
-                    format: int32
-                    maximum: 100
-                    minimum: 0
-                    type: integer
                   maxSurge:
                     format: int32
+                    minimum: 0
                     type: integer
                   maxUnavailable:
                     format: int32
+                    minimum: 0
                     type: integer
-                  strategy:
-                    default: RollingUpdate
-                    enum:
-                    - RollingUpdate
-                    - Canary
-                    type: string
                 type: object
               routingAndCache:
                 description: RoutingAndCacheSpec configures llm-d EPP routing, GAIE
@@ -2785,6 +2723,7 @@ spec:
                     type: integer
                 type: object
               scheduling:
+                default: {}
                 description: Scheduling constrains where serving, prefill, and decode
                   workers run.
                 properties:
@@ -3707,6 +3646,15 @@ spec:
                             x-kubernetes-list-type: atomic
                         type: object
                     type: object
+                  capacityPolicy:
+                    default: Guaranteed
+                    description: |-
+                      CapacityPolicy controls preemption toleration, Surge-before-Evict defaults, and
+                      host-node preemption observation ("Guaranteed" vs "Preemptible").
+                    enum:
+                    - Guaranteed
+                    - Preemptible
+                    type: string
                   gangScheduling:
                     description: GangScheduling enables co-scheduling via Volcano
                       or scheduler-plugins PodGroups.
@@ -5599,8 +5547,8 @@ spec:
                         properties:
                           cronSchedules:
                             items:
-                              description: InferCronSchedule overrides autoscaling
-                                bounds during a UTC hour window.
+                              description: InferCronSchedule defines a recurring UTC
+                                schedule compiled natively into a KEDA cron trigger.
                               properties:
                                 daysOfWeek:
                                   description: DaysOfWeek uses Go time.Weekday (0=Sunday
@@ -5690,7 +5638,7 @@ spec:
                         properties:
                           accelerator:
                             description: Accelerator configures vendor-neutral accelerator
-                              resources (takes precedence over legacy GPUs/GPUModel).
+                              resources (takes precedence over GPUs/GPUModel).
                             properties:
                               count:
                                 description: Count sets the number of accelerators
@@ -5736,7 +5684,7 @@ spec:
                             type: string
                           networkDevice:
                             description: NetworkDevice configures vendor-neutral high-speed
-                              fabric devices (takes precedence over legacy RDMA fields).
+                              fabric devices (takes precedence over RDMA shorthands).
                             properties:
                               annotations:
                                 additionalProperties:
@@ -5778,7 +5726,7 @@ spec:
                               type: string
                             description: |-
                               RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
-                              the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                              the flavor's network annotations. They only apply when RDMAMode is Multus.
                             type: object
                           rdmaHCA:
                             format: int32
@@ -5787,14 +5735,15 @@ spec:
                           rdmaMode:
                             description: |-
                               RDMAMode selects how the RDMA fabric reaches worker Pods: IB
-                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
-                              the flavor's rdma.mode when unset.
+                              (secure default when empty), Multus, or HostNetwork. spec.flavorRef fills it from
+                              the flavor's network configuration when unset.
                             enum:
                             - HostNetwork
                             - Multus
                             - IB
                             type: string
                           shmRatio:
+                            default: "0.5"
                             description: ShmRatio sets /dev/shm size relative to Memory
                               (default "0.5").
                             type: string
@@ -5918,8 +5867,8 @@ spec:
                         properties:
                           cronSchedules:
                             items:
-                              description: InferCronSchedule overrides autoscaling
-                                bounds during a UTC hour window.
+                              description: InferCronSchedule defines a recurring UTC
+                                schedule compiled natively into a KEDA cron trigger.
                               properties:
                                 daysOfWeek:
                                   description: DaysOfWeek uses Go time.Weekday (0=Sunday
@@ -6009,7 +5958,7 @@ spec:
                         properties:
                           accelerator:
                             description: Accelerator configures vendor-neutral accelerator
-                              resources (takes precedence over legacy GPUs/GPUModel).
+                              resources (takes precedence over GPUs/GPUModel).
                             properties:
                               count:
                                 description: Count sets the number of accelerators
@@ -6055,7 +6004,7 @@ spec:
                             type: string
                           networkDevice:
                             description: NetworkDevice configures vendor-neutral high-speed
-                              fabric devices (takes precedence over legacy RDMA fields).
+                              fabric devices (takes precedence over RDMA shorthands).
                             properties:
                               annotations:
                                 additionalProperties:
@@ -6097,7 +6046,7 @@ spec:
                               type: string
                             description: |-
                               RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
-                              the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                              the flavor's network annotations. They only apply when RDMAMode is Multus.
                             type: object
                           rdmaHCA:
                             format: int32
@@ -6106,14 +6055,15 @@ spec:
                           rdmaMode:
                             description: |-
                               RDMAMode selects how the RDMA fabric reaches worker Pods: IB
-                              (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
-                              the flavor's rdma.mode when unset.
+                              (secure default when empty), Multus, or HostNetwork. spec.flavorRef fills it from
+                              the flavor's network configuration when unset.
                             enum:
                             - HostNetwork
                             - Multus
                             - IB
                             type: string
                           shmRatio:
+                            default: "0.5"
                             description: ShmRatio sets /dev/shm size relative to Memory
                               (default "0.5").
                             type: string
@@ -6135,7 +6085,7 @@ spec:
                     properties:
                       accelerator:
                         description: Accelerator configures vendor-neutral accelerator
-                          resources (takes precedence over legacy GPUs/GPUModel).
+                          resources (takes precedence over GPUs/GPUModel).
                         properties:
                           count:
                             description: Count sets the number of accelerators requested
@@ -6181,7 +6131,7 @@ spec:
                         type: string
                       networkDevice:
                         description: NetworkDevice configures vendor-neutral high-speed
-                          fabric devices (takes precedence over legacy RDMA fields).
+                          fabric devices (takes precedence over RDMA shorthands).
                         properties:
                           annotations:
                             additionalProperties:
@@ -6221,7 +6171,7 @@ spec:
                           type: string
                         description: |-
                           RDMAAnnotations are Pod annotations the Multus CNI needs, inherited from
-                          the flavor's rdma.annotations. They only apply when RDMAMode is Multus.
+                          the flavor's network annotations. They only apply when RDMAMode is Multus.
                         type: object
                       rdmaHCA:
                         format: int32
@@ -6230,14 +6180,15 @@ spec:
                       rdmaMode:
                         description: |-
                           RDMAMode selects how the RDMA fabric reaches worker Pods: IB
-                          (secure default when empty), Multus, or HostNetwork. spec.instanceTypeRef fills it from
-                          the flavor's rdma.mode when unset.
+                          (secure default when empty), Multus, or HostNetwork. spec.flavorRef fills it from
+                          the flavor's network configuration when unset.
                         enum:
                         - HostNetwork
                         - Multus
                         - IB
                         type: string
                       shmRatio:
+                        default: "0.5"
                         description: ShmRatio sets /dev/shm size relative to Memory
                           (default "0.5").
                         type: string
@@ -6376,11 +6327,6 @@ spec:
                 type: string
               boundModelCache:
                 type: string
-              canaryReadyReplicas:
-                format: int32
-                type: integer
-              canaryRevision:
-                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -6452,8 +6398,6 @@ spec:
                 type: string
               inferencePoolName:
                 type: string
-              instanceType:
-                type: string
               isolatedPods:
                 format: int32
                 type: integer
@@ -6507,8 +6451,8 @@ spec:
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.modelName
-      name: Model
+    - jsonPath: .status.httpRouteName
+      name: Route
       type: string
     - jsonPath: .status.activeFailover
       name: Failover
@@ -6516,11 +6460,11 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
-    name: v1alpha1
+    name: v1alpha2
     schema:
       openAPIV3Schema:
         description: ModelRoute exposes logical models over Gateway API HTTPRoutes
-          with weighted canary backends.
+          with weighted pools and failover.
         properties:
           apiVersion:
             description: |-
@@ -6592,28 +6536,6 @@ spec:
                   type: object
                 minItems: 1
                 type: array
-              cors:
-                description: |-
-                  CORS optionally adds a CORS response filter to the HTTPRoute.
-                  Legacy (planned for removal in v1alpha2): prefer Gateway API native filters/policies.
-                properties:
-                  allowHeaders:
-                    items:
-                      type: string
-                    type: array
-                  allowMethods:
-                    items:
-                      type: string
-                    type: array
-                  allowOrigins:
-                    items:
-                      type: string
-                    type: array
-                  maxAgeSeconds:
-                    format: int32
-                    minimum: 0
-                    type: integer
-                type: object
               fallbackBackendKind:
                 description: FallbackBackendKind selects whether fallbackServiceRef
                   targets InferencePool (default) or Service.
@@ -6705,15 +6627,6 @@ spec:
                 description: RouteAnnotations propagates custom annotations onto the
                   generated HTTPRoute.
                 type: object
-              visibility:
-                default: TenantPrivate
-                description: |-
-                  Visibility records a visibility hint annotation.
-                  Legacy (planned for removal in v1alpha2): use RouteAnnotations or Gateway Policy Attachment.
-                enum:
-                - Public
-                - TenantPrivate
-                type: string
             required:
             - backends
             type: object

@@ -1,13 +1,13 @@
 # CRD 参考
 
-API 组为 `infer.scclabs.dev/v1alpha1`，包含 **3 个 CRD**：`ClusterInferenceFlavor`（Cluster 级只读硬件规格）、`InferenceService`（Namespace 级推理池）与 `ModelRoute`（Namespace 级 1:N 多池路由）。完整样例位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
+API 组为 `infer.scclabs.dev/v1alpha2`，包含 **3 个 CRD**：`ClusterInferenceFlavor`（Cluster 级只读硬件规格）、`InferenceService`（Namespace 级推理池）与 `ModelRoute`（Namespace 级 1:N 多池路由）。完整样例位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
 
 ## ClusterInferenceFlavor
 
 集群管理员维护的只读算力/加速器/高速网络模板（简称 `cif`），由 `InferenceService.spec.flavorRef` 在内存中只读展开：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ClusterInferenceFlavor
 metadata:
   name: gpu-l20-1x
@@ -35,7 +35,7 @@ spec:
 ## InferenceService
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: qwen3-8b
@@ -45,8 +45,8 @@ spec:
   queueName: ondemand                    # 可选：Kueue LocalQueue / Volcano Queue
   flavorRef:
     name: gpu-l20-1x                     # 可选：引用 ClusterInferenceFlavor（或外部 apiGroup/kind）
-  modelRef:
-    ociImage: ghcr.io/models/qwen3-8b:fp8  # 支持原生 OCI ImageVolume、pvcName、storageUri、externalRef
+  modelSource:
+    ociImage: ghcr.io/models/qwen3-8b:fp8  # 支持 ociImage / pvc / storageUri / externalRef
     ociImagePullPolicy: IfNotPresent
   engine:
     type: vllm                           # vllm | vllm-mp | sglang | triton | custom（可扩展注册）
@@ -81,6 +81,7 @@ spec:
     tensorParallelSize: 1
     pipelineParallelSize: 1
   scheduling:
+    capacityPolicy: Guaranteed           # Guaranteed | Preemptible（抢占容忍 + Surge-before-Evict）
     gangScheduling:
       enabled: true
       provider: auto                     # auto | volcano | scheduler-plugins
@@ -115,16 +116,16 @@ spec:
 `status` 关键字段：
 - `phase`：`WarmingCache` / `Starting` / `Ready` / `Updating` / `Preempting` / `Degraded` / `Stopped` / `ScaledToZero`
 - `failureDiagnosis`、`isolatedPods`、`readySince`、`lastActiveTime`
-- `activeModelDigest`、`flavor`、`instanceType`、`boundModelCache`
+- `activeModelDigest`、`flavor`、`boundModelCache`
 - `inferencePoolName`、`eppServiceEndpoint`、`httpRouteName`
 - `readyReplicas`、`desiredReplicas`、`currentRevision`、`conditions[]`
 
 ## ModelRoute
 
-面向 1:N 多池权重灰度、多逻辑模型名汇聚与 Spot→Guaranteed 零泄漏自动切流（`autoFailover`）：
+面向 1:N 多池权重灰度、多逻辑模型名汇聚与 Preemptible→Guaranteed 零泄漏自动切流（`autoFailover`）：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: ModelRoute
 metadata:
   name: public-qwen3-32b

@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // AnnotationHeartbeatProbe reads the infer.scclabs.dev/last-active-at RFC3339

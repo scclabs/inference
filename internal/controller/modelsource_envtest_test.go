@@ -35,7 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // TestReconcileWithoutModelHubCRD starts a dedicated envtest control plane that
@@ -68,13 +68,12 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 	r := &InferenceServiceReconciler{Client: c, APIReader: c, Scheme: s,
 		Now: func() time.Time { return time.Unix(0, 0) }}
 
-	newService := func(name string, ref v1.ModelRef) *v1.InferenceService {
+	newService := func(name string, src v1.ModelSource) *v1.InferenceService {
 		return &v1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: v1.InferenceServiceSpec{
 				DesiredState: v1.DesiredStateRunning,
-				PoolMode:     v1.PoolModeDedicatedTenant,
-				ModelRef:     ref,
+				ModelSource:  src,
 				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
@@ -97,8 +96,10 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 		return cur
 	}
 
-	t.Run("modelRef.name without ModelHub and without pvcName renders no workload", func(t *testing.T) {
-		svc := newService("missing-model", v1.ModelRef{Name: "qwen3-32b-instruct-bf16"})
+	t.Run("externalRef without ModelHub and without pvc renders no workload", func(t *testing.T) {
+		svc := newService("missing-model", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "qwen3-32b-instruct-bf16"},
+		})
 		if err := c.Create(ctx, svc); err != nil {
 			t.Fatalf("create InferenceService: %v", err)
 		}
@@ -120,16 +121,19 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 		if cond.Status != metav1.ConditionFalse || cond.Reason != modelSourceUnavailableReason {
 			t.Fatalf("CacheReady = %s/%s, want False/%s", cond.Status, cond.Reason, modelSourceUnavailableReason)
 		}
-		if !strings.Contains(cond.Message, "pvcName") {
-			t.Fatalf("CacheReady message %q must tell the user that modelRef.pvcName is missing", cond.Message)
+		if !strings.Contains(cond.Message, "pvc") {
+			t.Fatalf("CacheReady message %q must tell the user that modelSource.pvc is missing", cond.Message)
 		}
 		if !strings.Contains(cond.Message, "not installed") && !strings.Contains(cond.Message, "not available") {
 			t.Fatalf("CacheReady message %q must say ModelHub is unavailable", cond.Message)
 		}
 	})
 
-	t.Run("modelRef.pvcName without ModelHub still renders the workload", func(t *testing.T) {
-		svc := newService("pvc-model", v1.ModelRef{Name: "qwen3-32b-instruct-bf16", PVCName: "shared-models"})
+	t.Run("pvc without ModelHub still renders the workload", func(t *testing.T) {
+		svc := newService("pvc-model", v1.ModelSource{
+			ExternalRef: &v1.ExternalModelRef{Name: "qwen3-32b-instruct-bf16"},
+			PVC:         &v1.PVCModelSource{ClaimName: "shared-models"},
+		})
 		if err := c.Create(ctx, svc); err != nil {
 			t.Fatalf("create InferenceService: %v", err)
 		}

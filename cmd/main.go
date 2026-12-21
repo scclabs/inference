@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 	infersvcmanager "github.com/scclabs/infersvc/pkg/manager"
@@ -162,17 +162,17 @@ func main() {
 	flag.StringVar(&tenantLabelKey, "tenant-label-key", "",
 		"Optional metadata label key used for TenantCacheSalt before falling back to namespace.")
 	flag.StringVar(&spotTolerationKey, "spot-toleration-key", inferpack.DefaultSpotTolerationKey,
-		"Node taint key automatically tolerated by billingMode=Spot InferenceServices.")
+		"Node taint key automatically tolerated by capacityPolicy=Preemptible InferenceServices.")
 	flag.StringVar(&defaultRDMAMode, "default-rdma-mode", v1.RDMAModeIB,
 		"Default RDMA networking mode when WorkerResources.RDMAMode is omitted (IB, Multus, or HostNetwork).")
 	flag.StringVar(
 		&defaultStorageInitializerImage, "default-storage-initializer-image", inferpack.DefaultModelFetcherImage,
-		"Default container image used for spec.modelRef.storageURI initialization when fetcherImage is omitted.")
+		"Default container image used for spec.modelSource.storageUri initialization when fetcherImage is omitted.")
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
 		strings.Join(infersvcmanager.DefaultUnhealthyNodeTaints(), ","),
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
-		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
+		"Comma-separated allowlist of container image prefixes for spec.modelSource.fetcherImage.")
 	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.routingAndCache.eppImage.")
 	flag.StringVar(&allowedSidecarPrefixes, "allowed-sidecar-image-prefixes", "",
@@ -188,7 +188,7 @@ func main() {
 	flag.BoolVar(&allowCustomMetricQueries, "allow-custom-metric-queries", true,
 		"Allow InferenceServices to supply custom PromQL in spec.autoscaling.customMetricQueries.")
 	flag.BoolVar(&allowTenantHostNetwork, "allow-tenant-host-network", false,
-		"Allow tenant InferenceServices to request rdmaMode=HostNetwork without a cluster-scoped instanceTypeRef.")
+		"Allow tenant InferenceServices to request rdmaMode=HostNetwork without a cluster-scoped flavorRef.")
 	flag.BoolVar(&requireSecretMountLabel, "require-secret-mount-label", false,
 		"Require Secrets mounted by InferenceService to carry infer.scclabs.dev/allow-mount=true.")
 

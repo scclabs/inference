@@ -38,7 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
 
@@ -116,54 +116,8 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 	}
 }
 
-func TestCanaryReadinessDoesNotPollutePrimaryAndPDRouterGatesReady(t *testing.T) {
+func TestPDRouterGatesReady(t *testing.T) {
 	s := hardeningTestScheme(t)
-
-	t.Run("BUG-04 canary ready replicas never mark 0-ready primary as Ready", func(t *testing.T) {
-		svc := &v1.InferenceService{
-			ObjectMeta: metav1.ObjectMeta{Name: "canary-svc", Namespace: "team-a", UID: "uid-c1", Generation: 1},
-			Spec: v1.InferenceServiceSpec{
-				Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
-				Topology:        v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 2},
-				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-				Rollout: &v1.RolloutSpec{
-					Strategy:     v1.RolloutCanary,
-					CanaryWeight: 50,
-				},
-			},
-		}
-		primaryDep := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "canary-svc", Namespace: "team-a"},
-			Status:     appsv1.DeploymentStatus{ReadyReplicas: 0},
-		}
-		canaryDep := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "canary-svc-canary", Namespace: "team-a"},
-			Status:     appsv1.DeploymentStatus{ReadyReplicas: 2},
-		}
-		cl := fake.NewClientBuilder().
-			WithScheme(s).
-			WithObjects(svc, primaryDep, canaryDep).
-			WithStatusSubresource(svc, primaryDep, canaryDep).
-			Build()
-		r := &InferenceServiceReconciler{
-			Client:                    cl,
-			Scheme:                    s,
-			DisableModelHubAdapter:    true,
-			DisableWorkspaceAdapter:   true,
-			DisableGatewayIntegration: true,
-		}
-		if _, err := r.Reconcile(context.Background(), ctrl.Request{
-			NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "canary-svc"},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		var cur v1.InferenceService
-		_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "canary-svc"}, &cur)
-		if cur.Status.Phase == v1.ServicePhaseReady || cur.Status.ReadyReplicas != 0 || cur.Status.CanaryReadyReplicas != 2 {
-			t.Fatalf("got phase=%s ready=%d canaryReady=%d, want Starting/0/2",
-				cur.Status.Phase, cur.Status.ReadyReplicas, cur.Status.CanaryReadyReplicas)
-		}
-	})
 
 	t.Run("BUG-05 disaggregated router 0/1 blocks Ready phase", func(t *testing.T) {
 		enabled := true

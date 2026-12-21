@@ -148,15 +148,14 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 	// Defaults declared with kubebuilder markers must be applied by the apiserver.
 	t.Run("defaults applied to minimal InferenceService", func(t *testing.T) {
 		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha1_inferenceservice.yaml")).GroupVersionKind())
+		obj.SetGroupVersionKind(decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_inferenceservice.yaml")).GroupVersionKind())
 		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "qwen3-32b-minimal"}, obj); err != nil {
 			t.Fatalf("get minimal InferenceService: %v", err)
 		}
 		want := map[string]string{
-			"spec.desiredState": "Running",
-			"spec.poolMode":     "DedicatedTenant",
-			"spec.billingMode":  "OnDemand",
-			"spec.engine.type":  "vllm",
+			"spec.desiredState":              "Running",
+			"spec.engine.type":               "vllm",
+			"spec.scheduling.capacityPolicy": "Guaranteed",
 		}
 		for path, value := range want {
 			fields := strings.Split(path, ".")
@@ -174,7 +173,7 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 	// Negative controls: the same client must reject objects that violate the schema,
 	// otherwise the positive results above would prove nothing.
 	t.Run("rejects InferenceService without engine.image", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha1_inferenceservice.yaml"))
+		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_inferenceservice.yaml"))
 		obj.SetName("invalid-no-image")
 		if err := unstructured.SetNestedField(obj.Object, map[string]any{}, "spec", "engine"); err != nil {
 			t.Fatalf("set engine: %v", err)
@@ -186,7 +185,7 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 	})
 
 	t.Run("rejects ModelRoute without backends", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha1_modelroute.yaml"))
+		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_modelroute.yaml"))
 		obj.SetName("invalid-no-backends")
 		if err := unstructured.SetNestedSlice(obj.Object, []any{}, "spec", "backends"); err != nil {
 			t.Fatalf("set backends: %v", err)

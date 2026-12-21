@@ -23,12 +23,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 func TestOCIImageVolumeMountsWithoutFetcher(t *testing.T) {
 	svc := baseService()
-	svc.Spec.ModelRef = v1.ModelRef{
+	svc.Spec.ModelSource = v1.ModelSource{
 		OCIImage:           "ghcr.io/models/qwen3-8b:fp8",
 		OCIImagePullPolicy: corev1.PullIfNotPresent,
 	}
@@ -36,8 +36,8 @@ func TestOCIImageVolumeMountsWithoutFetcher(t *testing.T) {
 		t.Fatalf("ValidateInferenceService(ociImage): %v", err)
 	}
 	dep := RenderDeployments(svc, ModelMountSpec{
-		OCIImage:           svc.Spec.ModelRef.OCIImage,
-		OCIImagePullPolicy: svc.Spec.ModelRef.OCIImagePullPolicy,
+		OCIImage:           svc.Spec.ModelSource.OCIImage,
+		OCIImagePullPolicy: svc.Spec.ModelSource.OCIImagePullPolicy,
 		MountPath:          DefaultModelMountPath,
 	}, RenderOptions{})[0]
 
@@ -60,7 +60,7 @@ func TestOCIImageVolumeMountsWithoutFetcher(t *testing.T) {
 
 func TestStorageInitializerNeutralContractAndCustomDefaultImage(t *testing.T) {
 	svc := baseService()
-	svc.Spec.ModelRef = v1.ModelRef{
+	svc.Spec.ModelSource = v1.ModelSource{
 		StorageURI:           "s3://bucket/qwen3-32b",
 		CredentialsSecretRef: "s3-creds",
 	}
@@ -121,12 +121,11 @@ func TestClusterInferenceFlavorShapeAndValidation(t *testing.T) {
 		t.Fatalf("FlavorRef with HostNetwork should satisfy DenyTenantHostNetwork: %v", err)
 	}
 
-	// Mutually exclusive FlavorRef + InstanceTypeRef must fail validation.
-	both := baseService()
-	both.Spec.FlavorRef = &v1.TypedObjectRef{Name: "a"}
-	both.Spec.InstanceTypeRef = "b"
-	if err := ValidateInferenceService(both); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
-		t.Errorf("expected mutual exclusivity error, got %v", err)
+	// Empty FlavorRef.Name must fail validation.
+	empty := baseService()
+	empty.Spec.FlavorRef = &v1.TypedObjectRef{Name: ""}
+	if err := ValidateInferenceService(empty); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Errorf("expected empty flavorRef.name error, got %v", err)
 	}
 }
 

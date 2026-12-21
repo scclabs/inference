@@ -1,5 +1,5 @@
 # Multi-node SGLang InferenceService (LeaderWorkerSet + native SGLang distributed init + IB RDMA).
-apiVersion: infer.scclabs.dev/v1alpha1
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: deepseek-r1-sglang-mn
@@ -8,9 +8,10 @@ spec:
   engine:
     type: sglang
     image: lmsysorg/sglang:latest
-  modelRef:
-    pvcName: models-pvc
-    subPath: DeepSeek-R1
+  modelSource:
+    pvc:
+      claimName: models-pvc
+      subPath: DeepSeek-R1
   topology:
     mode: MultiNode
     replicas: 1

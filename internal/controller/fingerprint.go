@@ -135,8 +135,7 @@ type serviceFingerprintInput struct {
 	ModelOCIImage   string
 	ModelDigest     string
 	Flavor          string
-	InstanceType    string
-	InstanceTypeRV  string
+	FlavorRV        string
 	EPPMode         string
 	SharedEPP       string
 	GangProvider    string
@@ -175,8 +174,7 @@ func computeServiceFingerprint(in serviceFingerprintInput) string {
 	writeStr(in.ModelOCIImage)
 	writeStr(in.ModelDigest)
 	writeStr(in.Flavor)
-	writeStr(in.InstanceType)
-	writeStr(in.InstanceTypeRV)
+	writeStr(in.FlavorRV)
 	writeStr(in.EPPMode)
 	writeStr(in.SharedEPP)
 	writeStr(in.GangProvider)

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1alpha1
+package v1alpha2
 
 import (
 	corev1 "k8s.io/api/core/v1"
@@ -30,20 +30,12 @@ const (
 	DesiredStateStopped DesiredState = "Stopped"
 )
 
-// +kubebuilder:validation:Enum=DedicatedTenant;PublicMaaS
-type PoolMode string
+// +kubebuilder:validation:Enum=Guaranteed;Preemptible
+type CapacityPolicy string
 
 const (
-	PoolModeDedicatedTenant PoolMode = "DedicatedTenant"
-	PoolModePublicMaaS      PoolMode = "PublicMaaS"
-)
-
-// +kubebuilder:validation:Enum=OnDemand;Spot
-type BillingMode string
-
-const (
-	BillingModeOnDemand BillingMode = "OnDemand"
-	BillingModeSpot     BillingMode = "Spot"
+	CapacityPolicyGuaranteed  CapacityPolicy = "Guaranteed"
+	CapacityPolicyPreemptible CapacityPolicy = "Preemptible"
 )
 
 // EngineType names an inference engine profile (e.g. "vllm", "vllm-mp", "sglang",
@@ -83,16 +75,6 @@ const (
 	EPPModeDedicated EPPMode = "Dedicated"
 	EPPModeShared    EPPMode = "Shared"
 	EPPModeDisabled  EPPMode = "Disabled"
-)
-
-// +kubebuilder:validation:Enum=RollingUpdate;Canary
-type RolloutStrategy string
-
-const (
-	RolloutRollingUpdate RolloutStrategy = "RollingUpdate"
-	// Legacy (planned for removal in v1alpha2): multi-version canary traffic splitting
-	// is moving to separate InferenceService pools fronted by ModelRoute.spec.backends weights.
-	RolloutCanary RolloutStrategy = "Canary"
 )
 
 // ServicePhase represents the reconciled status of an InferenceService.
@@ -261,7 +243,7 @@ type InferSidecarSpec struct {
 type InferDiscoverySpec struct {
 	// HeadlessService renders <name>-workers (clusterIP: None) selecting every real
 	// engine worker Pod across all topologies (SingleNode, MultiNode LWS leader+worker,
-	// Disaggregated prefill+decode) while excluding pd-router, canary, and EPP Pods.
+	// Disaggregated prefill+decode) while excluding pd-router and EPP Pods.
 	// +optional
 	HeadlessService bool `json:"headlessService,omitempty"`
 	// PublishNotReadyAddresses publishes DNS records before Pods become Ready so
@@ -411,7 +393,7 @@ type RoutingAndCacheSpec struct {
 	SharedEPPServiceRef *ObjectRef `json:"sharedEPPServiceRef,omitempty"`
 }
 
-// InferCronSchedule overrides autoscaling bounds during a UTC hour window.
+// InferCronSchedule defines a recurring UTC schedule compiled natively into a KEDA cron trigger.
 type InferCronSchedule struct {
 	Name string `json:"name"`
 	// +kubebuilder:validation:Minimum=0
@@ -429,7 +411,7 @@ type InferCronSchedule struct {
 	DaysOfWeek []int32 `json:"daysOfWeek,omitempty"`
 }
 
-// AutoscalingSpec configures KEDA scaling and scheduled windows.
+// AutoscalingSpec configures KEDA scaling and scheduled cron triggers.
 type AutoscalingSpec struct {
 	// +optional
 	MinReplicas *int32 `json:"minReplicas,omitempty"`
@@ -460,49 +442,16 @@ type AutoscalingSpec struct {
 	ScaleToZeroActivatorService string `json:"scaleToZeroActivatorService,omitempty"`
 }
 
-// CanaryEngineOverrides optionally overrides container image, arguments, or model
-// checkpoint subdirectory on the Canary Deployment so canary rollouts can test a
-// new revision side-by-side with the primary serving pool.
-//
-// Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
-type CanaryEngineOverrides struct {
-	// Image overrides spec.engine.image for canary pods.
-	// +optional
-	Image string `json:"image,omitempty"`
-	// Args overrides spec.engine.args for canary pods.
-	// +optional
-	Args []string `json:"args,omitempty"`
-	// ExtraArgs appends or overrides spec.engine.extraArgs for canary pods.
-	// +optional
-	ExtraArgs []string `json:"extraArgs,omitempty"`
-	// CheckpointSubPath overrides spec.modelRef.checkpointSubPath for canary pods.
-	// +optional
-	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
-}
-
-// RolloutSpec configures staged deployment updates or canary splits.
+// RolloutSpec configures declarative Deployment RollingUpdate bounds.
+// Multi-version canary traffic splitting is expressed via separate InferenceServices
+// weighted under ModelRoute.spec.backends.
 type RolloutSpec struct {
-	// +kubebuilder:default=RollingUpdate
-	// +optional
-	Strategy RolloutStrategy `json:"strategy,omitempty"`
-	// Legacy (planned for removal in v1alpha2): split traffic across separate InferenceServices via ModelRoute.
-	// +optional
 	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=100
-	CanaryWeight int32 `json:"canaryWeight,omitempty"`
-	// CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
-	// independently from the primary Deployment.
-	// Legacy (planned for removal in v1alpha2): deploy separate InferenceServices and split traffic via ModelRoute.
-	// +optional
-	CanaryEngineOverrides *CanaryEngineOverrides `json:"canaryEngineOverrides,omitempty"`
 	// +optional
 	MaxSurge int32 `json:"maxSurge,omitempty"`
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
-	// Action accepts "promote" or "rollback" for Canary transitions.
-	// Legacy (planned for removal in v1alpha2): imperative rollout actions are superseded by declarative ModelRoute weights.
-	// +optional
-	Action string `json:"action,omitempty"`
 }
 
 // InferPort declares an extra container/service port.
@@ -571,12 +520,6 @@ type InferenceServiceSpec struct {
 	// +kubebuilder:default=Running
 	// +optional
 	DesiredState DesiredState `json:"desiredState,omitempty"`
-	// +kubebuilder:default=DedicatedTenant
-	// +optional
-	PoolMode PoolMode `json:"poolMode,omitempty"`
-	// +kubebuilder:default=OnDemand
-	// +optional
-	BillingMode BillingMode `json:"billingMode,omitempty"`
 	// +optional
 	QueueName string `json:"queueName,omitempty"`
 	// FlavorRef references a cluster-scoped compute flavor (defaults to built-in
@@ -584,13 +527,10 @@ type InferenceServiceSpec struct {
 	// Expanded strictly in memory without mutating user spec; recorded in status.flavor.
 	// +optional
 	FlavorRef *TypedObjectRef `json:"flavorRef,omitempty"`
-	// InstanceTypeRef names a cluster-scoped flavor resolved via the optional external
-	// flavor adapter. Expanded strictly in memory and recorded in status.instanceType.
+	// ModelSource locates the model weights mounted into inference workers.
 	// +optional
-	InstanceTypeRef string `json:"instanceTypeRef,omitempty"`
-	// +optional
-	ModelRef ModelRef        `json:"modelRef,omitempty"`
-	Engine   InferEngineSpec `json:"engine"`
+	ModelSource ModelSource     `json:"modelSource,omitempty"`
+	Engine      InferEngineSpec `json:"engine"`
 	// +optional
 	Topology InferTopologySpec `json:"topology,omitempty"`
 	// +optional
@@ -618,6 +558,7 @@ type InferenceServiceSpec struct {
 	// +optional
 	Expose *InferExposeSpec `json:"expose,omitempty"`
 	// Scheduling constrains where serving, prefill, and decode workers run.
+	// +kubebuilder:default={}
 	// +optional
 	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
 	// Availability configures PodDisruptionBudget, hardware fault healing, and graceful shutdown.
@@ -666,9 +607,13 @@ type InferExposeSpec struct {
 }
 
 // InferSchedulingSpec places workers on matching nodes. A configured
-// instanceTypeRef merges its flavor into these fields, with the explicit
-// entries winning on conflict.
+// flavorRef merges its flavor into these fields, with explicit entries winning on conflict.
 type InferSchedulingSpec struct {
+	// CapacityPolicy controls preemption toleration, Surge-before-Evict defaults, and
+	// host-node preemption observation ("Guaranteed" vs "Preemptible").
+	// +kubebuilder:default=Guaranteed
+	// +optional
+	CapacityPolicy CapacityPolicy `json:"capacityPolicy,omitempty"`
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// +optional
@@ -691,26 +636,23 @@ type InferSchedulingSpec struct {
 
 // InferenceServiceStatus reports observed compilation, llm-d endpoints, and runtime diagnosis.
 type InferenceServiceStatus struct {
-	Phase               ServicePhase       `json:"phase,omitempty"`
-	Message             string             `json:"message,omitempty"`
-	FailureDiagnosis    string             `json:"failureDiagnosis,omitempty"`
-	ObservedGeneration  int64              `json:"observedGeneration,omitempty"`
-	ActiveModelDigest   string             `json:"activeModelDigest,omitempty"`
-	Flavor              string             `json:"flavor,omitempty"`
-	InstanceType        string             `json:"instanceType,omitempty"`
-	BoundModelCache     string             `json:"boundModelCache,omitempty"`
-	InferencePoolName   string             `json:"inferencePoolName,omitempty"`
-	EPPServiceEndpoint  string             `json:"eppServiceEndpoint,omitempty"`
-	HTTPRouteName       string             `json:"httpRouteName,omitempty"`
-	ReadyReplicas       int32              `json:"readyReplicas,omitempty"`
-	CanaryReadyReplicas int32              `json:"canaryReadyReplicas,omitempty"`
-	DesiredReplicas     int32              `json:"desiredReplicas,omitempty"`
-	IsolatedPods        int32              `json:"isolatedPods,omitempty"`
-	CurrentRevision     string             `json:"currentRevision,omitempty"`
-	CanaryRevision      string             `json:"canaryRevision,omitempty"`
-	ReadySince          *metav1.Time       `json:"readySince,omitempty"`
-	LastActiveTime      *metav1.Time       `json:"lastActiveTime,omitempty"`
-	Conditions          []metav1.Condition `json:"conditions,omitempty"`
+	Phase              ServicePhase       `json:"phase,omitempty"`
+	Message            string             `json:"message,omitempty"`
+	FailureDiagnosis   string             `json:"failureDiagnosis,omitempty"`
+	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	ActiveModelDigest  string             `json:"activeModelDigest,omitempty"`
+	Flavor             string             `json:"flavor,omitempty"`
+	BoundModelCache    string             `json:"boundModelCache,omitempty"`
+	InferencePoolName  string             `json:"inferencePoolName,omitempty"`
+	EPPServiceEndpoint string             `json:"eppServiceEndpoint,omitempty"`
+	HTTPRouteName      string             `json:"httpRouteName,omitempty"`
+	ReadyReplicas      int32              `json:"readyReplicas,omitempty"`
+	DesiredReplicas    int32              `json:"desiredReplicas,omitempty"`
+	IsolatedPods       int32              `json:"isolatedPods,omitempty"`
+	CurrentRevision    string             `json:"currentRevision,omitempty"`
+	ReadySince         *metav1.Time       `json:"readySince,omitempty"`
+	LastActiveTime     *metav1.Time       `json:"lastActiveTime,omitempty"`
+	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -33,7 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/pkg/inferpack"
 )
@@ -49,8 +49,7 @@ func TestCrossNamespaceModelRouteHijackBlockedAndOptInAllowed(t *testing.T) {
 	attackerRoute := &v1.ModelRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "hijack-route", Namespace: "tenant-evil"},
 		Spec: v1.ModelRouteSpec{
-			ModelName:  "Qwen/Qwen3-32B",
-			Visibility: v1.RouteVisibilityPublic,
+			ModelName: "Qwen/Qwen3-32B",
 			Backends: []v1.RouteBackend{{
 				ServiceRef: v1.ObjectRef{Namespace: "tenant-victim", Name: "victim-llm"},
 				Weight:     100,
@@ -96,7 +95,7 @@ func TestCrossNamespaceModelRouteHijackBlockedAndOptInAllowed(t *testing.T) {
 	}
 }
 
-func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
+func TestCrossNamespaceModelSourceInfoLeakBlocked(t *testing.T) {
 	s := modelhubScheme(t)
 	ctx := context.Background()
 
@@ -111,8 +110,8 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 	attackerSvc := &v1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "probe-svc", Namespace: "tenant-evil"},
 		Spec: v1.InferenceServiceSpec{
-			ModelRef: v1.ModelRef{Namespace: "tenant-victim", Name: "private-weights"},
-			Engine:   v1.InferEngineSpec{Image: testEngineImage},
+			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Namespace: "tenant-victim", Name: "private-weights"}},
+			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 
@@ -131,7 +130,7 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 	}
 
 	// Missing artifact in another namespace must also fail with CrossNamespaceDenied, not reveal existence.
-	attackerSvc.Spec.ModelRef.Name = "nonexistent-secret"
+	attackerSvc.Spec.ModelSource.ExternalRef.Name = "nonexistent-secret"
 	resMissing, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
 		t.Fatalf("resolveModelMount missing: %v", err)
@@ -145,13 +144,13 @@ func TestCrossNamespaceModelRefInfoLeakBlocked(t *testing.T) {
 	if err := c.Update(ctx, secretArt); err != nil {
 		t.Fatal(err)
 	}
-	attackerSvc.Spec.ModelRef.Name = "private-weights"
+	attackerSvc.Spec.ModelSource.ExternalRef.Name = "private-weights"
 	resAllowed, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
 		t.Fatalf("resolveModelMount allowed: %v", err)
 	}
 	if !resAllowed.Ready || resAllowed.Mount.ActiveDigest != "sha256:topsecret" {
-		t.Fatalf("expected authorized cross-namespace ModelRef to resolve, got %+v", resAllowed)
+		t.Fatalf("expected authorized cross-namespace externalRef to resolve, got %+v", resAllowed)
 	}
 }
 

@@ -104,9 +104,9 @@ if ! diff -u "$TMP_CRD" charts/infersvc/templates/crd.yaml >/dev/null 2>&1; then
   fi
 fi
 
-# 4. Verify legacy project names/removed CRDs and private platform domains do not leak into core API/packages.
-if grep -rn -iE "modelDockAPI|inferpilot|TokenRateLimitPolicy|LoRABinding|RolloutChannel" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
-  echo "ERROR: legacy project symbol or removed CRD (modelDockAPI / inferpilot / TokenRateLimitPolicy / LoRABinding / RolloutChannel) found in Go source" >&2
+# 4. Verify legacy project names/removed CRDs/v1alpha1 policy fields and private platform domains do not leak back.
+if grep -rn -iE "modelDockAPI|inferpilot|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: legacy project symbol, removed CRD, or deprecated v1alpha1 policy type found in Go source" >&2
   exit 1
 fi
 if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|trainjob\.scclabs\.dev" api/ pkg/ >/dev/null 2>&1; then

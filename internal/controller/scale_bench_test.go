@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	v1 "github.com/scclabs/infersvc/api/v1alpha2"
 )
 
 // indexedCacheClient mirrors controller-runtime CacheReader.List by serving
@@ -105,8 +105,8 @@ func makeBenchInferenceServices(n int) []client.Object {
 				Namespace: fmt.Sprintf("ns-%d", i%50),
 			},
 			Spec: v1.InferenceServiceSpec{
-				InstanceTypeRef: flavor,
-				Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+				FlavorRef: &v1.TypedObjectRef{Name: flavor},
+				Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 			},
 		}
 	}
@@ -127,9 +127,9 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 	fc := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(objs...).
-		WithIndex(&v1.InferenceService{}, instanceTypeIndex, indexInferenceServiceInstanceType).
+		WithIndex(&v1.InferenceService{}, flavorRefIndex, indexInferenceServiceFlavor).
 		Build()
-	c := newIndexedCacheClient(fc, instanceTypeIndex, objs, indexInferenceServiceInstanceType)
+	c := newIndexedCacheClient(fc, flavorRefIndex, objs, indexInferenceServiceFlavor)
 	r := &InferenceServiceReconciler{Client: c, Scheme: s}
 	ctx := context.Background()
 	flavor := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "flavor-target"}}
@@ -137,7 +137,7 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		reqs := r.servicesForInstanceType(ctx, flavor)
+		reqs := r.servicesForFlavor(ctx, flavor)
 		if len(reqs) != 5 {
 			b.Fatalf("got %d requests, want 5", len(reqs))
 		}

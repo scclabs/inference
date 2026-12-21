@@ -1,4 +1,6 @@
-apiVersion: infer.scclabs.dev/v1alpha1
+# Standalone single-file serving: built-in ClusterInferenceFlavor + native OCI
+# ImageVolume + 1:1 spec.expose HTTPRoute + real idle auto-stop.
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
   name: qwen3-8b-oci
@@ -6,7 +8,7 @@ metadata:
 spec:
   flavorRef:
     name: gpu-l20-1x
-  modelRef:
+  modelSource:
     ociImage: ghcr.io/models/qwen3-8b:fp8
     ociImagePullPolicy: IfNotPresent
   engine:

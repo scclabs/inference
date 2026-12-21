@@ -14,19 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1alpha1
+package v1alpha2
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-)
-
-// +kubebuilder:validation:Enum=Public;TenantPrivate
-type RouteVisibility string
-
-const (
-	RouteVisibilityPublic        RouteVisibility = "Public"
-	RouteVisibilityTenantPrivate RouteVisibility = "TenantPrivate"
 )
 
 // ModelRoutePhase summarizes gateway route readiness.
@@ -44,19 +36,6 @@ const (
 	RouteBackendInferencePool RouteBackendKind = "InferencePool"
 	RouteBackendService       RouteBackendKind = "Service"
 )
-
-// RouteCORSSpec configures Gateway API HTTPRoute CORS headers.
-type RouteCORSSpec struct {
-	// +optional
-	AllowOrigins []string `json:"allowOrigins,omitempty"`
-	// +optional
-	AllowMethods []string `json:"allowMethods,omitempty"`
-	// +optional
-	AllowHeaders []string `json:"allowHeaders,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	MaxAgeSeconds int32 `json:"maxAgeSeconds,omitempty"`
-}
 
 // RouteBackend assigns traffic weight to a target InferenceService.
 type RouteBackend struct {
@@ -79,11 +58,6 @@ type ModelRouteSpec struct {
 	// (e.g. a shared base model and its sidecar/static LoRA adapters). Merged with ModelName.
 	// +optional
 	ModelNames []string `json:"modelNames,omitempty"`
-	// Visibility records a visibility hint annotation.
-	// Legacy (planned for removal in v1alpha2): use RouteAnnotations or Gateway Policy Attachment.
-	// +kubebuilder:default=TenantPrivate
-	// +optional
-	Visibility RouteVisibility `json:"visibility,omitempty"`
 	// +optional
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
 	// GatewaySectionName optionally sets Gateway API HTTPRoute parentRefs[0].sectionName
@@ -105,10 +79,6 @@ type ModelRouteSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	BackendRequestTimeoutSeconds int32 `json:"backendRequestTimeoutSeconds,omitempty"`
-	// CORS optionally adds a CORS response filter to the HTTPRoute.
-	// Legacy (planned for removal in v1alpha2): prefer Gateway API native filters/policies.
-	// +optional
-	CORS *RouteCORSSpec `json:"cors,omitempty"`
 	// RouteAnnotations propagates custom annotations onto the generated HTTPRoute.
 	// +optional
 	RouteAnnotations map[string]string `json:"routeAnnotations,omitempty"`
@@ -140,11 +110,11 @@ type ModelRouteStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=mroute
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.spec.modelName`
+// +kubebuilder:printcolumn:name="Route",type=string,JSONPath=`.status.httpRouteName`
 // +kubebuilder:printcolumn:name="Failover",type=boolean,JSONPath=`.status.activeFailover`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// ModelRoute exposes logical models over Gateway API HTTPRoutes with weighted canary backends.
+// ModelRoute exposes logical models over Gateway API HTTPRoutes with weighted pools and failover.
 type ModelRoute struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

@@ -1,16 +1,17 @@
-# Canary rollout with distinct canary image/checkpoint override, PDB, NetworkPolicy,
+# Hardened SingleNode deployment with RollingUpdate bounds, PDB, NetworkPolicy,
 # remote storageUri, and KEDA scale-to-zero (HTTPScaledObject).
-apiVersion: infer.scclabs.dev/v1alpha1
+# Multi-version canary traffic splitting is handled declaratively via ModelRoute.
+apiVersion: infer.scclabs.dev/v1alpha2
 kind: InferenceService
 metadata:
-  name: qwen3-8b-canary-hardened
+  name: qwen3-8b-hardened
   namespace: default
 spec:
   engine:
     type: vllm
     image: vllm/vllm-openai:v0.9.2
     servingPort: 8080
-  modelRef:
+  modelSource:
     storageUri: hf://Qwen/Qwen3-8B
   topology:
     mode: SingleNode
@@ -21,12 +22,8 @@ spec:
       cpu: "8"
       memory: 32Gi
   rollout:
-    strategy: Canary
-    canaryWeight: 20
-    canaryEngineOverrides:
-      image: vllm/vllm-openai:v0.9.3
-      extraArgs:
-        - --enable-prefix-caching
+    maxSurge: 1
+    maxUnavailable: 0
   availability:
     pdb:
       enabled: true
