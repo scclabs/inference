@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package ports defines pluggable interfaces decoupling infersvc's core controllers
-// from optional external platform CRDs (ModelHub, Workspace InstanceType, etc.).
-package ports
+// Package spi defines the stable, minimal Go extension interfaces decoupling
+// infersvc controllers from external model registries, cluster compute flavors,
+// and request activity probes.
+package spi
 
 import (
 	"context"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -28,10 +30,13 @@ import (
 )
 
 const (
-	// ReasonModelSourceUnavailable indicates modelRef.name cannot be resolved and no pvcName fallback exists.
+	// ReasonModelSourceUnavailable indicates a model reference cannot be resolved
+	// and no local PVC/OCI/URI fallback is configured.
 	ReasonModelSourceUnavailable = "ModelSourceUnavailable"
 	// ReasonCrossNamespaceDenied indicates a cross-namespace reference was rejected by policy.
 	ReasonCrossNamespaceDenied = "CrossNamespaceDenied"
+	// ReasonFlavorUnavailable indicates a cluster-scoped flavor reference could not be resolved.
+	ReasonFlavorUnavailable = "FlavorUnavailable"
 )
 
 // ModelMountResult reports resolved weight storage and readiness for an InferenceService.
@@ -52,13 +57,21 @@ type AuthorizeCrossNamespaceFunc func(
 	targetGroup, targetKind, targetNS, targetName string,
 ) (bool, error)
 
-// ModelSourceResolver resolves spec.modelRef into a mountable ModelMountSpec.
+// ModelSourceResolver resolves spec.modelRef into a mountable ModelMountSpec
+// (supporting PVC, OCI ImageVolume, remote storageUri, or external model registries).
 type ModelSourceResolver interface {
 	ResolveModel(ctx context.Context, svc *v1.InferenceService) (ModelMountResult, error)
 }
 
-// FlavorResolver resolves spec.instanceTypeRef into a read-only in-memory InstanceTypeShape
-// plus its resourceVersion (for fingerprint invalidation).
+// FlavorResolver reads a cluster-scoped compute flavor (such as ClusterInferenceFlavor,
+// Kueue ResourceFlavor, or an external InstanceType) in read-only fashion, returning its
+// expanded shape and resourceVersion for desired-state fingerprint invalidation.
 type FlavorResolver interface {
-	ResolveFlavor(ctx context.Context, name string) (shape inferpack.InstanceTypeShape, resourceVersion string, err error)
+	ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (shape inferpack.InstanceTypeShape, resourceVersion string, err error)
+}
+
+// ActivityProbe reports the latest observed traffic timestamp for an InferenceService,
+// allowing spec.lifecycle.idleStopSeconds to stop genuinely idle services.
+type ActivityProbe interface {
+	LastActiveTime(ctx context.Context, svc *v1.InferenceService) (*time.Time, error)
 }

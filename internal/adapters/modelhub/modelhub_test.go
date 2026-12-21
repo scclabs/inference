@@ -38,7 +38,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/ports"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
 // scopedKindReader simulates a Kubernetes RESTMapper that only serves a
@@ -324,8 +324,8 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
-			t.Fatalf("want Ready=false Reason=%s, got Ready=%v Reason=%q", ports.ReasonModelSourceUnavailable, res.Ready, res.Reason)
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
+			t.Fatalf("want Ready=false Reason=%s, got Ready=%v Reason=%q", spi.ReasonModelSourceUnavailable, res.Ready, res.Reason)
 		}
 	})
 
@@ -335,7 +335,7 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 	})
@@ -346,7 +346,7 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 	})
@@ -357,7 +357,7 @@ func TestResolveClusterModelNotReadyAndFailureStates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("want ModelSourceUnavailable, got %+v", res)
 		}
 		if strings.Contains(res.Message, "not installed") {
@@ -394,7 +394,7 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "namespaceSelector") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "namespaceSelector") {
 			t.Fatalf("want namespaceSelector rejection, got %+v", res)
 		}
 	})
@@ -407,7 +407,7 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "purpose") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "purpose") {
 			t.Fatalf("want purpose rejection, got %+v", res)
 		}
 	})
@@ -419,7 +419,7 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "ghost-pool") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "ghost-pool") {
 			t.Fatalf("want missing pool rejection, got %+v", res)
 		}
 	})
@@ -435,7 +435,7 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "deleted") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "deleted") {
 			t.Fatalf("want deleting pool rejection, got %+v", res)
 		}
 	})
@@ -452,7 +452,7 @@ func TestResolveClusterModelPoolAndAccessPolicyValidation(t *testing.T) {
 
 		// Denied by namespaceSelector
 		res, err := r.ResolveModel(ctx, makeService("team-no", "svc", v1.ModelRef{Name: "llama3-70b"}))
-		if err != nil || res.Ready || res.Reason != ports.ReasonModelSourceUnavailable {
+		if err != nil || res.Ready || res.Reason != spi.ReasonModelSourceUnavailable {
 			t.Fatalf("expected accessPolicy namespace denial, got res=%+v err=%v", res, err)
 		}
 
@@ -515,7 +515,7 @@ func TestResolveNamespacedModelTenantManagedPool(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonCrossNamespaceDenied {
+		if res.Ready || res.Reason != spi.ReasonCrossNamespaceDenied {
 			t.Fatalf("want CrossNamespaceDenied for cross-ns ModelRef, got %+v", res)
 		}
 	})
@@ -529,7 +529,7 @@ func TestResolveNamespacedModelTenantManagedPool(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveModel: %v", err)
 		}
-		if res.Ready || res.Reason != ports.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "TenantManaged") {
+		if res.Ready || res.Reason != spi.ReasonModelSourceUnavailable || !strings.Contains(res.Message, "TenantManaged") {
 			t.Fatalf("want TenantManaged purpose rejection, got %+v", res)
 		}
 	})

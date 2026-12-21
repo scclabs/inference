@@ -78,6 +78,10 @@ const (
 	// AnnotationAllowedNamespaces specifies a comma-separated allowlist of source
 	// namespaces (or "*") permitted to reference this target resource across namespaces.
 	AnnotationAllowedNamespaces = "infer.scclabs.dev/allowed-namespaces"
+	// AnnotationLastActiveAt records an RFC3339 heartbeat timestamp written by an external
+	// gateway or activator so idleStopSeconds can observe real request activity without
+	// colliding on InferenceService /status updates.
+	AnnotationLastActiveAt = "infer.scclabs.dev/last-active-at"
 )
 
 // ObjectRef identifies a namespaced Kubernetes object.
@@ -85,6 +89,20 @@ type ObjectRef struct {
 	// Namespace defaults to the referencing resource's namespace when omitted.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
+	// Name of the target resource.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
+// TypedObjectRef identifies a cluster-scoped (or typed) Kubernetes resource by optional
+// API group and kind plus resource name.
+type TypedObjectRef struct {
+	// APIGroup selects the target resource API group (defaults to infer.scclabs.dev when empty).
+	// +optional
+	APIGroup string `json:"apiGroup,omitempty"`
+	// Kind selects the target resource kind (defaults to ClusterInferenceFlavor when empty).
+	// +optional
+	Kind string `json:"kind,omitempty"`
 	// Name of the target resource.
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`

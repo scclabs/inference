@@ -24,16 +24,16 @@ import (
 	"strings"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
 // ModelSourceResolver resolves direct PVC and remote StorageURI model references
 // without requiring any external ModelHub CRDs.
 type ModelSourceResolver struct{}
 
-// ResolveModel implements ports.ModelSourceResolver.
-func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (ports.ModelMountResult, error) {
+// ResolveModel implements spi.ModelSourceResolver.
+func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
 	mount := inferpack.ModelMountSpec{
 		PVCName:   svc.Spec.ModelRef.PVCName,
 		SubPath:   svc.Spec.ModelRef.SubPath,
@@ -44,29 +44,29 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceServ
 	}
 	if svc.Spec.ModelRef.Name == "" {
 		if svc.Spec.ModelRef.StorageURI != "" && mount.PVCName == "" {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   true,
 				Message: "Remote storageUri configured via model-fetcher init container",
 			}, nil
 		}
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
 			Message: "Direct PVC or container model path configured",
 		}, nil
 	}
 	if mount.PVCName != "" {
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
 			Message: "ModelHub adapter disabled; proceeding with direct PVC configuration",
 		}, nil
 	}
-	return ports.ModelMountResult{
+	return spi.ModelMountResult{
 		Mount:  mount,
 		Ready:  false,
-		Reason: ports.ReasonModelSourceUnavailable,
+		Reason: spi.ReasonModelSourceUnavailable,
 		Message: fmt.Sprintf("ModelHub adapter is disabled and spec.modelRef.pvcName is empty; cannot resolve modelRef.name %q",
 			svc.Spec.ModelRef.Name),
 	}, nil
@@ -76,9 +76,9 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceServ
 // requested while the Workspace InstanceType adapter is disabled.
 type DisabledFlavorResolver struct{}
 
-// ResolveFlavor implements ports.FlavorResolver.
-func (DisabledFlavorResolver) ResolveFlavor(_ context.Context, name string) (inferpack.InstanceTypeShape, string, error) {
-	ref := strings.TrimSpace(name)
+// ResolveFlavor implements spi.FlavorResolver.
+func (DisabledFlavorResolver) ResolveFlavor(_ context.Context, ref v1.TypedObjectRef) (inferpack.InstanceTypeShape, string, error) {
+	name := strings.TrimSpace(ref.Name)
 	return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
-		"workspace InstanceType adapter is disabled; clear spec.instanceTypeRef for %s or enable --enable-workspace-adapter", ref)
+		"workspace InstanceType adapter is disabled; clear spec.instanceTypeRef for %s or enable --enable-workspace-adapter", name)
 }

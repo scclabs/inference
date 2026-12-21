@@ -42,12 +42,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
+	"github.com/scclabs/infersvc/internal/adapters/activity"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/internal/adapters/modelhub"
 	"github.com/scclabs/infersvc/internal/adapters/workspace"
 	"github.com/scclabs/infersvc/internal/metrics"
-	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
 const (
@@ -83,8 +84,9 @@ type InferenceServiceReconciler struct {
 	DisableGatewayIntegration   bool
 	DisableKEDAIntegration      bool
 	DisableHardwareFaultHealing bool
-	ModelResolver               ports.ModelSourceResolver
-	FlavorResolver              ports.FlavorResolver
+	ModelResolver               spi.ModelSourceResolver
+	FlavorResolver              spi.FlavorResolver
+	ActivityProbe               spi.ActivityProbe
 	SecurityPolicy              inferpack.SecurityPolicy
 	PropagateLabelPrefixes      []string
 	PropagateAnnotationPrefixes []string
@@ -186,6 +188,10 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		return ctrl.Result{}, nil
 	}
+
+	// Refresh observed activity before evaluating idleStopSeconds so external
+	// heartbeats or Prometheus traffic probes accurately extend the idle window.
+	r.refreshLastActiveTime(ctx, &svc)
 
 	// Evaluate TTL / idle auto-stop without mutating the user's stored spec.
 	autoStopped, autoStopReason, autoStopMsg, lifecycleRequeue := r.evaluateAutoStop(&svc, now)
@@ -328,7 +334,36 @@ func (r *InferenceServiceReconciler) reconcilePendingModelSource(
 	return true, r.nextRequeueResult(svc, now, lifecycleRequeue), nil
 }
 
-func (r *InferenceServiceReconciler) effectiveModelResolver() ports.ModelSourceResolver {
+func (r *InferenceServiceReconciler) effectiveActivityProbe() spi.ActivityProbe {
+	if r.ActivityProbe != nil {
+		return r.ActivityProbe
+	}
+	return activity.AnnotationHeartbeatProbe{}
+}
+
+func (r *InferenceServiceReconciler) refreshLastActiveTime(ctx context.Context, svc *v1.InferenceService) {
+	if svc.Spec.DesiredState == v1.DesiredStateStopped ||
+		svc.Spec.Lifecycle == nil ||
+		svc.Spec.Lifecycle.IdleStopSeconds == nil ||
+		*svc.Spec.Lifecycle.IdleStopSeconds <= 0 {
+		return
+	}
+	ts, err := r.effectiveActivityProbe().LastActiveTime(ctx, svc)
+	if err != nil {
+		logf.FromContext(ctx).V(1).Info("Activity probe lookup failed; keeping previous lastActiveTime",
+			"inferenceservice", svc.Name, "error", err.Error())
+		return
+	}
+	if ts == nil || ts.IsZero() {
+		return
+	}
+	if svc.Status.LastActiveTime == nil || ts.After(svc.Status.LastActiveTime.Time) {
+		t := metav1.NewTime(*ts)
+		svc.Status.LastActiveTime = &t
+	}
+}
+
+func (r *InferenceServiceReconciler) effectiveModelResolver() spi.ModelSourceResolver {
 	if r.ModelResolver != nil {
 		return r.ModelResolver
 	}
@@ -1119,10 +1154,6 @@ func (r *InferenceServiceReconciler) updateServiceStatus(
 		if svc.Status.ReadySince == nil {
 			t := metav1.NewTime(now)
 			svc.Status.ReadySince = &t
-		}
-		if svc.Status.LastActiveTime == nil || now.Sub(svc.Status.LastActiveTime.Time) >= 5*time.Minute {
-			t := metav1.NewTime(now)
-			svc.Status.LastActiveTime = &t
 		}
 	default:
 		svc.Status.Phase = v1.ServicePhaseStarting

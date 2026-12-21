@@ -21,6 +21,7 @@ import (
 	"flag"
 	"os"
 	"strings"
+	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -34,9 +35,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
-	"github.com/scclabs/infersvc/internal/controller"
 	"github.com/scclabs/infersvc/internal/metrics"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	infersvcmanager "github.com/scclabs/infersvc/pkg/manager"
 )
 
 var (
@@ -77,6 +78,9 @@ func main() {
 	var enableGatewayIntegration bool
 	var enableKEDAIntegration bool
 	var enableHardwareFaultHealing bool
+	var enablePrometheusActivityProbe bool
+	var activityProbePromQL string
+	var activityProbeWindow time.Duration
 	var propagateLabelPrefixes string
 	var propagateAnnotationPrefixes string
 	var tenantLabelKey string
@@ -138,6 +142,12 @@ func main() {
 		"Enable KEDA ScaledObject / HTTPScaledObject autoscaling integration.")
 	flag.BoolVar(&enableHardwareFaultHealing, "enable-hardware-fault-healing", true,
 		"Enable Node health watching for GPU/RDMA hardware fault isolation and Spot preemption detection.")
+	flag.BoolVar(&enablePrometheusActivityProbe, "enable-prometheus-activity-probe", false,
+		"Query Prometheus to detect active request traffic for spec.lifecycle.idleStopSeconds.")
+	flag.StringVar(&activityProbePromQL, "activity-probe-promql", "",
+		"Optional PromQL template ({{service}}, {{namespace}}, {{window}}) used by PrometheusActivityProbe.")
+	flag.DurationVar(&activityProbeWindow, "activity-probe-window", 5*time.Minute,
+		"Lookback window used by PrometheusActivityProbe.")
 	flag.StringVar(&propagateLabelPrefixes, "propagate-label-prefixes",
 		strings.Join(inferpack.DefaultPropagateLabelPrefixes, ","),
 		"Comma-separated label prefixes propagated from InferenceService metadata to workload Pods.")
@@ -151,7 +161,7 @@ func main() {
 	flag.StringVar(&defaultRDMAMode, "default-rdma-mode", v1.RDMAModeIB,
 		"Default RDMA networking mode when WorkerResources.RDMAMode is omitted (IB, Multus, or HostNetwork).")
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
-		strings.Join(controller.DefaultUnhealthyNodeTaints, ","),
+		strings.Join(infersvcmanager.DefaultUnhealthyNodeTaints(), ","),
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
@@ -179,7 +189,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	metrics.SetPerServiceMetricsEnabled(enablePerServiceMetrics)
 
-	resolvedShardID := controller.ResolveShardID(shardID, os.Getenv("POD_NAME"))
+	resolvedShardID := infersvcmanager.ResolveShardID(shardID, os.Getenv("POD_NAME"))
 
 	var tlsOpts []func(*tls.Config)
 	if !enableHTTP2 {
@@ -211,7 +221,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
-		Cache: controller.CacheOptions(controller.CacheConfig{
+		Cache: infersvcmanager.CacheOptions(infersvcmanager.CacheConfig{
 			EnableNodeCache:        enableHardwareFaultHealing,
 			WatchNamespaces:        splitCSV(watchNamespaces),
 			ShardID:                resolvedShardID,
@@ -228,95 +238,53 @@ func main() {
 		os.Exit(1)
 	}
 
-	secPolicy := inferpack.SecurityPolicy{
-		AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
-		AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
-		AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
-		AllowedCSIDrivers:           splitCSV(allowedCSIDrivers),
-		EnforceCSIDriverAllowlist:   enforceCSIDriverAllowlist || len(splitCSV(allowedCSIDrivers)) > 0,
-		DenyCustomPrometheusAddress: !allowCustomPromAddr,
-		DenyCustomMetricQueries:     !allowCustomMetricQueries,
-		DenyTenantHostNetwork:       !allowTenantHostNetwork,
-		RequireSecretMountLabel:     requireSecretMountLabel,
-	}
-
-	recorder := mgr.GetEventRecorder("infersvc")
-
 	var sharedEPPRef *v1.ObjectRef
 	if parts := strings.SplitN(strings.TrimSpace(sharedEPPService), "/", 2); len(parts) == 2 && parts[1] != "" {
 		sharedEPPRef = &v1.ObjectRef{Namespace: parts[0], Name: parts[1]}
 	}
 
-	if err := (&controller.InferenceServiceReconciler{
-		Client:                      mgr.GetClient(),
-		APIReader:                   mgr.GetAPIReader(),
-		Scheme:                      mgr.GetScheme(),
-		Recorder:                    recorder,
-		MaxConcurrentReconciles:     maxConcurrentReconciles,
-		DefaultPrometheusAddress:    prometheusAddress,
-		DefaultEPPMode:              v1.EPPMode(defaultEPPMode),
-		SharedEPPServiceRef:         sharedEPPRef,
-		Fingerprints:                controller.NewFingerprintCache(),
-		PodIndex:                    controller.NewPodHealthIndex(),
-		NodeIndex:                   controller.NewNodeHealthIndex(),
-		ShardID:                     resolvedShardID,
-		TotalShards:                 totalShards,
-		DisableModelHubAdapter:      !enableModelHubAdapter,
-		DisableWorkspaceAdapter:     !enableWorkspaceAdapter,
-		DisableGangIntegration:      !enableGangIntegration,
-		DisableLWSIntegration:       !enableLWSIntegration,
-		DisableGatewayIntegration:   !enableGatewayIntegration,
-		DisableKEDAIntegration:      !enableKEDAIntegration,
-		DisableHardwareFaultHealing: !enableHardwareFaultHealing,
-		SecurityPolicy:              secPolicy,
+	if err := infersvcmanager.RegisterControllers(mgr, infersvcmanager.Options{
+		MaxConcurrentReconciles:       maxConcurrentReconciles,
+		DefaultPrometheusAddress:      prometheusAddress,
+		DefaultEPPMode:                v1.EPPMode(defaultEPPMode),
+		SharedEPPServiceRef:           sharedEPPRef,
+		DefaultGatewayName:            defaultGatewayName,
+		DefaultGatewayNamespace:       defaultGatewayNamespace,
+		DefaultGatewaySectionName:     defaultGatewaySectionName,
+		ShardID:                       resolvedShardID,
+		TotalShards:                   totalShards,
+		EnableShardLabelFilter:        enableShardLabelFilter,
+		EnableWebhooks:                enableWebhooks,
+		EnableModelHubAdapter:         enableModelHubAdapter,
+		EnableWorkspaceAdapter:        enableWorkspaceAdapter,
+		EnableGangIntegration:         enableGangIntegration,
+		EnableLWSIntegration:          enableLWSIntegration,
+		EnableGatewayIntegration:      enableGatewayIntegration,
+		EnableKEDAIntegration:         enableKEDAIntegration,
+		EnableHardwareFaultHealing:    enableHardwareFaultHealing,
+		EnablePrometheusActivityProbe: enablePrometheusActivityProbe,
+		ActivityProbePromQL:           activityProbePromQL,
+		ActivityProbeWindow:           activityProbeWindow,
+		SecurityPolicy: inferpack.SecurityPolicy{
+			AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
+			AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
+			AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
+			AllowedCSIDrivers:           splitCSV(allowedCSIDrivers),
+			EnforceCSIDriverAllowlist:   enforceCSIDriverAllowlist || len(splitCSV(allowedCSIDrivers)) > 0,
+			DenyCustomPrometheusAddress: !allowCustomPromAddr,
+			DenyCustomMetricQueries:     !allowCustomMetricQueries,
+			DenyTenantHostNetwork:       !allowTenantHostNetwork,
+			RequireSecretMountLabel:     requireSecretMountLabel,
+		},
 		PropagateLabelPrefixes:      splitCSV(propagateLabelPrefixes),
 		PropagateAnnotationPrefixes: splitCSV(propagateAnnotationPrefixes),
 		TenantLabelKey:              tenantLabelKey,
 		SpotTolerationKey:           spotTolerationKey,
 		DefaultRDMAMode:             defaultRDMAMode,
 		UnhealthyNodeTaints:         splitCSV(unhealthyNodeTaints),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "inferenceservice")
+	}); err != nil {
+		setupLog.Error(err, "Failed to register controllers")
 		os.Exit(1)
-	}
-	if err := (&controller.ModelRouteReconciler{
-		Client:                    mgr.GetClient(),
-		APIReader:                 mgr.GetAPIReader(),
-		Scheme:                    mgr.GetScheme(),
-		Recorder:                  recorder,
-		MaxConcurrentReconciles:   maxConcurrentReconciles,
-		ShardID:                   resolvedShardID,
-		TotalShards:               totalShards,
-		DisableGatewayIntegration: !enableGatewayIntegration,
-		DefaultEPPMode:            v1.EPPMode(defaultEPPMode),
-		DefaultGatewayName:        defaultGatewayName,
-		DefaultGatewayNamespace:   defaultGatewayNamespace,
-		DefaultGatewaySectionName: defaultGatewaySectionName,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "modelroute")
-		os.Exit(1)
-	}
-
-	if enableWebhooks {
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
-			WithDefaulter(&controller.InferenceServiceDefaulter{
-				TotalShards:     totalShards,
-				StampShardLabel: enableShardLabelFilter,
-			}).
-			WithValidator(&controller.InferenceServiceValidator{
-				Reader:         mgr.GetAPIReader(),
-				SecurityPolicy: secPolicy,
-			}).
-			Complete(); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "inferenceservice")
-			os.Exit(1)
-		}
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.ModelRoute{}).
-			WithValidator(&controller.ModelRouteValidator{}).
-			Complete(); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "modelroute")
-			os.Exit(1)
-		}
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

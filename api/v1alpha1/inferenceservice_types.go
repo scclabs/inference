@@ -88,7 +88,9 @@ type RolloutStrategy string
 
 const (
 	RolloutRollingUpdate RolloutStrategy = "RollingUpdate"
-	RolloutCanary        RolloutStrategy = "Canary"
+	// Deprecated: multi-version canary traffic splitting is moving to separate
+	// InferenceService pools fronted by ModelRoute.spec.backends weights.
+	RolloutCanary RolloutStrategy = "Canary"
 )
 
 // ServicePhase represents the reconciled status of an InferenceService.
@@ -406,6 +408,8 @@ type AutoscalingSpec struct {
 // CanaryEngineOverrides optionally overrides container image, arguments, or model
 // checkpoint subdirectory on the Canary Deployment so canary rollouts can test a
 // new revision side-by-side with the primary serving pool.
+//
+// Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
 type CanaryEngineOverrides struct {
 	// Image overrides spec.engine.image for canary pods.
 	// +optional
@@ -426,12 +430,14 @@ type RolloutSpec struct {
 	// +kubebuilder:default=RollingUpdate
 	// +optional
 	Strategy RolloutStrategy `json:"strategy,omitempty"`
+	// Deprecated: split traffic across separate InferenceServices via ModelRoute.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	CanaryWeight int32 `json:"canaryWeight,omitempty"`
 	// CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
 	// independently from the primary Deployment.
+	// Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
 	// +optional
 	CanaryEngineOverrides *CanaryEngineOverrides `json:"canaryEngineOverrides,omitempty"`
 	// +optional
@@ -439,6 +445,7 @@ type RolloutSpec struct {
 	// +optional
 	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
 	// Action accepts "promote" or "rollback" for Canary transitions.
+	// Deprecated: imperative rollout actions are superseded by declarative ModelRoute weights.
 	// +optional
 	Action string `json:"action,omitempty"`
 }

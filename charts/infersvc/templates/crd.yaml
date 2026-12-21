@@ -663,13 +663,15 @@ spec:
                   splits.
                 properties:
                   action:
-                    description: Action accepts "promote" or "rollback" for Canary
-                      transitions.
+                    description: |-
+                      Action accepts "promote" or "rollback" for Canary transitions.
+                      Deprecated: imperative rollout actions are superseded by declarative ModelRoute weights.
                     type: string
                   canaryEngineOverrides:
                     description: |-
                       CanaryEngineOverrides customizes the canary Deployment image, args, or checkpoint
                       independently from the primary Deployment.
+                      Deprecated: deploy separate InferenceServices and split traffic via ModelRoute.
                     properties:
                       args:
                         description: Args overrides spec.engine.args for canary pods.
@@ -692,6 +694,8 @@ spec:
                         type: string
                     type: object
                   canaryWeight:
+                    description: 'Deprecated: split traffic across separate InferenceServices
+                      via ModelRoute.'
                     format: int32
                     maximum: 100
                     minimum: 0

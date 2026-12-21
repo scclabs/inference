@@ -29,11 +29,11 @@ import (
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
 	"github.com/scclabs/infersvc/internal/adapters/workspace"
-	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
-func (r *InferenceServiceReconciler) effectiveFlavorResolver() ports.FlavorResolver {
+func (r *InferenceServiceReconciler) effectiveFlavorResolver() spi.FlavorResolver {
 	if r.FlavorResolver != nil {
 		return r.FlavorResolver
 	}
@@ -54,7 +54,11 @@ func (r *InferenceServiceReconciler) resolveInstanceType(ctx context.Context, sv
 		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionInstanceTypeReady)
 		return "", nil
 	}
-	shape, rv, err := r.effectiveFlavorResolver().ResolveFlavor(ctx, ref)
+	shape, rv, err := r.effectiveFlavorResolver().ResolveFlavor(ctx, v1.TypedObjectRef{
+		APIGroup: workspace.InstanceTypeGVK.Group,
+		Kind:     workspace.InstanceTypeGVK.Kind,
+		Name:     ref,
+	})
 	if err != nil {
 		return "", err
 	}

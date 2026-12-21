@@ -37,8 +37,8 @@ import (
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 	"github.com/scclabs/infersvc/internal/adapters/builtin"
-	"github.com/scclabs/infersvc/internal/ports"
 	"github.com/scclabs/infersvc/pkg/inferpack"
+	"github.com/scclabs/infersvc/pkg/spi"
 )
 
 const (
@@ -75,10 +75,10 @@ func ShadowPVCName(pool string) string {
 	return ShadowPVCClaimPrefix + pool
 }
 
-// Resolver implements ports.ModelSourceResolver against an optional ModelHub installation.
+// Resolver implements spi.ModelSourceResolver against an optional ModelHub installation.
 type Resolver struct {
 	Reader    client.Reader
-	Authorize ports.AuthorizeCrossNamespaceFunc
+	Authorize spi.AuthorizeCrossNamespaceFunc
 }
 
 type modelVersionInfo struct {
@@ -115,7 +115,7 @@ func (r *Resolver) getModelHubObject(
 // ResolveModel resolves spec.modelRef via ModelHub v0.3+ Model/ClusterModel
 // (with ClusterModelPool Shadow PVC projection) or legacy ModelArtifact/ModelCache,
 // falling back to direct PVC/StorageURI when spec.modelRef.name is empty.
-func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (ports.ModelMountResult, error) {
+func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
 	if svc.Spec.ModelRef.Name == "" {
 		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
 	}
@@ -141,7 +141,7 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 		} else if apierrors.IsNotFound(err) {
 			v03Installed = true
 		} else if !isKindUnavailable(err) {
-			return ports.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
+			return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 		}
 
 		if cm, err := r.getModelHubObject(ctx, KindClusterModel, "", svc.Spec.ModelRef.Name); err == nil {
@@ -149,7 +149,7 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 		} else if apierrors.IsNotFound(err) {
 			v03Installed = true
 		} else if !isKindUnavailable(err) {
-			return ports.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
+			return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 		}
 	}
 
@@ -163,14 +163,14 @@ func (r *Resolver) resolveModelHubModel(
 	mount inferpack.ModelMountSpec,
 	kind string,
 	expectedPoolPurpose string,
-) (ports.ModelMountResult, error) {
+) (spi.ModelMountResult, error) {
 	poolRef, _, _ := unstructured.NestedString(obj.Object, "spec", "poolRef")
 	poolRef = strings.TrimSpace(poolRef)
 	if poolRef == "" {
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   false,
-			Reason:  ports.ReasonModelSourceUnavailable,
+			Reason:  spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("%s %q has empty spec.poolRef", kind, obj.GetName()),
 		}, nil
 	}
@@ -188,7 +188,7 @@ func (r *Resolver) resolveModelHubModel(
 	}
 
 	if denied, err := r.validatePoolAndAccess(ctx, svc, obj, mount, kind, poolRef, expectedPoolPurpose); err != nil {
-		return ports.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
+		return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 	} else if denied != nil {
 		return *denied, nil
 	}
@@ -205,10 +205,10 @@ func (r *Resolver) resolveModelHubModel(
 	} else {
 		subPath := obj.GetName() + "/" + ver.Version
 		if err := validateResolvedSubPath(subPath); err != nil {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   false,
-				Reason:  ports.ReasonModelSourceUnavailable,
+				Reason:  spi.ReasonModelSourceUnavailable,
 				Message: fmt.Sprintf("%s %q resolved invalid subPath %q: %v", kind, obj.GetName(), subPath, err),
 			}, nil
 		}
@@ -218,7 +218,7 @@ func (r *Resolver) resolveModelHubModel(
 	if ver.State == versionStateDeprecated {
 		logf.FromContext(ctx).Info("Resolved deprecated ModelHub model version",
 			"kind", kind, "model", obj.GetName(), "version", ver.Version, "pool", poolRef)
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount: mount,
 			Ready: true,
 			Message: fmt.Sprintf("Warning: %s %q version %q is Deprecated; bound Shadow PVC %s",
@@ -226,7 +226,7 @@ func (r *Resolver) resolveModelHubModel(
 		}, nil
 	}
 
-	return ports.ModelMountResult{
+	return spi.ModelMountResult{
 		Mount: mount,
 		Ready: true,
 		Message: fmt.Sprintf("Bound %s %q version %q via Shadow PVC %s",
@@ -278,7 +278,7 @@ func selectModelVersion(
 	versions []modelVersionInfo,
 	modelRefVersion, modelRefSubPath string,
 	mount inferpack.ModelMountSpec,
-) (modelVersionInfo, *ports.ModelMountResult) {
+) (modelVersionInfo, *spi.ModelMountResult) {
 	selected, strictExplicit, blocked := resolveTargetVersionName(
 		kind, modelName, defaultVersion, versions, modelRefVersion, modelRefSubPath, mount,
 	)
@@ -292,10 +292,10 @@ func selectModelVersion(
 		if strictExplicit {
 			msg = fmt.Sprintf("%s %q has no version %q", kind, modelName, selected)
 		}
-		return modelVersionInfo{}, &ports.ModelMountResult{
+		return modelVersionInfo{}, &spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   false,
-			Reason:  ports.ReasonModelSourceUnavailable,
+			Reason:  spi.ReasonModelSourceUnavailable,
 			Message: msg,
 		}
 	}
@@ -304,17 +304,17 @@ func selectModelVersion(
 	case versionStateReady, versionStateDeprecated:
 		return ver, nil
 	case versionStatePreparing:
-		return modelVersionInfo{}, &ports.ModelMountResult{
+		return modelVersionInfo{}, &spi.ModelMountResult{
 			Mount: mount,
 			Ready: false,
 			Message: fmt.Sprintf("Waiting for %s %q version %q to become Ready (state: %s)",
 				kind, modelName, ver.Version, ver.State),
 		}
 	default:
-		return modelVersionInfo{}, &ports.ModelMountResult{
+		return modelVersionInfo{}, &spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("%s %q version %q is in non-mountable state %q",
 				kind, modelName, ver.Version, ver.State),
 		}
@@ -326,13 +326,13 @@ func resolveTargetVersionName(
 	versions []modelVersionInfo,
 	modelRefVersion, modelRefSubPath string,
 	mount inferpack.ModelMountSpec,
-) (selected string, strictExplicit bool, blocked *ports.ModelMountResult) {
+) (selected string, strictExplicit bool, blocked *spi.ModelMountResult) {
 	if explicitVer := strings.TrimSpace(modelRefVersion); explicitVer != "" {
 		if explicitVer == reservedVersionCurrent {
-			return "", false, &ports.ModelMountResult{
+			return "", false, &spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonModelSourceUnavailable,
+				Reason: spi.ReasonModelSourceUnavailable,
 				Message: fmt.Sprintf("Version %q is reserved by ModelHub; omit spec.modelRef.version to use defaultVersion",
 					reservedVersionCurrent),
 			}
@@ -369,17 +369,17 @@ func resolveTargetVersionName(
 		}
 	}
 	if hasPreparing && !hasMountable {
-		return "", false, &ports.ModelMountResult{
+		return "", false, &spi.ModelMountResult{
 			Mount: mount,
 			Ready: false,
 			Message: fmt.Sprintf("Waiting for %s %q to publish a Ready version (no defaultVersion set; versions are Preparing)",
 				kind, modelName),
 		}
 	}
-	return "", false, &ports.ModelMountResult{
+	return "", false, &spi.ModelMountResult{
 		Mount:  mount,
 		Ready:  false,
-		Reason: ports.ReasonModelSourceUnavailable,
+		Reason: spi.ReasonModelSourceUnavailable,
 		Message: fmt.Sprintf("%s %q has no spec.defaultVersion; specify spec.modelRef.version or set defaultVersion",
 			kind, modelName),
 	}
@@ -391,7 +391,7 @@ func (r *Resolver) validatePoolAndAccess(
 	obj *unstructured.Unstructured,
 	mount inferpack.ModelMountSpec,
 	kind, poolRef, expectedPoolPurpose string,
-) (*ports.ModelMountResult, error) {
+) (*spi.ModelMountResult, error) {
 	var cachedNS *corev1.Namespace
 	loadNS := func() (*corev1.Namespace, bool, error) {
 		if cachedNS != nil {
@@ -415,10 +415,10 @@ func (r *Resolver) validatePoolAndAccess(
 			return denied, checkErr
 		}
 	case apierrors.IsNotFound(err):
-		return &ports.ModelMountResult{
+		return &spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ClusterModelPool %q referenced by %s %q does not exist",
 				poolRef, kind, obj.GetName()),
 		}, nil
@@ -437,12 +437,12 @@ func checkPoolUsable(
 	svcNS, kind, modelName, expectedPurpose string,
 	mount inferpack.ModelMountSpec,
 	loadNS func() (*corev1.Namespace, bool, error),
-) (*ports.ModelMountResult, error) {
+) (*spi.ModelMountResult, error) {
 	if !pool.GetDeletionTimestamp().IsZero() {
-		return &ports.ModelMountResult{
+		return &spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   false,
-			Reason:  ports.ReasonModelSourceUnavailable,
+			Reason:  spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ClusterModelPool %q is being deleted", pool.GetName()),
 		}, nil
 	}
@@ -452,10 +452,10 @@ func checkPoolUsable(
 		purpose = poolPurposePublic
 	}
 	if purpose != expectedPurpose {
-		return &ports.ModelMountResult{
+		return &spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ClusterModelPool %q has purpose %q, expected %q for %s %q",
 				pool.GetName(), purpose, expectedPurpose, kind, modelName),
 		}, nil
@@ -469,10 +469,10 @@ func checkPoolUsable(
 		return nil, err
 	}
 	if !matched {
-		return &ports.ModelMountResult{
+		return &spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ClusterModelPool %q is not projected into namespace %q (namespace does not match namespaceSelector)",
 				pool.GetName(), svcNS),
 		}, nil
@@ -485,7 +485,7 @@ func checkClusterModelAccessPolicy(
 	svc *v1.InferenceService,
 	mount inferpack.ModelMountSpec,
 	loadNS func() (*corev1.Namespace, bool, error),
-) (*ports.ModelMountResult, error) {
+) (*spi.ModelMountResult, error) {
 	apMap, found, _ := unstructured.NestedMap(cm.Object, "spec", "accessPolicy")
 	if !found || len(apMap) == 0 {
 		return nil, nil
@@ -496,10 +496,10 @@ func checkClusterModelAccessPolicy(
 			return nil, err
 		}
 		if !matched {
-			return &ports.ModelMountResult{
+			return &spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonModelSourceUnavailable,
+				Reason: spi.ReasonModelSourceUnavailable,
 				Message: fmt.Sprintf("ClusterModel %q accessPolicy forbids mounting in namespace %q",
 					cm.GetName(), svc.Namespace),
 			}, nil
@@ -507,10 +507,10 @@ func checkClusterModelAccessPolicy(
 	}
 	if reqLic, _, _ := unstructured.NestedBool(apMap, "requireLicenseAcceptance"); reqLic {
 		if !isLicenseAccepted(svc.Annotations, cm.GetName()) {
-			return &ports.ModelMountResult{
+			return &spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonModelSourceUnavailable,
+				Reason: spi.ReasonModelSourceUnavailable,
 				Message: fmt.Sprintf("ClusterModel %q requires license acceptance via annotation %s",
 					cm.GetName(), annotationAcceptLic),
 			}, nil
@@ -575,84 +575,84 @@ func (r *Resolver) resolveLegacyModelArtifact(
 	mount inferpack.ModelMountSpec,
 	refNS string,
 	v03Installed bool,
-) (ports.ModelMountResult, error) {
+) (spi.ModelMountResult, error) {
 	art, err := r.getModelHubObject(ctx, KindModelArtifact, refNS, svc.Spec.ModelRef.Name)
 	switch {
 	case isKindUnavailable(err):
 		if mount.PVCName != "" {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   true,
 				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration",
 			}, nil
 		}
 		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, svc.Spec.ModelRef.Name); authErr != nil {
-			return ports.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
+			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonCrossNamespaceDenied,
+				Reason: spi.ReasonCrossNamespaceDenied,
 				Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
 					refNS, svc.Spec.ModelRef.Name),
 			}, nil
 		}
 		if v03Installed {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonModelSourceUnavailable,
+				Reason: spi.ReasonModelSourceUnavailable,
 				Message: fmt.Sprintf("Model %s/%s and ClusterModel %q do not exist and spec.modelRef.pvcName is empty; "+
 					"nothing can be mounted for modelRef.name %q",
 					refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name),
 			}, nil
 		}
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ModelHub API %s/%s is not installed and spec.modelRef.pvcName is empty; "+
 				"ModelArtifact/ClusterModel %q cannot be resolved, so no model volume can be mounted",
 				APIGroup, APIVersion, svc.Spec.ModelRef.Name),
 		}, nil
 	case apierrors.IsNotFound(err):
 		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, svc.Spec.ModelRef.Name); authErr != nil {
-			return ports.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
+			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:  mount,
 				Ready:  false,
-				Reason: ports.ReasonCrossNamespaceDenied,
+				Reason: spi.ReasonCrossNamespaceDenied,
 				Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
 					refNS, svc.Spec.ModelRef.Name),
 			}, nil
 		}
 		if mount.PVCName != "" {
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   true,
 				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration",
 			}, nil
 		}
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonModelSourceUnavailable,
+			Reason: spi.ReasonModelSourceUnavailable,
 			Message: fmt.Sprintf("ModelArtifact %s/%s does not exist and spec.modelRef.pvcName is empty; "+
 				"nothing can be mounted for modelRef.name %q",
 				refNS, svc.Spec.ModelRef.Name, svc.Spec.ModelRef.Name),
 		}, nil
 	case err != nil:
-		return ports.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
+		return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 	}
 
 	if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", art, refNS, svc.Spec.ModelRef.Name); authErr != nil {
-		return ports.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
+		return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 	} else if denied {
-		return ports.ModelMountResult{
+		return spi.ModelMountResult{
 			Mount:  mount,
 			Ready:  false,
-			Reason: ports.ReasonCrossNamespaceDenied,
+			Reason: spi.ReasonCrossNamespaceDenied,
 			Message: fmt.Sprintf("Cross-namespace ModelRef %s/%s is not authorized by target policy",
 				refNS, svc.Spec.ModelRef.Name),
 		}, nil
@@ -682,20 +682,20 @@ func (r *Resolver) resolveLegacyModelArtifact(
 			if phase == phaseReady && claimName != "" {
 				mount.PVCName = claimName
 				mount.SubPath = subPath
-				return ports.ModelMountResult{
+				return spi.ModelMountResult{
 					Mount:   mount,
 					Ready:   true,
 					Message: "Bound ready ModelCache " + c.GetName(),
 				}, nil
 			}
-			return ports.ModelMountResult{
+			return spi.ModelMountResult{
 				Mount:   mount,
 				Ready:   false,
 				Message: "Waiting for ModelCache " + c.GetName() + " to become Ready",
 			}, nil
 		}
 	}
-	return ports.ModelMountResult{Mount: mount, Ready: true, Message: "ModelArtifact resolved"}, nil
+	return spi.ModelMountResult{Mount: mount, Ready: true, Message: "ModelArtifact resolved"}, nil
 }
 
 func (r *Resolver) checkCrossNS(

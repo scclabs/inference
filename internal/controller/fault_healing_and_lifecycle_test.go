@@ -340,6 +340,100 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T) {
+	s := newFeaturesScheme(t)
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	now := t0
+	idleSec := int64(600)
+	readySince := metav1.NewTime(t0)
+
+	svc := &v1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default", UID: "uid-idle", Generation: 1},
+		Spec: v1.InferenceServiceSpec{
+			DesiredState:    v1.DesiredStateRunning,
+			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
+			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: &idleSec},
+		},
+		Status: v1.InferenceServiceStatus{
+			Phase:      v1.ServicePhaseReady,
+			ReadySince: &readySince,
+		},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default"},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(svc, dep).
+		WithStatusSubresource(svc, dep).
+		Build()
+	r := &InferenceServiceReconciler{
+		Client:                    cl,
+		APIReader:                 cl,
+		Scheme:                    s,
+		DisableModelHubAdapter:    true,
+		DisableWorkspaceAdapter:   true,
+		DisableGatewayIntegration: true,
+		DisableKEDAIntegration:    true,
+		DisableGangIntegration:    true,
+		Now:                       func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "idle-svc"}}
+
+	// Reconcile at t+310s (past old 5-minute bogus refresh threshold): LastActiveTime MUST remain nil.
+	now = t0.Add(310 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+310s: %v", err)
+	}
+	var got v1.InferenceService
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ServicePhaseReady {
+		t.Fatalf("phase at t+310s = %q, want Ready", got.Status.Phase)
+	}
+	if got.Status.LastActiveTime != nil {
+		t.Fatalf("LastActiveTime must NOT be auto-refreshed on unrelated reconcile, got %v", got.Status.LastActiveTime)
+	}
+
+	// External heartbeat annotation at t+450s extends the idle deadline to t+1050s.
+	heartbeat := t0.Add(450 * time.Second)
+	got.Annotations = map[string]string{v1.AnnotationLastActiveAt: heartbeat.Format(time.RFC3339)}
+	if err := cl.Update(context.Background(), &got); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(610 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+610s after heartbeat: %v", err)
+	}
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ServicePhaseReady {
+		t.Fatalf("phase at t+610s after heartbeat = %q, want Ready", got.Status.Phase)
+	}
+	if got.Status.LastActiveTime == nil || !got.Status.LastActiveTime.Time.Equal(heartbeat) {
+		t.Fatalf("LastActiveTime = %v, want %v", got.Status.LastActiveTime, heartbeat)
+	}
+
+	// At t+1050s (600s after heartbeat), service stops cleanly with AutoStoppedByIdle.
+	now = t0.Add(1050 * time.Second)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile at t+1050s: %v", err)
+	}
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ServicePhaseStopped {
+		t.Fatalf("phase at t+1050s = %q, want Stopped", got.Status.Phase)
+	}
+	if cond := meta.FindStatusCondition(got.Status.Conditions, condLifecycleAutoStopped); cond == nil ||
+		cond.Status != metav1.ConditionTrue || cond.Reason != inferpack.ReasonAutoStoppedByIdle {
+		t.Fatalf("expected LifecycleAutoStopped=True/AutoStoppedByIdle, got %+v", cond)
+	}
+}
+
 func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	s := newFeaturesScheme(t)
 	s.AddKnownTypeWithName(inferpack.VolcanoPodGroupGVK, &unstructured.Unstructured{})
