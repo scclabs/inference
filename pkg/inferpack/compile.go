@@ -205,10 +205,10 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	} else if in.EnableKEDA {
 		if topo == v1.TopologyDisaggregated {
 			plan.ScaledObjects = append(plan.ScaledObjects,
-				RenderDisaggregatedScaledObjects(svc, in.DefaultPrometheusAddress, in.Now)...)
+				RenderDisaggregatedScaledObjectsWithRegistry(svc, in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles)...)
 		}
-		if so := RenderScaledObject(
-			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, in.DefaultPrometheusAddress, in.Now,
+		if so := RenderScaledObjectWithRegistry(
+			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles,
 		); so != nil {
 			plan.ScaledObjects = append(plan.ScaledObjects, so)
 		}

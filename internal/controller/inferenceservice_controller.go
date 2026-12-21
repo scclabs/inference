@@ -87,6 +87,7 @@ type InferenceServiceReconciler struct {
 	ModelResolver               spi.ModelSourceResolver
 	FlavorResolver              spi.FlavorResolver
 	ActivityProbe               spi.ActivityProbe
+	EngineProfiles              *inferpack.EngineProfileRegistry
 	SecurityPolicy              inferpack.SecurityPolicy
 	PropagateLabelPrefixes      []string
 	PropagateAnnotationPrefixes []string
@@ -377,7 +378,7 @@ func (r *InferenceServiceReconciler) effectiveModelResolver() spi.ModelSourceRes
 }
 
 func (r *InferenceServiceReconciler) validateServicePolicy(ctx context.Context, svc *v1.InferenceService) error {
-	if err := inferpack.ValidateInferenceServiceWithPolicy(svc, r.SecurityPolicy); err != nil {
+	if err := inferpack.ValidateInferenceServiceWithOptions(svc, r.SecurityPolicy, r.EngineProfiles); err != nil {
 		return err
 	}
 	if r.SecurityPolicy.RequireSecretMountLabel {
@@ -460,6 +461,7 @@ func (r *InferenceServiceReconciler) buildRenderOptions(gangProvider string) inf
 		TenantLabelKey:              r.TenantLabelKey,
 		SpotTolerationKey:           r.SpotTolerationKey,
 		DefaultRDMAMode:             r.DefaultRDMAMode,
+		EngineProfiles:              r.EngineProfiles,
 	}
 }
 

@@ -61,7 +61,16 @@ type SecurityPolicy struct {
 // SecurityPolicy checks. Both the ValidatingWebhook and InferenceServiceReconciler call
 // this function so policy enforcement cannot be bypassed when webhooks are disabled.
 func ValidateInferenceServiceWithPolicy(svc *v1.InferenceService, policy SecurityPolicy) error {
+	return ValidateInferenceServiceWithOptions(svc, policy, nil)
+}
+
+// ValidateInferenceServiceWithOptions validates structural, SecurityPolicy, and EngineProfile
+// capability constraints consistently across webhooks and reconcilers.
+func ValidateInferenceServiceWithOptions(svc *v1.InferenceService, policy SecurityPolicy, reg *EngineProfileRegistry) error {
 	if err := ValidateInferenceService(svc); err != nil {
+		return err
+	}
+	if err := ValidateEngineProfileCapabilities(svc, reg); err != nil {
 		return err
 	}
 	if err := validateSecurityImages(svc, policy); err != nil {
@@ -180,10 +189,16 @@ func validateSecurityHostNetwork(svc *v1.InferenceService, policy SecurityPolicy
 		return nil
 	}
 	checkRes := func(path string, res v1.WorkerResources) error {
-		if strings.EqualFold(strings.TrimSpace(res.RDMAMode), v1.RDMAModeHostNetwork) {
+		mode := strings.TrimSpace(res.RDMAMode)
+		field := ".rdmaMode"
+		if res.NetworkDevice != nil && strings.TrimSpace(res.NetworkDevice.Mode) != "" {
+			mode = strings.TrimSpace(res.NetworkDevice.Mode)
+			field = ".networkDevice.mode"
+		}
+		if strings.EqualFold(mode, v1.RDMAModeHostNetwork) {
 			return fmt.Errorf(
-				"%s.rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped instanceTypeRef",
-				path, v1.RDMAModeHostNetwork)
+				"%s%s=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
+				path, field, v1.RDMAModeHostNetwork)
 		}
 		return nil
 	}

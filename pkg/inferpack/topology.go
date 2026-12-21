@@ -107,18 +107,105 @@ type RenderOptions struct {
 	// DefaultRDMAMode selects the RDMA mode used when WorkerResources.RDMAMode is empty.
 	// Defaults to IB (secure by default: requests rdma/hca without enabling hostNetwork).
 	DefaultRDMAMode string
+	// EngineProfiles optionally overrides the built-in EngineProfileRegistry so custom
+	// inference engines (e.g. trtllm, llamacpp, mindie) can be rendered declaratively.
+	EngineProfiles *EngineProfileRegistry
 }
 
-type multiNodeRole string
-
 const (
-	multiNodeLeader multiNodeRole = v1.LabelLWSNodeLeader
-	multiNodeWorker multiNodeRole = v1.LabelLWSNodeWorker
-
 	rayPort               = "6379"
 	rayExecutorBackendArg = "--distributed-executor-backend=ray"
 	rayWorkerScript       = "ray start --address=$(LWS_LEADER_ADDRESS):" + rayPort + " --block"
 )
+
+// ResolvedAccelerator holds normalized vendor-neutral accelerator requirements.
+type ResolvedAccelerator struct {
+	ResourceName              corev1.ResourceName
+	Count                     int32
+	ProductLabelKey           string
+	ProductLabelValue         string
+	ResourceClaimTemplateName string
+}
+
+// ResolveAccelerator normalizes WorkerResources into a generic accelerator descriptor,
+// preferring spec.accelerator over legacy gpus/gpuModel fields.
+func ResolveAccelerator(res v1.WorkerResources) ResolvedAccelerator {
+	if acc := res.Accelerator; acc != nil {
+		resName := strings.TrimSpace(acc.ResourceName)
+		if resName == "" {
+			resName = string(gpuResourceKey)
+		}
+		return ResolvedAccelerator{
+			ResourceName:              corev1.ResourceName(resName),
+			Count:                     max(acc.Count, 0),
+			ProductLabelKey:           strings.TrimSpace(acc.ProductLabelKey),
+			ProductLabelValue:         strings.TrimSpace(acc.ProductLabelValue),
+			ResourceClaimTemplateName: strings.TrimSpace(acc.ResourceClaimTemplateName),
+		}
+	}
+	return ResolvedAccelerator{
+		ResourceName: gpuResourceKey,
+		Count:        max(res.GPUs, 0),
+	}
+}
+
+// ResolvedNetworkDevice holds normalized vendor-neutral high-speed fabric requirements.
+type ResolvedNetworkDevice struct {
+	Enabled      bool
+	ResourceName corev1.ResourceName
+	Count        int32
+	Mode         string
+	Annotations  map[string]string
+	EnvOverrides map[string]string
+}
+
+// ResolveNetworkDevice normalizes WorkerResources into a generic high-speed fabric
+// descriptor, preferring spec.networkDevice over legacy rdma* fields.
+func ResolveNetworkDevice(res v1.WorkerResources, forceFabric bool, defaultMode string) ResolvedNetworkDevice {
+	resolveMode := func(raw string) string {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			m = strings.TrimSpace(defaultMode)
+		}
+		if m == "" {
+			m = v1.RDMAModeIB
+		}
+		return m
+	}
+	if nd := res.NetworkDevice; nd != nil {
+		resName := strings.TrimSpace(nd.ResourceName)
+		if resName == "" {
+			resName = string(rdmaResourceKey)
+		}
+		accCount := ResolveAccelerator(res).Count
+		enabled := nd.Count > 0 || (forceFabric && accCount >= 8)
+		count := nd.Count
+		if enabled && count == 0 {
+			count = 1
+		}
+		return ResolvedNetworkDevice{
+			Enabled:      enabled,
+			ResourceName: corev1.ResourceName(resName),
+			Count:        count,
+			Mode:         resolveMode(nd.Mode),
+			Annotations:  nd.Annotations,
+			EnvOverrides: nd.EnvOverrides,
+		}
+	}
+	accCount := ResolveAccelerator(res).Count
+	enabled := res.RDMAHCA > 0 || (forceFabric && accCount >= 8)
+	count := res.RDMAHCA
+	if enabled && count == 0 {
+		count = 1
+	}
+	return ResolvedNetworkDevice{
+		Enabled:      enabled,
+		ResourceName: rdmaResourceKey,
+		Count:        count,
+		Mode:         resolveMode(res.RDMAMode),
+		Annotations:  res.RDMAAnnotations,
+	}
+}
 
 // EffectiveServingPort returns spec.engine.servingPort when configured, else DefaultServingPort (8000).
 func EffectiveServingPort(svc *v1.InferenceService) int32 {
@@ -166,8 +253,8 @@ func EffectiveTopology(spec v1.InferTopologySpec) v1.TopologyMode {
 	}
 	tp := max(spec.TensorParallelSize, 1)
 	pp := max(spec.PipelineParallelSize, 1)
-	gpusPerWorker := max(spec.ResourcesPerWorker.GPUs, 1)
-	if tp*pp > gpusPerWorker {
+	accPerWorker := max(ResolveAccelerator(spec.ResourcesPerWorker).Count, 1)
+	if tp*pp > accPerWorker {
 		return v1.TopologyMultiNode
 	}
 	return v1.TopologySingleNode
@@ -672,71 +759,56 @@ func validateContainerMountPath(mountPath string) error {
 
 // EngineArgs renders the container CLI arguments for the selected inference engine.
 func EngineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32) []string {
-	return engineArgs(svc, modelPath, tp, pp, "")
+	return engineArgsWithRegistry(svc, modelPath, tp, pp, "", nil)
 }
 
-func engineArgs(svc *v1.InferenceService, modelPath string, tp, pp int32, mn multiNodeRole) []string {
+func engineArgsWithRegistry(
+	svc *v1.InferenceService,
+	modelPath string,
+	tp, pp int32,
+	mn MultiNodeRole,
+	reg *EngineProfileRegistry,
+) []string {
 	if modelPath == "" {
 		modelPath = DefaultModelMountPath
 	}
 	tp = max(tp, 1)
 	pp = max(pp, 1)
-	engineType := effectiveEngineType(svc)
 	port := EffectiveServingPort(svc)
+	profile, ok := resolveEngineProfile(svc, reg)
 
-	if engineType == v1.EngineCustom {
+	if ok && profile.Custom {
 		out := make([]string, 0, len(svc.Spec.Engine.Args)+len(svc.Spec.Engine.ExtraArgs))
 		out = append(out, svc.Spec.Engine.Args...)
 		out = append(out, svc.Spec.Engine.ExtraArgs...)
 		return out
 	}
-	if len(svc.Spec.Engine.Args) > 0 && (engineType != v1.EngineVLLM || mn == "") {
+	if len(svc.Spec.Engine.Args) > 0 && (mn == "" || !ok || profile.BuildMultiNodeSpec == nil) {
 		out := make([]string, 0, len(svc.Spec.Engine.Args)+len(svc.Spec.Engine.ExtraArgs))
 		out = append(out, svc.Spec.Engine.Args...)
 		out = append(out, svc.Spec.Engine.ExtraArgs...)
 		return out
 	}
-	if engineType == v1.EngineVLLM && mn == multiNodeWorker {
-		return nil
+	if !ok {
+		out := make([]string, 0, len(svc.Spec.Engine.Args)+len(svc.Spec.Engine.ExtraArgs))
+		out = append(out, svc.Spec.Engine.Args...)
+		out = append(out, svc.Spec.Engine.ExtraArgs...)
+		return out
 	}
 
 	var args []string
-	switch engineType {
-	case v1.EngineSGLang:
-		args = append(args, "--model-path="+modelPath, "--port="+strconv.Itoa(int(port)),
-			"--tp="+strconv.Itoa(int(tp)), "--pp="+strconv.Itoa(int(pp)))
-		if mn != "" {
-			args = append(args,
-				"--dist-init-addr=$(LWS_LEADER_ADDRESS):"+strconv.Itoa(int(sglangDistPort)),
-				"--nnodes=$(LWS_GROUP_SIZE)",
-				"--node-rank=$(LWS_WORKER_INDEX)",
-			)
-		}
-	case v1.EngineTriton:
-		args = append(args, "--model-repository="+modelPath, "--http-port="+strconv.Itoa(int(port)))
-	default:
-		args = append(args, "--model="+modelPath, "--served-model-name="+svc.Name,
-			"--port="+strconv.Itoa(int(port)),
-			"--tensor-parallel-size="+strconv.Itoa(int(tp)),
-			"--pipeline-parallel-size="+strconv.Itoa(int(pp)))
-		if svc.Spec.Topology.ExpertParallel {
-			args = append(args, "--enable-expert-parallel")
-		}
-		if svc.Spec.Engine.MaxModelLen > 0 {
-			args = append(args, "--max-model-len="+strconv.Itoa(int(svc.Spec.Engine.MaxModelLen)))
-		}
-		if svc.Spec.Engine.GPUMemoryUtilization != "" {
-			args = append(args, "--gpu-memory-utilization="+svc.Spec.Engine.GPUMemoryUtilization)
-		}
-		if svc.Spec.RoutingAndCache.KVCacheRoutingMode == v1.KVCacheRoutingPreciseEvents {
-			args = append(args, `--kv-events-config={"enable_kv_cache_events":true}`)
-		}
-		if svc.Spec.RoutingAndCache.CPUOffloadGiB > 0 {
-			args = append(args, "--cpu-offload-gb="+strconv.Itoa(int(svc.Spec.RoutingAndCache.CPUOffloadGiB)))
-		}
-		if mn == multiNodeLeader {
-			args = append(args, rayExecutorBackendArg)
-		}
+	if profile.BuildArgs != nil {
+		args = profile.BuildArgs(EngineRenderContext{
+			Service:     svc,
+			ModelPath:   modelPath,
+			ServingPort: port,
+			TP:          tp,
+			PP:          pp,
+			Role:        mn,
+		})
+	}
+	if len(args) == 0 && mn == MultiNodeRoleWorker && profile.BuildMultiNodeSpec != nil {
+		return nil
 	}
 	return append(args, svc.Spec.Engine.ExtraArgs...)
 }
@@ -786,20 +858,39 @@ func shellQuote(arg string) string {
 	return arg
 }
 
-func applyMultiNodeCommand(svc *v1.InferenceService, mn multiNodeRole, container *corev1.Container) error {
-	if mn == "" || effectiveEngineType(svc) != v1.EngineVLLM {
+func applyMultiNodeCommand(
+	svc *v1.InferenceService,
+	mn MultiNodeRole,
+	modelPath string,
+	tp, pp int32,
+	reg *EngineProfileRegistry,
+	container *corev1.Container,
+) error {
+	profile, ok := resolveEngineProfile(svc, reg)
+	if !ok {
 		return nil
 	}
-	container.Command = []string{"/bin/sh", "-c"}
-	if mn == multiNodeWorker {
-		container.Args = []string{rayWorkerScript}
+	if mn == "" || profile.BuildMultiNodeSpec == nil {
+		if len(container.Command) == 0 && len(profile.DefaultCommand) > 0 {
+			container.Command = slices.Clone(profile.DefaultCommand)
+		}
 		return nil
 	}
-	script, err := rayLeaderScript(container.Args)
+	cmd, args, err := profile.BuildMultiNodeSpec(EngineRenderContext{
+		Service:     svc,
+		ModelPath:   modelPath,
+		ServingPort: EffectiveServingPort(svc),
+		TP:          tp,
+		PP:          pp,
+		Role:        mn,
+	}, container.Args)
 	if err != nil {
 		return err
 	}
-	container.Args = []string{script}
+	if len(cmd) > 0 {
+		container.Command = cmd
+	}
+	container.Args = args
 	return nil
 }
 
@@ -908,7 +999,7 @@ func renderPDRouterDeployment(svc *v1.InferenceService, opts RenderOptions) *app
 		res = *routerCfg.Resources.DeepCopy()
 	}
 
-	readiness, startup, liveness := engineHTTPProbes(svc)
+	readiness, startup, liveness := engineHTTPProbesWithRegistry(svc, opts.EngineProfiles)
 	container := corev1.Container{
 		Name:           "pd-router",
 		Image:          img,
@@ -1037,7 +1128,7 @@ func RenderLeaderWorkerSet(
 
 	res := svc.Spec.Topology.ResourcesPerWorker
 	rev := RevisionHash(svc)
-	leaderTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeLeader, rev, opts)
+	leaderTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, MultiNodeRoleLeader, rev, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1045,7 +1136,7 @@ func RenderLeaderWorkerSet(
 	if err != nil {
 		return nil, fmt.Errorf("convert LeaderWorkerSet leader template: %w", err)
 	}
-	workerTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, multiNodeWorker, rev, opts)
+	workerTmpl, err := buildWorkerPodTemplate(svc, roleServing, tp, pp, res, mount, true, MultiNodeRoleWorker, rev, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1094,7 +1185,7 @@ func BuildWorkerPodTemplate(
 	res v1.WorkerResources,
 	mount ModelMountSpec,
 	forceRDMA bool,
-	mn multiNodeRole,
+	mn MultiNodeRole,
 ) corev1.PodTemplateSpec {
 	tmpl, _ := buildWorkerPodTemplate(svc, role, tp, pp, res, mount, forceRDMA, mn, RevisionHash(svc), RenderOptions{})
 	return tmpl
@@ -1107,7 +1198,7 @@ func buildWorkerPodTemplate(
 	res v1.WorkerResources,
 	mount ModelMountSpec,
 	forceRDMA bool,
-	mn multiNodeRole,
+	mn MultiNodeRole,
 	rev string,
 	opts RenderOptions,
 ) (corev1.PodTemplateSpec, error) {
@@ -1121,7 +1212,7 @@ func buildWorkerPodTemplate(
 	case roleDecode:
 		labels[v1.LabelPDRole] = v1.LabelPDRoleDecode
 	}
-	if servesUserTraffic(svc, role) && mn != multiNodeWorker {
+	if servesUserTraffic(svc, role) && mn != MultiNodeRoleWorker {
 		labels[v1.LabelServing] = v1.LabelServingValue
 	}
 	if isEngineWorkerRole(role) {
@@ -1141,26 +1232,17 @@ func buildWorkerPodTemplate(
 		corev1.ResourceCPU:    cpuQty.DeepCopy(),
 		corev1.ResourceMemory: memQty.DeepCopy(),
 	}
-	if res.GPUs > 0 {
-		gpuQty := *resource.NewQuantity(int64(res.GPUs), resource.DecimalSI)
-		limits[gpuResourceKey] = gpuQty
-		requests[gpuResourceKey] = gpuQty.DeepCopy()
+	acc := ResolveAccelerator(res)
+	if acc.Count > 0 && acc.ResourceClaimTemplateName == "" {
+		accQty := *resource.NewQuantity(int64(acc.Count), resource.DecimalSI)
+		limits[acc.ResourceName] = accQty
+		requests[acc.ResourceName] = accQty.DeepCopy()
 	}
-	useRDMA := res.RDMAHCA > 0 || (forceRDMA && res.GPUs >= 8)
-	rdmaMode := res.RDMAMode
-	if rdmaMode == "" {
-		rdmaMode = opts.DefaultRDMAMode
-	}
-	if rdmaMode == "" {
-		// Default to IB (requests rdma/hca extended resource without escalating to hostNetwork).
-		// Cluster-scoped InstanceType flavors that explicitly declare HostNetwork still honor it.
-		rdmaMode = v1.RDMAModeIB
-	}
-	if useRDMA {
-		rdmaCount := max(res.RDMAHCA, 1)
-		rdmaQty := *resource.NewQuantity(int64(rdmaCount), resource.DecimalSI)
-		limits[rdmaResourceKey] = rdmaQty
-		requests[rdmaResourceKey] = rdmaQty.DeepCopy()
+	netDev := ResolveNetworkDevice(res, forceRDMA, opts.DefaultRDMAMode)
+	if netDev.Enabled {
+		netQty := *resource.NewQuantity(int64(netDev.Count), resource.DecimalSI)
+		limits[netDev.ResourceName] = netQty
+		requests[netDev.ResourceName] = netQty.DeepCopy()
 	}
 
 	shmBytes := int64(float64(memQty.Value()) * parseShmRatio(res.ShmRatio))
@@ -1250,17 +1332,28 @@ func buildWorkerPodTemplate(
 		ports = append(ports, corev1.ContainerPort{Name: ep.Name, ContainerPort: ep.Port, Protocol: proto})
 	}
 
-	env := buildEngineEnvWithOptions(svc, role, mountPath, servingPort, useRDMA, opts)
+	env := buildEngineEnvWithOptions(svc, role, mountPath, servingPort, netDev, opts)
 
-	readiness, startup, liveness := engineHTTPProbes(svc)
+	readiness, startup, liveness := engineHTTPProbesWithRegistry(svc, opts.EngineProfiles)
+	containerRes := corev1.ResourceRequirements{Requests: requests, Limits: limits}
+	var podResourceClaims []corev1.PodResourceClaim
+	if acc.ResourceClaimTemplateName != "" {
+		const claimName = "accelerator"
+		tplName := acc.ResourceClaimTemplateName
+		podResourceClaims = append(podResourceClaims, corev1.PodResourceClaim{
+			Name:                      claimName,
+			ResourceClaimTemplateName: &tplName,
+		})
+		containerRes.Claims = append(containerRes.Claims, corev1.ResourceClaim{Name: claimName})
+	}
 	engineContainer := corev1.Container{
 		Name:           "engine",
 		Image:          svc.Spec.Engine.Image,
 		WorkingDir:     svc.Spec.Engine.WorkingDir,
-		Args:           engineArgs(svc, mountPath, tp, pp, mn),
+		Args:           engineArgsWithRegistry(svc, mountPath, tp, pp, mn, opts.EngineProfiles),
 		Ports:          ports,
 		Env:            env,
-		Resources:      corev1.ResourceRequirements{Requests: requests, Limits: limits},
+		Resources:      containerRes,
 		VolumeMounts:   mounts,
 		ReadinessProbe: readiness,
 		StartupProbe:   startup,
@@ -1270,13 +1363,14 @@ func buildWorkerPodTemplate(
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 		},
 	}
-	if len(svc.Spec.Engine.Command) > 0 && (effectiveEngineType(svc) != v1.EngineVLLM || mn == "") {
+	profile, hasProfile := resolveEngineProfile(svc, opts.EngineProfiles)
+	if len(svc.Spec.Engine.Command) > 0 && (mn == "" || !hasProfile || profile.BuildMultiNodeSpec == nil) {
 		engineContainer.Command = slices.Clone(svc.Spec.Engine.Command)
 	}
 	if lifecycle := buildGracefulShutdownLifecycle(svc); lifecycle != nil {
 		engineContainer.Lifecycle = lifecycle
 	}
-	if err := applyMultiNodeCommand(svc, mn, &engineContainer); err != nil {
+	if err := applyMultiNodeCommand(svc, mn, mountPath, tp, pp, opts.EngineProfiles, &engineContainer); err != nil {
 		return corev1.PodTemplateSpec{}, err
 	}
 	containers := make([]corev1.Container, 0, 1+len(svc.Spec.Sidecars))
@@ -1298,16 +1392,17 @@ func buildWorkerPodTemplate(
 		InitContainers: initContainers,
 		Containers:     containers,
 		Volumes:        volumes,
+		ResourceClaims: podResourceClaims,
 	}
-	if useRDMA && rdmaMode == v1.RDMAModeHostNetwork {
+	if netDev.Enabled && netDev.Mode == v1.RDMAModeHostNetwork {
 		podSpec.HostNetwork = true
 		podSpec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
 	}
 	applySchedulingSpecWithOptions(svc, res, role, &podSpec, opts)
 
 	annotations := propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes)
-	if useRDMA && rdmaMode == v1.RDMAModeMultus {
-		annotations = mergeRDMAAnnotations(annotations, res.RDMAAnnotations)
+	if netDev.Enabled && netDev.Mode == v1.RDMAModeMultus {
+		annotations = mergeRDMAAnnotations(annotations, netDev.Annotations)
 	}
 
 	tmpl := corev1.PodTemplateSpec{
@@ -1382,13 +1477,17 @@ func buildEngineEnvWithOptions(
 	svc *v1.InferenceService,
 	role, mountPath string,
 	servingPort int32,
-	useRDMA bool,
+	netDev ResolvedNetworkDevice,
 	opts RenderOptions,
 ) []corev1.EnvVar {
+	saltEnvVar := ""
+	if profile, ok := resolveEngineProfile(svc, opts.EngineProfiles); ok {
+		saltEnvVar = profile.CacheSaltEnvVar
+	}
 	userNames := make(map[string]struct{}, len(svc.Spec.Engine.Env))
 	env := make([]corev1.EnvVar, 0, len(svc.Spec.Engine.Env)+10)
 	for _, ev := range svc.Spec.Engine.Env {
-		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && ev.Name == "VLLM_CACHE_SALT" {
+		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && saltEnvVar != "" && ev.Name == saltEnvVar {
 			continue
 		}
 		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == "INFERSVC_KV_TRANSFER_BACKEND" {
@@ -1406,11 +1505,22 @@ func buildEngineEnvWithOptions(
 		{Name: "INFERSVC_MODEL_PATH", Value: mountPath},
 		{Name: "INFERSVC_SERVING_PORT", Value: strconv.Itoa(int(servingPort))},
 	}
-	if useRDMA {
-		defaults = append(defaults,
-			corev1.EnvVar{Name: "NCCL_IB_DISABLE", Value: "0"},
-			corev1.EnvVar{Name: "NCCL_DEBUG", Value: "WARN"},
-		)
+	if netDev.Enabled {
+		if len(netDev.EnvOverrides) > 0 {
+			keys := make([]string, 0, len(netDev.EnvOverrides))
+			for k := range netDev.EnvOverrides {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				defaults = append(defaults, corev1.EnvVar{Name: k, Value: netDev.EnvOverrides[k]})
+			}
+		} else if netDev.ResourceName == rdmaResourceKey {
+			defaults = append(defaults,
+				corev1.EnvVar{Name: "NCCL_IB_DISABLE", Value: "0"},
+				corev1.EnvVar{Name: "NCCL_DEBUG", Value: "WARN"},
+			)
+		}
 	}
 	for _, d := range defaults {
 		if _, exists := userNames[d.Name]; !exists {
@@ -1418,8 +1528,8 @@ func buildEngineEnvWithOptions(
 		}
 	}
 
-	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt {
-		env = append(env, corev1.EnvVar{Name: "VLLM_CACHE_SALT", Value: TenantCacheSalt(svc, opts.TenantLabelKey)})
+	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && saltEnvVar != "" {
+		env = append(env, corev1.EnvVar{Name: saltEnvVar, Value: TenantCacheSalt(svc, opts.TenantLabelKey)})
 	}
 	if svc.Spec.Topology.KVTransferBackend != "" {
 		env = append(env, corev1.EnvVar{
@@ -1441,7 +1551,7 @@ func isEngineWorkerRole(role string) bool {
 	}
 }
 
-func sidecarMatchesRole(targetRoles []string, role string, mn multiNodeRole) bool {
+func sidecarMatchesRole(targetRoles []string, role string, mn MultiNodeRole) bool {
 	if len(targetRoles) == 0 {
 		return true
 	}

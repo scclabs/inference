@@ -83,6 +83,7 @@ func (d *InferenceServiceDefaulter) Default(_ context.Context, svc *v1.Inference
 type InferenceServiceValidator struct {
 	Reader         client.Reader
 	SecurityPolicy inferpack.SecurityPolicy
+	EngineProfiles *inferpack.EngineProfileRegistry
 }
 
 var _ admission.Validator[*v1.InferenceService] = &InferenceServiceValidator{}
@@ -101,7 +102,7 @@ func (v *InferenceServiceValidator) ValidateDelete(_ context.Context, _ *v1.Infe
 
 func (v *InferenceServiceValidator) validate(ctx context.Context, svc *v1.InferenceService) (admission.Warnings, error) {
 	policy := v.SecurityPolicy
-	if err := inferpack.ValidateInferenceServiceWithPolicy(svc, policy); err != nil {
+	if err := inferpack.ValidateInferenceServiceWithOptions(svc, policy, v.EngineProfiles); err != nil {
 		return nil, apierrors.NewInvalid(
 			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceService"},
 			svc.Name,

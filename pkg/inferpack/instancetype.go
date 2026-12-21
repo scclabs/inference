@@ -44,6 +44,10 @@ type InstanceTypeShape struct {
 	RDMAMode        string
 	RDMAAnnotations map[string]string
 
+	// Generic vendor-neutral accelerator & network device overrides (used by ClusterInferenceFlavor).
+	Accelerator   *v1.AcceleratorSpec
+	NetworkDevice *v1.NetworkDeviceSpec
+
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
 }
@@ -291,15 +295,27 @@ func ApplyInstanceTypeShape(svc *v1.InferenceService, shape InstanceTypeShape) b
 			res.Memory = shape.Memory
 			changed = true
 		}
-		if res.GPUs != shape.GPUs {
-			res.GPUs = shape.GPUs
-			changed = true
+		if shape.Accelerator != nil {
+			if !reflect.DeepEqual(res.Accelerator, shape.Accelerator) {
+				res.Accelerator = shape.Accelerator.DeepCopy()
+				changed = true
+			}
+		} else {
+			if res.GPUs != shape.GPUs {
+				res.GPUs = shape.GPUs
+				changed = true
+			}
+			if res.GPUModel != shape.GPUModel {
+				res.GPUModel = shape.GPUModel
+				changed = true
+			}
 		}
-		if res.GPUModel != shape.GPUModel {
-			res.GPUModel = shape.GPUModel
-			changed = true
-		}
-		if shape.RDMA && res.RDMAHCA == 0 {
+		if shape.NetworkDevice != nil {
+			if !reflect.DeepEqual(res.NetworkDevice, shape.NetworkDevice) {
+				res.NetworkDevice = shape.NetworkDevice.DeepCopy()
+				changed = true
+			}
+		} else if shape.RDMA && res.RDMAHCA == 0 {
 			res.RDMAHCA = max(shape.RDMAHCA, 1)
 			changed = true
 		}
@@ -393,14 +409,25 @@ func tolerationsEqual(a, b []corev1.Toleration) bool {
 	return true
 }
 
-// SchedulingSelector merges the explicit scheduling selector with the GPU
-// model implied by the worker resources. Explicit entries win on conflict.
+// SchedulingSelector merges the explicit scheduling selector with the accelerator
+// product label implied by the worker resources. Explicit entries win on conflict.
 func SchedulingSelector(svc *v1.InferenceService, res v1.WorkerResources) map[string]string {
 	var out map[string]string
 	if len(svc.Spec.Scheduling.NodeSelector) > 0 {
 		out = maps.Clone(svc.Spec.Scheduling.NodeSelector)
 	}
-	if looksLikeGPUProductLabel(res.GPUModel) {
+	if res.Accelerator != nil {
+		key := strings.TrimSpace(res.Accelerator.ProductLabelKey)
+		val := strings.TrimSpace(res.Accelerator.ProductLabelValue)
+		if key != "" && val != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			if _, explicit := out[key]; !explicit {
+				out[key] = val
+			}
+		}
+	} else if looksLikeGPUProductLabel(res.GPUModel) {
 		if out == nil {
 			out = map[string]string{}
 		}

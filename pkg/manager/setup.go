@@ -88,10 +88,11 @@ type Options struct {
 	DefaultRDMAMode               string
 	UnhealthyNodeTaints           []string
 
-	// Optional SPI overrides injected by downstream Go operators.
+	// Optional SPI and engine profile overrides injected by downstream Go operators.
 	ModelResolver  spi.ModelSourceResolver
 	FlavorResolver spi.FlavorResolver
 	ActivityProbe  spi.ActivityProbe
+	EngineProfiles *inferpack.EngineProfileRegistry
 }
 
 // RegisterControllers attaches all infersvc controllers (and optional admission webhooks)
@@ -134,6 +135,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		ModelResolver:               opts.ModelResolver,
 		FlavorResolver:              opts.FlavorResolver,
 		ActivityProbe:               activityProbe,
+		EngineProfiles:              opts.EngineProfiles,
 		SecurityPolicy:              opts.SecurityPolicy,
 		PropagateLabelPrefixes:      opts.PropagateLabelPrefixes,
 		PropagateAnnotationPrefixes: opts.PropagateAnnotationPrefixes,
@@ -171,6 +173,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 			WithValidator(&controller.InferenceServiceValidator{
 				Reader:         mgr.GetAPIReader(),
 				SecurityPolicy: opts.SecurityPolicy,
+				EngineProfiles: opts.EngineProfiles,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferenceservice webhook: %w", err)

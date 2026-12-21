@@ -169,8 +169,61 @@ const (
 	RDMAModeIB = "IB"
 )
 
-// WorkerResources declares the per-worker compute, GPU, RDMA, and /dev/shm shape.
+// AcceleratorSpec declares vendor-neutral accelerator compute resources and optional
+// Kubernetes Dynamic Resource Allocation (DRA) claim wiring.
+type AcceleratorSpec struct {
+	// ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+	// or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+	// +kubebuilder:default="nvidia.com/gpu"
+	// +optional
+	ResourceName string `json:"resourceName,omitempty"`
+	// Count sets the number of accelerators requested per worker Pod.
+	// +kubebuilder:validation:Minimum=0
+	Count int32 `json:"count"`
+	// ProductLabelKey explicitly names the node product selector label key
+	// (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+	// inferred when omitted.
+	// +optional
+	ProductLabelKey string `json:"productLabelKey,omitempty"`
+	// ProductLabelValue sets the node product selector label value paired with ProductLabelKey.
+	// +optional
+	ProductLabelValue string `json:"productLabelValue,omitempty"`
+	// ResourceClaimTemplateName wires a Kubernetes DRA ResourceClaimTemplate onto worker Pods.
+	// +optional
+	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
+}
+
+// NetworkDeviceSpec declares vendor-neutral high-speed fabric resources (IB, RoCE, EFA, etc.).
+type NetworkDeviceSpec struct {
+	// ResourceName selects the extended network device resource (default "rdma/hca",
+	// or e.g. "vpc.amazonaws.com/efa").
+	// +kubebuilder:default="rdma/hca"
+	// +optional
+	ResourceName string `json:"resourceName,omitempty"`
+	// Count sets the number of fabric devices requested per worker Pod.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Count int32 `json:"count,omitempty"`
+	// Mode selects how the fabric attaches to worker Pods: IB (secure default), Multus, or HostNetwork.
+	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+	// +optional
+	Mode string `json:"mode,omitempty"`
+	// Annotations carries Multus CNI Pod annotations when Mode is Multus.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+	// EnvOverrides injects fabric-specific environment variables (replacing default NCCL_* hints).
+	// +optional
+	EnvOverrides map[string]string `json:"envOverrides,omitempty"`
+}
+
+// WorkerResources declares the per-worker compute, accelerator, high-speed fabric, and /dev/shm shape.
 type WorkerResources struct {
+	// Accelerator configures vendor-neutral accelerator resources (takes precedence over legacy GPUs/GPUModel).
+	// +optional
+	Accelerator *AcceleratorSpec `json:"accelerator,omitempty"`
+	// NetworkDevice configures vendor-neutral high-speed fabric devices (takes precedence over legacy RDMA fields).
+	// +optional
+	NetworkDevice *NetworkDeviceSpec `json:"networkDevice,omitempty"`
 	// +optional
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0

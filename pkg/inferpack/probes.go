@@ -70,12 +70,20 @@ func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
 
 // engineHTTPProbes returns the readiness, startup, and liveness probes for an engine container.
 func engineHTTPProbes(svc *v1.InferenceService) (readiness, startup, liveness *corev1.Probe) {
+	return engineHTTPProbesWithRegistry(svc, nil)
+}
+
+func engineHTTPProbesWithRegistry(svc *v1.InferenceService, reg *EngineProfileRegistry) (readiness, startup, liveness *corev1.Probe) {
 	port := EffectiveServingPort(svc)
 	defaultReadyPath := engineHealthPath
 	defaultLivePath := engineHealthPath
-	if svc.Spec.Engine.Type == v1.EngineTriton {
-		defaultReadyPath = tritonReadyPath
-		defaultLivePath = tritonLivePath
+	if profile, ok := resolveEngineProfile(svc, reg); ok {
+		if profile.DefaultReadinessPath != "" {
+			defaultReadyPath = profile.DefaultReadinessPath
+		}
+		if profile.DefaultLivenessPath != "" {
+			defaultLivePath = profile.DefaultLivenessPath
+		}
 	}
 
 	var overrides *v1.InferProbesSpec

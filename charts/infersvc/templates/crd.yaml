@@ -538,11 +538,9 @@ spec:
                     type: integer
                   type:
                     default: vllm
-                    enum:
-                    - vllm
-                    - sglang
-                    - triton
-                    - custom
+                    description: |-
+                      EngineType names an inference engine profile (e.g. "vllm", "vllm-mp", "sglang",
+                      "triton", "custom", or a custom profile registered via EngineProfileRegistry).
                     type: string
                   workingDir:
                     description: WorkingDir optionally sets the working directory
@@ -5356,8 +5354,41 @@ spec:
                         type: integer
                       resourcesPerWorker:
                         description: WorkerResources declares the per-worker compute,
-                          GPU, RDMA, and /dev/shm shape.
+                          accelerator, high-speed fabric, and /dev/shm shape.
                         properties:
+                          accelerator:
+                            description: Accelerator configures vendor-neutral accelerator
+                              resources (takes precedence over legacy GPUs/GPUModel).
+                            properties:
+                              count:
+                                description: Count sets the number of accelerators
+                                  requested per worker Pod.
+                                format: int32
+                                minimum: 0
+                                type: integer
+                              productLabelKey:
+                                description: |-
+                                  ProductLabelKey explicitly names the node product selector label key
+                                  (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+                                  inferred when omitted.
+                                type: string
+                              productLabelValue:
+                                description: ProductLabelValue sets the node product
+                                  selector label value paired with ProductLabelKey.
+                                type: string
+                              resourceClaimTemplateName:
+                                description: ResourceClaimTemplateName wires a Kubernetes
+                                  DRA ResourceClaimTemplate onto worker Pods.
+                                type: string
+                              resourceName:
+                                default: nvidia.com/gpu
+                                description: |-
+                                  ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+                                  or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+                                type: string
+                            required:
+                            - count
+                            type: object
                           cpu:
                             default: "8"
                             type: string
@@ -5371,6 +5402,45 @@ spec:
                           memory:
                             default: 32Gi
                             type: string
+                          networkDevice:
+                            description: NetworkDevice configures vendor-neutral high-speed
+                              fabric devices (takes precedence over legacy RDMA fields).
+                            properties:
+                              annotations:
+                                additionalProperties:
+                                  type: string
+                                description: Annotations carries Multus CNI Pod annotations
+                                  when Mode is Multus.
+                                type: object
+                              count:
+                                description: Count sets the number of fabric devices
+                                  requested per worker Pod.
+                                format: int32
+                                minimum: 0
+                                type: integer
+                              envOverrides:
+                                additionalProperties:
+                                  type: string
+                                description: EnvOverrides injects fabric-specific
+                                  environment variables (replacing default NCCL_*
+                                  hints).
+                                type: object
+                              mode:
+                                description: 'Mode selects how the fabric attaches
+                                  to worker Pods: IB (secure default), Multus, or
+                                  HostNetwork.'
+                                enum:
+                                - HostNetwork
+                                - Multus
+                                - IB
+                                type: string
+                              resourceName:
+                                default: rdma/hca
+                                description: |-
+                                  ResourceName selects the extended network device resource (default "rdma/hca",
+                                  or e.g. "vpc.amazonaws.com/efa").
+                                type: string
+                            type: object
                           rdmaAnnotations:
                             additionalProperties:
                               type: string
@@ -5603,8 +5673,41 @@ spec:
                         type: integer
                       resourcesPerWorker:
                         description: WorkerResources declares the per-worker compute,
-                          GPU, RDMA, and /dev/shm shape.
+                          accelerator, high-speed fabric, and /dev/shm shape.
                         properties:
+                          accelerator:
+                            description: Accelerator configures vendor-neutral accelerator
+                              resources (takes precedence over legacy GPUs/GPUModel).
+                            properties:
+                              count:
+                                description: Count sets the number of accelerators
+                                  requested per worker Pod.
+                                format: int32
+                                minimum: 0
+                                type: integer
+                              productLabelKey:
+                                description: |-
+                                  ProductLabelKey explicitly names the node product selector label key
+                                  (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+                                  inferred when omitted.
+                                type: string
+                              productLabelValue:
+                                description: ProductLabelValue sets the node product
+                                  selector label value paired with ProductLabelKey.
+                                type: string
+                              resourceClaimTemplateName:
+                                description: ResourceClaimTemplateName wires a Kubernetes
+                                  DRA ResourceClaimTemplate onto worker Pods.
+                                type: string
+                              resourceName:
+                                default: nvidia.com/gpu
+                                description: |-
+                                  ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+                                  or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+                                type: string
+                            required:
+                            - count
+                            type: object
                           cpu:
                             default: "8"
                             type: string
@@ -5618,6 +5721,45 @@ spec:
                           memory:
                             default: 32Gi
                             type: string
+                          networkDevice:
+                            description: NetworkDevice configures vendor-neutral high-speed
+                              fabric devices (takes precedence over legacy RDMA fields).
+                            properties:
+                              annotations:
+                                additionalProperties:
+                                  type: string
+                                description: Annotations carries Multus CNI Pod annotations
+                                  when Mode is Multus.
+                                type: object
+                              count:
+                                description: Count sets the number of fabric devices
+                                  requested per worker Pod.
+                                format: int32
+                                minimum: 0
+                                type: integer
+                              envOverrides:
+                                additionalProperties:
+                                  type: string
+                                description: EnvOverrides injects fabric-specific
+                                  environment variables (replacing default NCCL_*
+                                  hints).
+                                type: object
+                              mode:
+                                description: 'Mode selects how the fabric attaches
+                                  to worker Pods: IB (secure default), Multus, or
+                                  HostNetwork.'
+                                enum:
+                                - HostNetwork
+                                - Multus
+                                - IB
+                                type: string
+                              resourceName:
+                                default: rdma/hca
+                                description: |-
+                                  ResourceName selects the extended network device resource (default "rdma/hca",
+                                  or e.g. "vpc.amazonaws.com/efa").
+                                type: string
+                            type: object
                           rdmaAnnotations:
                             additionalProperties:
                               type: string
@@ -5657,8 +5799,41 @@ spec:
                     type: integer
                   resourcesPerWorker:
                     description: WorkerResources declares the per-worker compute,
-                      GPU, RDMA, and /dev/shm shape.
+                      accelerator, high-speed fabric, and /dev/shm shape.
                     properties:
+                      accelerator:
+                        description: Accelerator configures vendor-neutral accelerator
+                          resources (takes precedence over legacy GPUs/GPUModel).
+                        properties:
+                          count:
+                            description: Count sets the number of accelerators requested
+                              per worker Pod.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          productLabelKey:
+                            description: |-
+                              ProductLabelKey explicitly names the node product selector label key
+                              (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
+                              inferred when omitted.
+                            type: string
+                          productLabelValue:
+                            description: ProductLabelValue sets the node product selector
+                              label value paired with ProductLabelKey.
+                            type: string
+                          resourceClaimTemplateName:
+                            description: ResourceClaimTemplateName wires a Kubernetes
+                              DRA ResourceClaimTemplate onto worker Pods.
+                            type: string
+                          resourceName:
+                            default: nvidia.com/gpu
+                            description: |-
+                              ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
+                              or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
+                            type: string
+                        required:
+                        - count
+                        type: object
                       cpu:
                         default: "8"
                         type: string
@@ -5672,6 +5847,43 @@ spec:
                       memory:
                         default: 32Gi
                         type: string
+                      networkDevice:
+                        description: NetworkDevice configures vendor-neutral high-speed
+                          fabric devices (takes precedence over legacy RDMA fields).
+                        properties:
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            description: Annotations carries Multus CNI Pod annotations
+                              when Mode is Multus.
+                            type: object
+                          count:
+                            description: Count sets the number of fabric devices requested
+                              per worker Pod.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          envOverrides:
+                            additionalProperties:
+                              type: string
+                            description: EnvOverrides injects fabric-specific environment
+                              variables (replacing default NCCL_* hints).
+                            type: object
+                          mode:
+                            description: 'Mode selects how the fabric attaches to
+                              worker Pods: IB (secure default), Multus, or HostNetwork.'
+                            enum:
+                            - HostNetwork
+                            - Multus
+                            - IB
+                            type: string
+                          resourceName:
+                            default: rdma/hca
+                            description: |-
+                              ResourceName selects the extended network device resource (default "rdma/hca",
+                              or e.g. "vpc.amazonaws.com/efa").
+                            type: string
+                        type: object
                       rdmaAnnotations:
                         additionalProperties:
                           type: string

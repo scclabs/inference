@@ -46,11 +46,13 @@ const (
 	BillingModeSpot     BillingMode = "Spot"
 )
 
-// +kubebuilder:validation:Enum=vllm;sglang;triton;custom
+// EngineType names an inference engine profile (e.g. "vllm", "vllm-mp", "sglang",
+// "triton", "custom", or a custom profile registered via EngineProfileRegistry).
 type EngineType string
 
 const (
 	EngineVLLM   EngineType = "vllm"
+	EngineVLLMMP EngineType = "vllm-mp"
 	EngineSGLang EngineType = "sglang"
 	EngineTriton EngineType = "triton"
 	EngineCustom EngineType = "custom"
