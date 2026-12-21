@@ -26,12 +26,12 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 func TestAnnotationHeartbeatProbe(t *testing.T) {
 	probe := AnnotationHeartbeatProbe{}
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "ai"},
 	}
 
@@ -63,7 +63,7 @@ func TestPrometheusActivityProbe(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "ai"},
 	}
 

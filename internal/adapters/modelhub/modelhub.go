@@ -35,10 +35,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/builtin"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/builtin"
+	"github.com/scclabs/inference/pkg/compiler"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 const (
@@ -115,7 +115,7 @@ func (r *Resolver) getModelHubObject(
 // ResolveModel resolves spec.modelSource.externalRef via ModelHub v0.3+ Model/ClusterModel
 // (with ClusterModelPool Shadow PVC projection) or legacy ModelArtifact/ModelCache,
 // falling back to direct OCIImage/PVC/StorageURI when no externalRef is set.
-func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
+func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceDeployment) (spi.ModelMountResult, error) {
 	src := &svc.Spec.ModelSource
 	if strings.TrimSpace(src.OCIImage) != "" {
 		return (builtin.ModelSourceResolver{}).ResolveModel(ctx, svc)
@@ -128,7 +128,7 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 	modelVersion := strings.TrimSpace(ext.Version)
 	explicitSubPath := strings.TrimSpace(src.SubPath)
 
-	mount := inferpack.ModelMountSpec{
+	mount := compiler.ModelMountSpec{
 		SubPath:   explicitSubPath,
 		MountPath: src.MountPath,
 	}
@@ -139,7 +139,7 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 		}
 	}
 	if mount.MountPath == "" {
-		mount.MountPath = inferpack.DefaultModelMountPath
+		mount.MountPath = compiler.DefaultModelMountPath
 	}
 
 	refNS := defaultNS(ext.Namespace, svc.Namespace)
@@ -172,9 +172,9 @@ func (r *Resolver) ResolveModel(ctx context.Context, svc *v1.InferenceService) (
 
 func (r *Resolver) resolveModelHubModel(
 	ctx context.Context,
-	svc *v1.InferenceService,
+	svc *v1.InferenceDeployment,
 	obj *unstructured.Unstructured,
-	mount inferpack.ModelMountSpec,
+	mount compiler.ModelMountSpec,
 	kind string,
 	expectedPoolPurpose string,
 	requestedVersion string,
@@ -293,7 +293,7 @@ func selectModelVersion(
 	kind, modelName, defaultVersion string,
 	versions []modelVersionInfo,
 	modelRefVersion, modelRefSubPath string,
-	mount inferpack.ModelMountSpec,
+	mount compiler.ModelMountSpec,
 ) (modelVersionInfo, *spi.ModelMountResult) {
 	selected, strictExplicit, blocked := resolveTargetVersionName(
 		kind, modelName, defaultVersion, versions, modelRefVersion, modelRefSubPath, mount,
@@ -341,7 +341,7 @@ func resolveTargetVersionName(
 	kind, modelName, defaultVersion string,
 	versions []modelVersionInfo,
 	modelRefVersion, modelRefSubPath string,
-	mount inferpack.ModelMountSpec,
+	mount compiler.ModelMountSpec,
 ) (selected string, strictExplicit bool, blocked *spi.ModelMountResult) {
 	if explicitVer := strings.TrimSpace(modelRefVersion); explicitVer != "" {
 		if explicitVer == reservedVersionCurrent {
@@ -403,9 +403,9 @@ func resolveTargetVersionName(
 
 func (r *Resolver) validatePoolAndAccess(
 	ctx context.Context,
-	svc *v1.InferenceService,
+	svc *v1.InferenceDeployment,
 	obj *unstructured.Unstructured,
-	mount inferpack.ModelMountSpec,
+	mount compiler.ModelMountSpec,
 	kind, poolRef, expectedPoolPurpose string,
 ) (*spi.ModelMountResult, error) {
 	var cachedNS *corev1.Namespace
@@ -451,7 +451,7 @@ func (r *Resolver) validatePoolAndAccess(
 func checkPoolUsable(
 	pool *unstructured.Unstructured,
 	svcNS, kind, modelName, expectedPurpose string,
-	mount inferpack.ModelMountSpec,
+	mount compiler.ModelMountSpec,
 	loadNS func() (*corev1.Namespace, bool, error),
 ) (*spi.ModelMountResult, error) {
 	if !pool.GetDeletionTimestamp().IsZero() {
@@ -498,8 +498,8 @@ func checkPoolUsable(
 
 func checkClusterModelAccessPolicy(
 	cm *unstructured.Unstructured,
-	svc *v1.InferenceService,
-	mount inferpack.ModelMountSpec,
+	svc *v1.InferenceDeployment,
+	mount compiler.ModelMountSpec,
 	loadNS func() (*corev1.Namespace, bool, error),
 ) (*spi.ModelMountResult, error) {
 	apMap, found, _ := unstructured.NestedMap(cm.Object, "spec", "accessPolicy")
@@ -587,8 +587,8 @@ func validateResolvedSubPath(subPath string) error {
 
 func (r *Resolver) resolveLegacyModelArtifact(
 	ctx context.Context,
-	svc *v1.InferenceService,
-	mount inferpack.ModelMountSpec,
+	svc *v1.InferenceDeployment,
+	mount compiler.ModelMountSpec,
 	refNS string,
 	modelName string,
 	v03Installed bool,
@@ -603,7 +603,7 @@ func (r *Resolver) resolveLegacyModelArtifact(
 				Message: "ModelHub CRD absent or artifact external; proceeding with direct configuration",
 			}, nil
 		}
-		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, modelName); authErr != nil {
+		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceDeployment", nil, refNS, modelName); authErr != nil {
 			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
 			return spi.ModelMountResult{
@@ -633,7 +633,7 @@ func (r *Resolver) resolveLegacyModelArtifact(
 				APIGroup, APIVersion, modelName),
 		}, nil
 	case apierrors.IsNotFound(err):
-		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", nil, refNS, modelName); authErr != nil {
+		if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceDeployment", nil, refNS, modelName); authErr != nil {
 			return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 		} else if denied {
 			return spi.ModelMountResult{
@@ -663,7 +663,7 @@ func (r *Resolver) resolveLegacyModelArtifact(
 		return spi.ModelMountResult{Mount: mount, Ready: false, Message: err.Error()}, err
 	}
 
-	if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceService", art, refNS, modelName); authErr != nil {
+	if denied, authErr := r.checkCrossNS(ctx, svc.Namespace, "InferenceDeployment", art, refNS, modelName); authErr != nil {
 		return spi.ModelMountResult{Mount: mount, Ready: false, Message: authErr.Error()}, authErr
 	} else if denied {
 		return spi.ModelMountResult{

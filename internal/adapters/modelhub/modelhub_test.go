@@ -37,8 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 // scopedKindReader simulates a Kubernetes RESTMapper that only serves a
@@ -180,10 +180,10 @@ func makeNamespace(name string, lbls map[string]string) *corev1.Namespace {
 	}
 }
 
-func makeService(ns, name string, src v1.ModelSource) *v1.InferenceService {
-	return &v1.InferenceService{
+func makeService(ns, name string, src v1.ModelSource) *v1.InferenceDeployment {
+	return &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
-		Spec:       v1.InferenceServiceSpec{ModelSource: src},
+		Spec:       v1.InferenceDeploymentSpec{ModelSource: src},
 	}
 }
 
@@ -601,12 +601,12 @@ func TestHelmChartModelHubRBAC(t *testing.T) {
 	if err != nil {
 		t.Skip("helm binary not found in PATH")
 	}
-	chartDir := filepath.Join("..", "..", "..", "charts", "infersvc")
+	chartDir := filepath.Join("..", "..", "..", "charts", "inference")
 
 	renderClusterRole := func(modelhubEnabled string) rbacv1.ClusterRole {
 		t.Helper()
-		cmd := exec.Command(helmBin, "template", "infersvc", chartDir,
-			"--namespace", "infersvc-system",
+		cmd := exec.Command(helmBin, "template", "inference", chartDir,
+			"--namespace", "inference-system",
 			"--set", "integrations.modelhub.enabled="+modelhubEnabled,
 			"-s", "templates/rbac.yaml",
 		)

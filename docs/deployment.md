@@ -5,8 +5,8 @@
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
 | Kubernetes | 1.28+（使用 `modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume`） | — |
-| Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
-| Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
+| Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `InferenceRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
+| Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceDeployment` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
 | LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `MultiNode` 拓扑无法创建 `LWS` |
 | KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 启用 `spec.autoscaling` 时上报 `AutoscalingReady=False / KEDACRDAbsent`（不回退 CPU HPA） |
@@ -18,16 +18,16 @@
 标准独立集群开箱安装（零外部私有 CRD 依赖）：
 
 ```bash
-helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --namespace infersvc-system --create-namespace \
+helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
+  --namespace inference-system --create-namespace \
   --set gateway.defaultName=ai-gateway --set gateway.defaultNamespace=gateway-system
 ```
 
 生产推荐（启用全量准入 Webhook、RollingUpdate 无中断升级、共享 EPP 与 Prometheus 闲置探测）：
 
 ```bash
-helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --namespace infersvc-system --create-namespace \
+helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
+  --namespace inference-system --create-namespace \
   --set webhook.enabled=true \
   --set gateway.defaultName=ai-gateway --set gateway.defaultNamespace=gateway-system \
   --set epp.defaultMode=Shared --set epp.shared.enabled=true \
@@ -37,22 +37,22 @@ helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
 超大规模多片部署（`StatefulSet` 自动按 Pod 序号分配分片 + 低基数指标）：
 
 ```bash
-helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --namespace infersvc-system --create-namespace \
+helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
+  --namespace inference-system --create-namespace \
   --set sharding.totalShards=8 --set sharding.useStatefulSet=true \
-  --set metrics.perServiceMetrics=false \
+  --set metrics.perDeploymentMetrics=false \
   --set epp.defaultMode=Disabled
 ```
 
 ## Chart 与 Manager 核心参数
 
-[`charts/infersvc/values.yaml`](../charts/infersvc/values.yaml) 与 [`cmd/main.go`](../cmd/main.go) 核心参数：
+[`charts/inference/values.yaml`](../charts/inference/values.yaml) 与 [`cmd/main.go`](../cmd/main.go) 核心参数：
 
 | Chart 参数 | Manager CLI 参数 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `webhook.enabled` | `--enable-webhooks` | `false` | 启用 `InferenceService` 与 `ModelRoute` 准入 Webhook（生产启用后自动使用 `RollingUpdate` `maxUnavailable=0`） |
+| `webhook.enabled` | `--enable-webhooks` | `false` | 启用 `InferenceDeployment` 与 `InferenceRoute` 准入 Webhook（生产启用后自动使用 `RollingUpdate` `maxUnavailable=0`） |
 | `epp.defaultMode` | `--default-epp-mode` | `Dedicated` | `Dedicated`、`Shared` 或 `Disabled`；非 `Dedicated` 时自动移除全集群 `roles`/`rolebindings`/`serviceaccounts` RBAC |
-| `gateway.default{Name,Namespace,SectionName}` | `--default-gateway-{name,namespace,section-name}` | `""` | `spec.expose` 与 `ModelRoute` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
+| `gateway.default{Name,Namespace,SectionName}` | `--default-gateway-{name,namespace,section-name}` | `""` | `spec.expose` 与 `InferenceRoute` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
 | `gateway.defaultModelHeader` | `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `sharding.totalShards` / `useStatefulSet` | `--shard-id=-1` / `--total-shards` | `1` / `true` | 大于 1 时自动部署 `StatefulSet` 按 `POD_NAME` 序号全链路分片 |
 | `watchNamespaces` | `--watch-namespaces` | `[]` | 可选命名空间白名单限制缓存范围 |

@@ -90,25 +90,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - infer.scclabs.dev
-  resources:
-  - clusterinferenceflavors
-  - inferenceservices
-  - modelroutes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - infer.scclabs.dev
-  resources:
-  - inferenceservices/status
-  - modelroutes/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
   - inference.networking.k8s.io
   resources:
   - inferencepools
@@ -133,6 +114,25 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - inference.scclabs.dev
+  resources:
+  - clusterinferenceflavors
+  - inferencedeployments
+  - inferenceroutes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - inference.scclabs.dev
+  resources:
+  - inferencedeployments/status
+  - inferenceroutes/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - keda.sh
   resources:

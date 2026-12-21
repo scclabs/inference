@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # 1. Verify every webhook path and failurePolicy in config/webhook/manifests.yaml
-#    matches charts/infersvc/templates/webhook.yaml.
+#    matches charts/inference/templates/webhook.yaml.
 WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
 for p in $WEBHOOK_PATHS; do
-  if ! grep -q "$p" charts/infersvc/templates/webhook.yaml; then
-    echo "ERROR: webhook path $p is missing from charts/infersvc/templates/webhook.yaml" >&2
+  if ! grep -q "$p" charts/inference/templates/webhook.yaml; then
+    echo "ERROR: webhook path $p is missing from charts/inference/templates/webhook.yaml" >&2
     exit 1
   fi
 done
@@ -26,15 +26,15 @@ fi
 #    fully-enabled Helm ClusterRole template.
 RBAC_GROUPS=$(grep -E "^[[:space:]]+- " config/rbac/role.yaml | grep -E "\.io|\.dev|\.sh" | awk '{print $2}' | tr -d '"' | sort -u)
 for g in $RBAC_GROUPS; do
-  if ! grep -q "$g" charts/infersvc/templates/rbac.yaml; then
-    echo "ERROR: RBAC apiGroup $g is missing from charts/infersvc/templates/rbac.yaml" >&2
+  if ! grep -q "$g" charts/inference/templates/rbac.yaml; then
+    echo "ERROR: RBAC apiGroup $g is missing from charts/inference/templates/rbac.yaml" >&2
     exit 1
   fi
 done
 
 # If helm is available, render full-integration chart and check every resource name from config/rbac/role.yaml.
 if command -v helm >/dev/null 2>&1; then
-  RENDERED_RBAC=$(helm template infersvc charts/infersvc --namespace infersvc-system \
+  RENDERED_RBAC=$(helm template inference charts/inference --namespace inference-system \
     --set integrations.modelhub.enabled=true \
     --set integrations.workspace.enabled=true \
     --set integrations.keda.enabled=true \
@@ -94,22 +94,21 @@ trap 'rm -f "$TMP_CRD"' EXIT
   done
   echo '{{- end }}'
 } > "$TMP_CRD"
-if ! diff -u "$TMP_CRD" charts/infersvc/templates/crd.yaml >/dev/null 2>&1; then
-  # Fallback check: compare CRD names & line counts if sync script formatting differs.
+if ! diff -u "$TMP_CRD" charts/inference/templates/crd.yaml >/dev/null 2>&1; then
   BASE_CRDS=$(grep -h "^  name: " config/crd/bases/*.yaml | sort -u)
-  CHART_CRDS=$(grep -E "^  name: .*\.infer\.scclabs\.dev$" charts/infersvc/templates/crd.yaml | sort -u)
+  CHART_CRDS=$(grep -E "^  name: .*\.inference\.scclabs\.dev$" charts/inference/templates/crd.yaml | sort -u)
   if [ "$BASE_CRDS" != "$CHART_CRDS" ]; then
-    echo "ERROR: charts/infersvc/templates/crd.yaml is out of sync with config/crd/bases/*.yaml; run make manifests" >&2
+    echo "ERROR: charts/inference/templates/crd.yaml is out of sync with config/crd/bases/*.yaml; run make manifests" >&2
     exit 1
   fi
 fi
 
-# 4. Verify legacy project names/removed CRDs/v1alpha1 policy fields and private platform domains do not leak back.
-if grep -rn -iE "modelDockAPI|inferpilot|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
-  echo "ERROR: legacy project symbol, removed CRD, or deprecated v1alpha1 policy type found in Go source" >&2
+# 4. Verify legacy project names/removed CRDs/policy fields and private platform domains do not leak back.
+if grep -rn -iE "modelDockAPI|inferpilot|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: legacy project/CRD symbol or deprecated policy type found in Go source" >&2
   exit 1
 fi
-if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|trainjob\.scclabs\.dev" api/ pkg/ >/dev/null 2>&1; then
+if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ pkg/ >/dev/null 2>&1; then
   echo "ERROR: external platform domain leaked into core api/ or pkg/ packages" >&2
   exit 1
 fi

@@ -38,8 +38,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func hardeningTestScheme(t *testing.T) *runtime.Scheme {
@@ -59,14 +59,14 @@ func hardeningTestScheme(t *testing.T) *runtime.Scheme {
 
 func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 	s := hardeningTestScheme(t)
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "fp-svc",
 			Namespace:  "team-a",
 			UID:        types.UID("uid-fp-1"),
 			Generation: 1,
 		},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
 			Topology: v1.InferTopologySpec{
 				Mode:     v1.TopologySingleNode,
@@ -89,7 +89,7 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 		}).
 		Build()
 
-	r := &InferenceServiceReconciler{
+	r := &InferenceDeploymentReconciler{
 		Client:                    cl,
 		Scheme:                    s,
 		Fingerprints:              NewFingerprintCache(),
@@ -121,9 +121,9 @@ func TestPDRouterGatesReady(t *testing.T) {
 
 	t.Run("BUG-05 disaggregated router 0/1 blocks Ready phase", func(t *testing.T) {
 		enabled := true
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "pd-svc", Namespace: "team-a", UID: "uid-pd1", Generation: 1},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 				Topology: v1.InferTopologySpec{
@@ -151,7 +151,7 @@ func TestPDRouterGatesReady(t *testing.T) {
 			WithObjects(svc, prefillDep, decodeDep, routerDep).
 			WithStatusSubresource(svc, prefillDep, decodeDep, routerDep).
 			Build()
-		r := &InferenceServiceReconciler{
+		r := &InferenceDeploymentReconciler{
 			Client:                    cl,
 			Scheme:                    s,
 			DisableModelHubAdapter:    true,
@@ -163,47 +163,47 @@ func TestPDRouterGatesReady(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		var cur v1.InferenceService
+		var cur v1.InferenceDeployment
 		_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "pd-svc"}, &cur)
-		if cur.Status.Phase == v1.ServicePhaseReady {
+		if cur.Status.Phase == v1.DeploymentPhaseReady {
 			t.Fatalf("expected PD service with 0/1 router to NOT be Ready, got Ready")
 		}
 	})
 }
 
-func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) {
+func TestInferenceRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) {
 	s := hardeningTestScheme(t)
-	primary := &v1.InferenceService{
+	primary := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "custom-8080", Namespace: "ai"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8080}},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhaseReady, ReadyReplicas: 1},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8080}},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
-	backup := &v1.InferenceService{
+	backup := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup-9090", Namespace: "ai"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 9090}},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhaseReady, ReadyReplicas: 1},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 9090}},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
-	route := &v1.ModelRoute{
+	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "rt-port", Namespace: "ai", Generation: 1},
-		Spec: v1.ModelRouteSpec{
-			ModelName: "custom-model",
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"custom-model"},
 			Backends: []v1.RouteBackend{
-				{ServiceRef: v1.ObjectRef{Name: "custom-8080"}, BackendKind: v1.RouteBackendService, Weight: 100},
+				{DeploymentRef: v1.ObjectRef{Name: "custom-8080"}, BackendKind: v1.RouteBackendService, Weight: 100},
 			},
-			FallbackServiceRef:  &v1.ObjectRef{Name: "backup-9090"},
-			FallbackBackendKind: v1.RouteBackendService,
+			FallbackDeploymentRef: &v1.ObjectRef{Name: "backup-9090"},
+			FallbackBackendKind:   v1.RouteBackendService,
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(primary, backup, route).WithStatusSubresource(route).Build()
-	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
+	r := &InferenceRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: "ai", Name: "rt-port"},
 	}); err != nil {
-		t.Fatalf("ModelRoute reconcile: %v", err)
+		t.Fatalf("InferenceRoute reconcile: %v", err)
 	}
 	hr := &unstructured.Unstructured{}
 	hr.SetGroupVersionKind(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"})
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: inferpack.HTTPRouteName("rt-port")}, hr); err != nil {
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: compiler.HTTPRouteName("rt-port")}, hr); err != nil {
 		t.Fatal(err)
 	}
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
@@ -217,11 +217,11 @@ func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) 
 }
 
 func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
-	if got := ResolveShardID(-1, "infersvc-3"); got != 3 {
-		t.Fatalf("ResolveShardID(-1, infersvc-3) = %d, want 3", got)
+	if got := ResolveShardID(-1, "inference-3"); got != 3 {
+		t.Fatalf("ResolveShardID(-1, inference-3) = %d, want 3", got)
 	}
-	if got := ResolveShardID(2, "infersvc-0"); got != 2 {
-		t.Fatalf("ResolveShardID(2, infersvc-0) = %d, want 2", got)
+	if got := ResolveShardID(2, "inference-0"); got != 2 {
+		t.Fatalf("ResolveShardID(2, inference-0) = %d, want 2", got)
 	}
 
 	podIdx := NewPodHealthIndex()
@@ -242,8 +242,8 @@ func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
 						Name:      fmt.Sprintf("pod-%d-%d", worker, i),
 						Namespace: "ns-a",
 						Labels: map[string]string{
-							v1.LabelService: svcName,
-							v1.LabelRole:    "serving",
+							v1.LabelDeployment: svcName,
+							v1.LabelRole:       "serving",
 						},
 					},
 					Spec:   corev1.PodSpec{NodeName: nodeName},
@@ -273,8 +273,8 @@ func BenchmarkPodHealthIndexSummary_10000Pods(b *testing.B) {
 				Name:      fmt.Sprintf("pod-%d", i),
 				Namespace: fmt.Sprintf("ns-%d", i%50),
 				Labels: map[string]string{
-					v1.LabelService: fmt.Sprintf("svc-%d", i%2500),
-					v1.LabelRole:    "serving",
+					v1.LabelDeployment: fmt.Sprintf("svc-%d", i%2500),
+					v1.LabelRole:       "serving",
 				},
 			},
 			Spec:   corev1.PodSpec{NodeName: fmt.Sprintf("node-%d", i%100)},

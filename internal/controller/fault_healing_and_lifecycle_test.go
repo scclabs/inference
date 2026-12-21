@@ -33,8 +33,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func TestPodFailureDiagnosisCategories(t *testing.T) {
@@ -161,18 +161,18 @@ func TestHardwareFaultHealingIsolatesAndEvictsPod(t *testing.T) {
 			Name:      "qwen-0",
 			Namespace: "default",
 			Labels: map[string]string{
-				v1.LabelManagedBy: v1.ManagedBy,
-				v1.LabelService:   "qwen",
-				v1.LabelRole:      "serving",
-				v1.LabelServing:   v1.LabelServingValue,
+				v1.LabelManagedBy:  v1.ManagedBy,
+				v1.LabelDeployment: "qwen",
+				v1.LabelRole:       "serving",
+				v1.LabelServing:    v1.LabelServingValue,
 			},
 		},
 		Spec:   corev1.PodSpec{NodeName: "gpu-bad-01"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Image: testEngineImage},
 			Availability: &v1.InferAvailabilitySpec{
 				HardwareFaultHealing: &v1.InferHardwareFaultHealingSpec{
@@ -183,7 +183,7 @@ func TestHardwareFaultHealingIsolatesAndEvictsPod(t *testing.T) {
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(badNode, pod, svc).WithStatusSubresource(svc).Build()
-	r := &InferenceServiceReconciler{Client: cl, APIReader: cl, Scheme: s}
+	r := &InferenceDeploymentReconciler{Client: cl, APIReader: cl, Scheme: s}
 
 	isolated, _, summary, err := r.reconcileHardwareFaultHealing(context.Background(), svc, []corev1.Pod{*pod})
 	if err != nil {
@@ -214,30 +214,30 @@ func TestHardwareFaultHealingIsolatesAndEvictsPod(t *testing.T) {
 	}
 }
 
-func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
+func TestInferenceRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 	s := newFeaturesScheme(t)
 	httpRouteGVK := schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"}
 	s.AddKnownTypeWithName(httpRouteGVK, &unstructured.Unstructured{})
 
-	primary := &v1.InferenceService{
+	primary := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "spot-primary", Namespace: "ai"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
 			Engine:     v1.InferEngineSpec{Image: testEngineImage},
 		},
-		Status: v1.InferenceServiceStatus{Phase: v1.ServicePhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
 	}
-	fallback := &v1.InferenceService{
+	fallback := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-backup", Namespace: "ai"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
 	}
-	route := &v1.ModelRoute{
+	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-route", Namespace: "ai", Generation: 1},
-		Spec: v1.ModelRouteSpec{
-			ModelName:          "Qwen/Qwen3-32B",
-			Backends:           []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Name: "spot-primary"}, Weight: 100}},
-			FallbackServiceRef: &v1.ObjectRef{Name: "ondemand-backup"},
+		Spec: v1.InferenceRouteSpec{
+			ModelNames:            []string{"Qwen/Qwen3-32B"},
+			Backends:              []v1.RouteBackend{{DeploymentRef: v1.ObjectRef{Name: "spot-primary"}, Weight: 100}},
+			FallbackDeploymentRef: &v1.ObjectRef{Name: "ondemand-backup"},
 		},
 	}
 
@@ -245,20 +245,20 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 		WithObjects(primary, fallback, route).
 		WithStatusSubresource(primary, fallback, route).
 		Build()
-	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
+	r := &InferenceRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "qwen-route"}}
 
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("Reconcile failover: %v", err)
 	}
-	var gotRoute v1.ModelRoute
+	var gotRoute v1.InferenceRoute
 	_ = cl.Get(context.Background(), req.NamespacedName, &gotRoute)
 	if !gotRoute.Status.ActiveFailover {
 		t.Fatalf("expected ActiveFailover=true when primary is Preempting")
 	}
 	hr := &unstructured.Unstructured{}
 	hr.SetGroupVersionKind(httpRouteGVK)
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: inferpack.HTTPRouteName(route.Name)}, hr); err != nil {
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: compiler.HTTPRouteName(route.Name)}, hr); err != nil {
 		t.Fatalf("get HTTPRoute: %v", err)
 	}
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
@@ -268,7 +268,7 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 	}
 
 	// Recover primary -> weights restored.
-	primary.Status.Phase = v1.ServicePhaseReady
+	primary.Status.Phase = v1.DeploymentPhaseReady
 	primary.Status.ReadyReplicas = 2
 	_ = cl.Status().Update(context.Background(), primary)
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -287,21 +287,21 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	ttl := int64(60)
 	readySince := metav1.NewTime(t0.Add(-2 * time.Minute))
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ttl-svc", Namespace: "default", Generation: 1},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			DesiredState: v1.DesiredStateRunning,
 			Engine:       v1.InferEngineSpec{Image: testEngineImage},
 			Lifecycle:    &v1.InferLifecycleSpec{TTLSecondsAfterReady: &ttl},
 		},
-		Status: v1.InferenceServiceStatus{
-			Phase:      v1.ServicePhaseReady,
+		Status: v1.InferenceDeploymentStatus{
+			Phase:      v1.DeploymentPhaseReady,
 			ReadySince: &readySince,
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
-	r := &InferenceServiceReconciler{
+	r := &InferenceDeploymentReconciler{
 		Client:    cl,
 		APIReader: cl,
 		Scheme:    s,
@@ -311,13 +311,13 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("Reconcile TTL stop: %v", err)
 	}
-	var got v1.InferenceService
+	var got v1.InferenceDeployment
 	_ = cl.Get(context.Background(), req.NamespacedName, &got)
-	if got.Status.Phase != v1.ServicePhaseStopped {
+	if got.Status.Phase != v1.DeploymentPhaseStopped {
 		t.Fatalf("phase = %q, want Stopped", got.Status.Phase)
 	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, condLifecycleAutoStopped); cond == nil ||
-		cond.Status != metav1.ConditionTrue || cond.Reason != inferpack.ReasonAutoStoppedByTTL {
+		cond.Status != metav1.ConditionTrue || cond.Reason != compiler.ReasonAutoStoppedByTTL {
 		t.Fatalf("expected LifecycleAutoStopped=True/AutoStoppedByTTL, got %+v", cond)
 	}
 	// Stored user spec must remain untouched (DesiredState stays Running).
@@ -338,7 +338,7 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 		t.Fatalf("second reconcile: %v", err)
 	}
 	_ = cl.Get(context.Background(), req.NamespacedName, &got)
-	if got.Status.Phase != v1.ServicePhaseStopped {
+	if got.Status.Phase != v1.DeploymentPhaseStopped {
 		t.Fatalf("expected service to stay Stopped on repeated reconcile, got %q", got.Status.Phase)
 	}
 }
@@ -350,16 +350,16 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 	idleSec := int64(600)
 	readySince := metav1.NewTime(t0)
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default", UID: "uid-idle", Generation: 1},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			DesiredState:    v1.DesiredStateRunning,
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: &idleSec},
 		},
-		Status: v1.InferenceServiceStatus{
-			Phase:      v1.ServicePhaseReady,
+		Status: v1.InferenceDeploymentStatus{
+			Phase:      v1.DeploymentPhaseReady,
 			ReadySince: &readySince,
 		},
 	}
@@ -371,7 +371,7 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 		WithObjects(svc, dep).
 		WithStatusSubresource(svc, dep).
 		Build()
-	r := &InferenceServiceReconciler{
+	r := &InferenceDeploymentReconciler{
 		Client:                    cl,
 		APIReader:                 cl,
 		Scheme:                    s,
@@ -389,11 +389,11 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("reconcile at t+310s: %v", err)
 	}
-	var got v1.InferenceService
+	var got v1.InferenceDeployment
 	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ServicePhaseReady {
+	if got.Status.Phase != v1.DeploymentPhaseReady {
 		t.Fatalf("phase at t+310s = %q, want Ready", got.Status.Phase)
 	}
 	if got.Status.LastActiveTime != nil {
@@ -413,7 +413,7 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ServicePhaseReady {
+	if got.Status.Phase != v1.DeploymentPhaseReady {
 		t.Fatalf("phase at t+610s after heartbeat = %q, want Ready", got.Status.Phase)
 	}
 	if got.Status.LastActiveTime == nil || !got.Status.LastActiveTime.Time.Equal(heartbeat) {
@@ -428,22 +428,22 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ServicePhaseStopped {
+	if got.Status.Phase != v1.DeploymentPhaseStopped {
 		t.Fatalf("phase at t+1050s = %q, want Stopped", got.Status.Phase)
 	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, condLifecycleAutoStopped); cond == nil ||
-		cond.Status != metav1.ConditionTrue || cond.Reason != inferpack.ReasonAutoStoppedByIdle {
+		cond.Status != metav1.ConditionTrue || cond.Reason != compiler.ReasonAutoStoppedByIdle {
 		t.Fatalf("expected LifecycleAutoStopped=True/AutoStoppedByIdle, got %+v", cond)
 	}
 }
 
 func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	s := newFeaturesScheme(t)
-	s.AddKnownTypeWithName(inferpack.VolcanoPodGroupGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(compiler.VolcanoPodGroupGVK, &unstructured.Unstructured{})
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "pd-gang", Namespace: "ai"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			QueueName: "gpu-queue",
 			Engine:    v1.InferEngineSpec{Image: testEngineImage},
 			Topology: v1.InferTopologySpec{
@@ -461,7 +461,7 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 
 	cl := fake.NewClientBuilder().WithScheme(s).
 		WithObjects(svc).WithStatusSubresource(svc).Build()
-	r := &InferenceServiceReconciler{Client: cl, APIReader: cl, Scheme: s, DetectedGangProvider: inferpack.GangProviderVolcano}
+	r := &InferenceDeploymentReconciler{Client: cl, APIReader: cl, Scheme: s, DetectedGangProvider: compiler.GangProviderVolcano}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "pd-gang"}}
 
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -470,8 +470,8 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 
 	// Verify Volcano PodGroup created with minMember=3 (2 prefill + 1 decode).
 	pg := &unstructured.Unstructured{}
-	pg.SetGroupVersionKind(inferpack.VolcanoPodGroupGVK)
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: inferpack.PodGroupName("pd-gang")}, pg); err != nil {
+	pg.SetGroupVersionKind(compiler.VolcanoPodGroupGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ai", Name: compiler.PodGroupName("pd-gang")}, pg); err != nil {
 		t.Fatalf("get Volcano PodGroup: %v", err)
 	}
 	minMember, _, _ := unstructured.NestedInt64(pg.Object, "spec", "minMember")
@@ -496,23 +496,23 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 
 func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
 	s := newFeaturesScheme(t)
-	svcWS := &v1.InferenceService{
+	svcWS := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-ws", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{APIGroup: "workspace.scclabs.dev", Kind: "InstanceType", Name: "gpu-5090-1x"},
 			Engine:    v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
-	svcMH := &v1.InferenceService{
+	svcMH := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-mh", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen-art"}},
 			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
 		WithObjects(svcWS, svcMH).WithStatusSubresource(svcWS, svcMH).Build()
-	r := &InferenceServiceReconciler{
+	r := &InferenceDeploymentReconciler{
 		Client:                  cl,
 		APIReader:               cl,
 		Scheme:                  s,
@@ -523,18 +523,18 @@ func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-ws"}}); err != nil {
 		t.Fatalf("reconcile no-ws: %v", err)
 	}
-	var gotWS v1.InferenceService
+	var gotWS v1.InferenceDeployment
 	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-ws"}, &gotWS)
-	if gotWS.Status.Phase != v1.ServicePhaseDegraded {
+	if gotWS.Status.Phase != v1.DeploymentPhaseDegraded {
 		t.Errorf("no-ws phase = %q, want Degraded", gotWS.Status.Phase)
 	}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-mh"}}); err != nil {
 		t.Fatalf("reconcile no-mh: %v", err)
 	}
-	var gotMH v1.InferenceService
+	var gotMH v1.InferenceDeployment
 	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-mh"}, &gotMH)
-	if gotMH.Status.Phase != v1.ServicePhaseDegraded {
+	if gotMH.Status.Phase != v1.DeploymentPhaseDegraded {
 		t.Errorf("no-mh phase = %q, want Degraded", gotMH.Status.Phase)
 	}
 }

@@ -138,7 +138,7 @@ func compactNode(node *corev1.Node) *corev1.Node {
 }
 
 // nodeHealthPredicate updates NodeHealthIndex on every Node event while only
-// waking InferenceService reconciles when Node fault/preemption state changes.
+// waking InferenceDeployment reconciles when Node fault/preemption state changes.
 func nodeHealthPredicate(idx *NodeHealthIndex) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {

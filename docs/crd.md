@@ -1,13 +1,13 @@
 # CRD 参考
 
-API 组为 `infer.scclabs.dev/v1alpha2`，包含 **3 个 CRD**：`ClusterInferenceFlavor`（Cluster 级只读硬件规格）、`InferenceService`（Namespace 级推理池）与 `ModelRoute`（Namespace 级 1:N 多池路由）。完整样例位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
+API 组为 `inference.scclabs.dev/v1alpha1`，包含 **3 个 CRD**：`ClusterInferenceFlavor`（Cluster 级只读硬件规格）、`InferenceDeployment`（Namespace 级推理池）与 `InferenceRoute`（Namespace 级 1:N 多池路由）。完整样例位于 [`config/samples/`](../config/samples/)（`test/samples` 会在 envtest 中逐个校验）。
 
 ## ClusterInferenceFlavor
 
-集群管理员维护的只读算力/加速器/高速网络模板（简称 `cif`），由 `InferenceService.spec.flavorRef` 在内存中只读展开：
+集群管理员维护的只读算力/加速器/高速网络模板（简称 `cif`），由 `InferenceDeployment.spec.flavorRef` 在内存中只读展开：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha2
+apiVersion: inference.scclabs.dev/v1alpha1
 kind: ClusterInferenceFlavor
 metadata:
   name: gpu-l20-1x
@@ -32,11 +32,11 @@ spec:
       effect: NoSchedule
 ```
 
-## InferenceService
+## InferenceDeployment
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha2
-kind: InferenceService
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
 metadata:
   name: qwen3-8b
   namespace: default
@@ -66,7 +66,7 @@ spec:
         image: ghcr.io/example/lora-syncer:v0.1.0
   discovery:
     headlessService: false               # true 时渲染 <name>-workers Headless Service 暴露全拓扑 GPU Worker
-  expose:                                # 可选：单池 1:1 直出 Gateway API HTTPRoute (isvc-route-<name>)
+  expose:                                # 可选：单池 1:1 直出 Gateway API HTTPRoute (ideploy-route-<name>)
     enabled: true
     gatewayRef:
       name: ai-gateway
@@ -120,13 +120,13 @@ spec:
 - `inferencePoolName`、`eppServiceEndpoint`、`httpRouteName`
 - `readyReplicas`、`desiredReplicas`、`currentRevision`、`conditions[]`
 
-## ModelRoute
+## InferenceRoute
 
 面向 1:N 多池权重灰度、多逻辑模型名汇聚与 Preemptible→Guaranteed 零泄漏自动切流（`autoFailover`）：
 
 ```yaml
-apiVersion: infer.scclabs.dev/v1alpha2
-kind: ModelRoute
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceRoute
 metadata:
   name: public-qwen3-32b
   namespace: default
@@ -142,16 +142,16 @@ spec:
     gateway.example.com/tier: production
   autoFailover: true                     # 主后端全部 Preempting/Degraded/Stopped 时自动 100% 切往 fallback
   backends:
-    - serviceRef:
+    - deploymentRef:
         name: qwen3-32b-prod-v1
       weight: 90
-    - serviceRef:
+    - deploymentRef:
         name: qwen3-32b-canary-v2
       weight: 10
-  fallbackServiceRef:
+  fallbackDeploymentRef:
     name: qwen3-32b-shared-backup
 ```
 
 ## 跨命名空间策略
 
-所有跨命名空间引用默认拒绝（fail-closed），需由目标对象注解（`infer.scclabs.dev/allow-cross-namespace: "true"` 或 `infer.scclabs.dev/allowed-namespaces`）或目标命名空间 Gateway API `ReferenceGrant` 显式授权。
+所有跨命名空间引用默认拒绝（fail-closed），需由目标对象注解（`inference.scclabs.dev/allow-cross-namespace: "true"` 或 `inference.scclabs.dev/allowed-namespaces`）或目标命名空间 Gateway API `ReferenceGrant` 显式授权。

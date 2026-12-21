@@ -36,8 +36,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
@@ -54,7 +54,7 @@ type CacheConfig struct {
 	// (enabling least-privilege namespace-scoped Role deployments).
 	WatchNamespaces []string
 	// ShardID / TotalShards / EnableShardLabelFilter optionally scope CRD informers
-	// to objects carrying infer.scclabs.dev/shard=<shardID> for 100k+ linear scaling.
+	// to objects carrying inference.scclabs.dev/shard=<shardID> for 100k+ linear scaling.
 	ShardID                int
 	TotalShards            int
 	EnableShardLabelFilter bool
@@ -97,8 +97,8 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 		req, err := labels.NewRequirement(v1.LabelShard, selection.Equals, []string{strconv.Itoa(cfg.ShardID)})
 		if err == nil {
 			shardSel := labels.NewSelector().Add(*req)
-			byObject[&v1.InferenceService{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
-			byObject[&v1.ModelRoute{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+			byObject[&v1.InferenceDeployment{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
+			byObject[&v1.InferenceRoute{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
 		}
 	}
 
@@ -152,6 +152,11 @@ func transformCachedPod(obj any) (any, error) {
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
 			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
+		}
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+			keptConds = append(keptConds, corev1.PodCondition{
+				Type: c.Type, Status: c.Status, Reason: c.Reason, Message: c.Message,
+			})
 		}
 	}
 	pod.Status = corev1.PodStatus{
@@ -207,7 +212,7 @@ func indexPodService(obj client.Object) []string {
 	if !ok {
 		return nil
 	}
-	svcName := pod.Labels[v1.LabelService]
+	svcName := pod.Labels[v1.LabelDeployment]
 	if svcName == "" {
 		return nil
 	}
@@ -242,7 +247,7 @@ func workloadPodPredicate(idx *PodHealthIndex) predicate.Predicate {
 
 func isWorkloadPod(obj client.Object) bool {
 	podLabels := obj.GetLabels()
-	return podLabels[v1.LabelService] != "" && inferpack.IsWorkloadRole(podLabels[v1.LabelRole])
+	return podLabels[v1.LabelDeployment] != "" && compiler.IsWorkloadRole(podLabels[v1.LabelRole])
 }
 
 func podHealthChanged(oldObject, newObject client.Object) bool {
@@ -264,7 +269,12 @@ func podHealthChanged(oldObject, newObject client.Object) bool {
 		!equality.Semantic.DeepEqual(oldPod.Status.InitContainerStatuses, newPod.Status.InitContainerStatuses) {
 		return true
 	}
-	return podDisruptionTarget(oldPod) != podDisruptionTarget(newPod)
+	if podDisruptionTarget(oldPod) != podDisruptionTarget(newPod) {
+		return true
+	}
+	oldUnsched, oldMsg := podUnschedulable(oldPod)
+	newUnsched, newMsg := podUnschedulable(newPod)
+	return oldUnsched != newUnsched || oldMsg != newMsg
 }
 
 func podDisruptionTarget(pod *corev1.Pod) bool {
@@ -276,10 +286,22 @@ func podDisruptionTarget(pod *corev1.Pod) bool {
 	return false
 }
 
-// servicesForPod maps a Pod back to the InferenceService in its namespace that
-// carries its name in LabelService, filtered by horizontal shard ownership.
-func (r *InferenceServiceReconciler) servicesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
-	name := obj.GetLabels()[v1.LabelService]
+func podUnschedulable(pod *corev1.Pod) (bool, string) {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return false, ""
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+			return true, c.Message
+		}
+	}
+	return false, ""
+}
+
+// servicesForPod maps a Pod back to the InferenceDeployment in its namespace that
+// carries its name in LabelDeployment, filtered by horizontal shard ownership.
+func (r *InferenceDeploymentReconciler) servicesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
+	name := obj.GetLabels()[v1.LabelDeployment]
 	if name == "" {
 		return nil
 	}
@@ -287,7 +309,7 @@ func (r *InferenceServiceReconciler) servicesForPod(ctx context.Context, obj cli
 		return nil
 	}
 	log := logf.FromContext(ctx)
-	log.V(1).Info("Queued InferenceService for workload Pod event",
+	log.V(1).Info("Queued InferenceDeployment for workload Pod event",
 		"namespace", obj.GetNamespace(), "pod", obj.GetName(), "service", name)
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name},

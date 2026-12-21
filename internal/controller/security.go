@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 const (
@@ -59,7 +59,7 @@ func defaultNamespace(ns, fallback string) string {
 // is authorized to reference a target object of (targetGroup, targetKind) named
 // targetName in targetNS. Same-namespace references are always allowed. Cross-namespace
 // references fail closed unless the target object carries an explicit opt-in annotation
-// (infer.scclabs.dev/allow-cross-namespace: "true" or infer.scclabs.dev/allowed-namespaces)
+// (inference.scclabs.dev/allow-cross-namespace: "true" or inference.scclabs.dev/allowed-namespaces)
 // or a Gateway API ReferenceGrant in targetNS permits the reference.
 func authorizeCrossNamespace(
 	ctx context.Context,

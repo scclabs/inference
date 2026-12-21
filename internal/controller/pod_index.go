@@ -23,17 +23,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 type podHealthEntry struct {
-	nodeName        string
-	active          bool
-	isolated        bool
-	preempting      bool
-	failureCategory string
-	failureMessage  string
+	nodeName             string
+	active               bool
+	isolated             bool
+	preempting           bool
+	unschedulable        bool
+	unschedulableMessage string
+	failureCategory      string
+	failureMessage       string
 }
 
 type servicePodBucket struct {
@@ -43,7 +45,7 @@ type servicePodBucket struct {
 
 // PodHealthIndex maintains an O(1) in-memory projection of managed workload Pod
 // diagnosis, isolation, preemption, and host-node placement, plus a reverse index
-// from Node name to hosted InferenceServices for instant hardware fault notification.
+// from Node name to hosted InferenceDeployments for instant hardware fault notification.
 type PodHealthIndex struct {
 	mu          sync.RWMutex
 	byService   map[types.NamespacedName]*servicePodBucket
@@ -87,8 +89,8 @@ func (p *PodHealthIndex) Upsert(pod *corev1.Pod) {
 	if p == nil || pod == nil {
 		return
 	}
-	svcName := pod.Labels[v1.LabelService]
-	if svcName == "" || !inferpack.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
+	svcName := pod.Labels[v1.LabelDeployment]
+	if svcName == "" || !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
 		p.Delete(pod)
 		return
 	}
@@ -134,7 +136,7 @@ func (p *PodHealthIndex) Delete(pod *corev1.Pod) {
 
 	svcKey, ok := p.podToSvc[podKey]
 	if !ok {
-		if svcName := pod.Labels[v1.LabelService]; svcName != "" {
+		if svcName := pod.Labels[v1.LabelDeployment]; svcName != "" {
 			svcKey = types.NamespacedName{Namespace: pod.Namespace, Name: svcName}
 		} else {
 			return
@@ -191,7 +193,7 @@ func (p *PodHealthIndex) decrementNodeLocked(svcKey types.NamespacedName, bucket
 }
 
 // Summary computes the PodHealthSummary and distinct active host Node names for
-// an InferenceService directly from memory without touching the APIServer or
+// an InferenceDeployment directly from memory without touching the APIServer or
 // scanning unrelated Pods in the namespace.
 func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, []string) {
 	if p == nil {
@@ -207,14 +209,20 @@ func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, [
 		return PodHealthSummary{}, nil
 	}
 	var summary PodHealthSummary
-	// Iterate deterministically over pod names when picking FailureCategory/FailureMessage.
+	// Iterate deterministically over pod names when picking FailureCategory/UnschedulableMessage.
 	var failedPodName string
+	var unschedPodName string
 	for podName, e := range bucket.pods {
 		if e.isolated {
 			summary.IsolatedPods++
 		}
 		if e.preempting {
 			summary.Preempting = true
+		}
+		if e.unschedulable && (unschedPodName == "" || podName < unschedPodName) {
+			unschedPodName = podName
+			summary.Unschedulable = true
+			summary.UnschedulableMessage = e.unschedulableMessage
 		}
 		if e.failureCategory != "" && (failedPodName == "" || podName < failedPodName) {
 			failedPodName = podName
@@ -230,7 +238,7 @@ func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, [
 	return summary, nodes
 }
 
-// ServicesOnNode returns all InferenceServices currently hosting active Pods on nodeName in O(k).
+// ServicesOnNode returns all InferenceDeployments currently hosting active Pods on nodeName in O(k).
 func (p *PodHealthIndex) ServicesOnNode(nodeName string) []types.NamespacedName {
 	if p == nil || nodeName == "" {
 		return nil
@@ -250,11 +258,14 @@ func (p *PodHealthIndex) ServicesOnNode(nodeName string) []types.NamespacedName 
 }
 
 func extractPodHealthEntry(pod *corev1.Pod) podHealthEntry {
+	unsched, unschedMsg := podUnschedulable(pod)
 	entry := podHealthEntry{
-		nodeName:   pod.Spec.NodeName,
-		active:     isActiveWorkloadPod(pod),
-		isolated:   pod.Labels[v1.LabelIsolate] == labelTrue,
-		preempting: podDisruptionTarget(pod),
+		nodeName:             pod.Spec.NodeName,
+		active:               isActiveWorkloadPod(pod),
+		isolated:             pod.Labels[v1.LabelIsolate] == labelTrue,
+		preempting:           podDisruptionTarget(pod),
+		unschedulable:        unsched,
+		unschedulableMessage: unschedMsg,
 	}
 	if pod.DeletionTimestamp.IsZero() {
 		entry.failureCategory, entry.failureMessage = diagnosePodContainers(pod)

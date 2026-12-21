@@ -34,20 +34,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	infersvcmanager "github.com/scclabs/infersvc/pkg/manager"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
+	inferencemanager "github.com/scclabs/inference/pkg/manager"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 type stubModelResolver struct {
 	calls atomic.Int32
 }
 
-func (s *stubModelResolver) ResolveModel(_ context.Context, _ *v1.InferenceService) (spi.ModelMountResult, error) {
+func (s *stubModelResolver) ResolveModel(_ context.Context, _ *v1.InferenceDeployment) (spi.ModelMountResult, error) {
 	s.calls.Add(1)
 	return spi.ModelMountResult{
-		Mount: inferpack.ModelMountSpec{
+		Mount: compiler.ModelMountSpec{
 			PVCName:      "custom-spi-pvc",
 			SubPath:      "weights/v1",
 			MountPath:    "/models",
@@ -62,9 +62,9 @@ type stubFlavorResolver struct {
 	calls atomic.Int32
 }
 
-func (s *stubFlavorResolver) ResolveFlavor(_ context.Context, _ v1.TypedObjectRef) (inferpack.InstanceTypeShape, string, error) {
+func (s *stubFlavorResolver) ResolveFlavor(_ context.Context, _ v1.TypedObjectRef) (compiler.InstanceTypeShape, string, error) {
 	s.calls.Add(1)
-	return inferpack.InstanceTypeShape{
+	return compiler.InstanceTypeShape{
 		CPU:    "12",
 		Memory: "48Gi",
 		GPUs:   2,
@@ -75,7 +75,7 @@ type stubActivityProbe struct {
 	calls atomic.Int32
 }
 
-func (s *stubActivityProbe) LastActiveTime(_ context.Context, _ *v1.InferenceService) (*time.Time, error) {
+func (s *stubActivityProbe) LastActiveTime(_ context.Context, _ *v1.InferenceDeployment) (*time.Time, error) {
 	s.calls.Add(1)
 	return nil, nil
 }
@@ -96,7 +96,7 @@ func firstEnvTestBinaryDir() string {
 
 // TestRegisterControllersWithExternalSPI verifies that a downstream Go package
 // importing only public packages (api/v1alpha1, pkg/inferpack, pkg/spi, pkg/manager)
-// can assemble and run infersvc with custom SPI implementations.
+// can assemble and run inference with custom SPI implementations.
 func TestRegisterControllersWithExternalSPI(t *testing.T) {
 	s := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(s); err != nil {
@@ -121,7 +121,7 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  s,
-		Cache:   infersvcmanager.CacheOptions(infersvcmanager.CacheConfig{}),
+		Cache:   inferencemanager.CacheOptions(inferencemanager.CacheConfig{}),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	if err != nil {
@@ -132,7 +132,7 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 	flavorRes := &stubFlavorResolver{}
 	actProbe := &stubActivityProbe{}
 
-	if err := infersvcmanager.RegisterControllers(mgr, infersvcmanager.Options{
+	if err := inferencemanager.RegisterControllers(mgr, inferencemanager.Options{
 		DefaultEPPMode: v1.EPPModeDisabled,
 		ModelResolver:  modelRes,
 		FlavorResolver: flavorRes,
@@ -152,15 +152,15 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "spi-demo", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{Name: "custom-flavor-2x"},
 			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 		},
 	}
 	if err := cl.Create(ctx, svc); err != nil {
-		t.Fatalf("create InferenceService: %v", err)
+		t.Fatalf("create InferenceDeployment: %v", err)
 	}
 
 	deadline := time.Now().Add(15 * time.Second)
@@ -171,7 +171,7 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 				t.Fatalf("expected custom SPI resolvers to be invoked: model=%d flavor=%d",
 					modelRes.calls.Load(), flavorRes.calls.Load())
 			}
-			var gotSvc v1.InferenceService
+			var gotSvc v1.InferenceDeployment
 			if err := cl.Get(ctx, types.NamespacedName{Namespace: "default", Name: "spi-demo"}, &gotSvc); err == nil &&
 				gotSvc.Status.ActiveModelDigest == "sha256:spidigest" &&
 				gotSvc.Status.Flavor == "custom-flavor-2x" {

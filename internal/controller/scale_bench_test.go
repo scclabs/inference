@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 // indexedCacheClient mirrors controller-runtime CacheReader.List by serving
@@ -72,10 +72,10 @@ func (ic *indexedCacheClient) List(ctx context.Context, list client.ObjectList, 
 					return err
 				}
 				switch typed := list.(type) {
-				case *v1.InferenceServiceList:
-					typed.Items = make([]v1.InferenceService, 0, len(items))
+				case *v1.InferenceDeploymentList:
+					typed.Items = make([]v1.InferenceDeployment, 0, len(items))
 					for _, it := range items {
-						typed.Items = append(typed.Items, *it.(*v1.InferenceService))
+						typed.Items = append(typed.Items, *it.(*v1.InferenceDeployment))
 					}
 					return nil
 				}
@@ -92,19 +92,19 @@ func benchScheme() *runtime.Scheme {
 	return s
 }
 
-func makeBenchInferenceServices(n int) []client.Object {
+func makeBenchInferenceDeployments(n int) []client.Object {
 	objs := make([]client.Object, n)
 	for i := range n {
 		flavor := fmt.Sprintf("flavor-%d", i%100)
 		if i < 5 {
 			flavor = "flavor-target"
 		}
-		objs[i] = &v1.InferenceService{
+		objs[i] = &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      fmt.Sprintf("svc-%d", i),
 				Namespace: fmt.Sprintf("ns-%d", i%50),
 			},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				FlavorRef: &v1.TypedObjectRef{Name: flavor},
 				Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 			},
@@ -123,14 +123,14 @@ func BenchmarkServicesForInstanceType_10000(b *testing.B) {
 
 func benchmarkServicesForInstanceType(b *testing.B, n int) {
 	s := benchScheme()
-	objs := makeBenchInferenceServices(n)
+	objs := makeBenchInferenceDeployments(n)
 	fc := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(objs...).
-		WithIndex(&v1.InferenceService{}, flavorRefIndex, indexInferenceServiceFlavor).
+		WithIndex(&v1.InferenceDeployment{}, flavorRefIndex, indexInferenceDeploymentFlavor).
 		Build()
-	c := newIndexedCacheClient(fc, flavorRefIndex, objs, indexInferenceServiceFlavor)
-	r := &InferenceServiceReconciler{Client: c, Scheme: s}
+	c := newIndexedCacheClient(fc, flavorRefIndex, objs, indexInferenceDeploymentFlavor)
+	r := &InferenceDeploymentReconciler{Client: c, Scheme: s}
 	ctx := context.Background()
 	flavor := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "flavor-target"}}
 
@@ -146,8 +146,8 @@ func benchmarkServicesForInstanceType(b *testing.B, n int) {
 
 func BenchmarkEqualServiceStatus(b *testing.B) {
 	now := metav1.NewTime(time.Unix(1700000000, 0))
-	a := &v1.InferenceServiceStatus{
-		Phase:              v1.ServicePhaseReady,
+	a := &v1.InferenceDeploymentStatus{
+		Phase:              v1.DeploymentPhaseReady,
 		ObservedGeneration: 12,
 		ActiveModelDigest:  "sha256:abcdef",
 		InferencePoolName:  "ipool-qwen3",
@@ -190,9 +190,9 @@ func makeHeavyPod(i int) *corev1.Pod {
 			Name:      fmt.Sprintf("pod-%d", i),
 			Namespace: fmt.Sprintf("ns-%d", i%50),
 			Labels: map[string]string{
-				v1.LabelManagedBy: v1.ManagedBy,
-				v1.LabelService:   fmt.Sprintf("svc-%d", i%100),
-				v1.LabelRole:      "serving",
+				v1.LabelManagedBy:  v1.ManagedBy,
+				v1.LabelDeployment: fmt.Sprintf("svc-%d", i%100),
+				v1.LabelRole:       "serving",
 			},
 			Annotations: map[string]string{
 				"kubectl.kubernetes.io/last-applied-configuration": strings.Repeat("y", 2048),

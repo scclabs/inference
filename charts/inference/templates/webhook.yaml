@@ -1,0 +1,107 @@
+{{- if .Values.webhook.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "inference.fullname" . }}-webhook-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+spec:
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: webhook-server
+  selector:
+    {{- include "inference.selectorLabels" . | nindent 4 }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "inference.fullname" . }}-selfsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "inference.fullname" . }}-serving-cert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+spec:
+  dnsNames:
+    - {{ include "inference.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc
+    - {{ include "inference.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: {{ include "inference.fullname" . }}-selfsigned
+  secretName: {{ include "inference.fullname" . }}-webhook-server-cert
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-validating" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "inference.fullname" . }}-serving-cert
+webhooks:
+  - name: vinferencedeployment.kb.io
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ include "inference.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-inference-scclabs-dev-v1alpha1-inferencedeployment
+        port: 443
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    sideEffects: None
+    rules:
+      - apiGroups: ["inference.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["inferencedeployments"]
+  - name: vinferenceroute.kb.io
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ include "inference.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-inference-scclabs-dev-v1alpha1-inferenceroute
+        port: 443
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    sideEffects: None
+    rules:
+      - apiGroups: ["inference.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["inferenceroutes"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-mutating" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "inference.fullname" . }}-serving-cert
+webhooks:
+  - name: minferencedeployment.kb.io
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: {{ include "inference.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-inference-scclabs-dev-v1alpha1-inferencedeployment
+        port: 443
+    failurePolicy: Ignore
+    sideEffects: None
+    rules:
+      - apiGroups: ["inference.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["inferencedeployments"]
+{{- end }}

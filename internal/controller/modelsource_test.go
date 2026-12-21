@@ -29,7 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 // Issue #77: a modelRef.name that resolves to no ModelArtifact must not be
@@ -39,10 +39,10 @@ import (
 var _ = Describe("Model source gate (issue #77)", func() {
 	const missingNS = "default"
 
-	newService := func(name string, src v1.ModelSource) *v1.InferenceService {
-		return &v1.InferenceService{
+	newService := func(name string, src v1.ModelSource) *v1.InferenceDeployment {
+		return &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: missingNS},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				DesiredState: v1.DesiredStateRunning,
 				ModelSource:  src,
 				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
@@ -68,12 +68,12 @@ var _ = Describe("Model source gate (issue #77)", func() {
 
 		key := types.NamespacedName{Name: name, Namespace: missingNS}
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseDegraded))
 		}, testTimeout, testInterval).Should(Succeed())
 
-		var cur v1.InferenceService
+		var cur v1.InferenceDeployment
 		Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
 
 		var dep appsv1.Deployment
@@ -114,7 +114,7 @@ var _ = Describe("Model source gate (issue #77)", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
 			cond := meta.FindStatusCondition(cur.Status.Conditions, "CacheReady")
 			g.Expect(cond).NotTo(BeNil())

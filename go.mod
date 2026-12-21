@@ -1,4 +1,4 @@
-module github.com/scclabs/infersvc
+module github.com/scclabs/inference
 
 go 1.26.0
 

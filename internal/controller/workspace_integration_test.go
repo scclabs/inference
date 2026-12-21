@@ -42,9 +42,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/modelhub"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/modelhub"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 // workspaceServicePolicyInterceptor simulates Workspace's workspace-service-policy
@@ -108,10 +108,10 @@ func workspaceIntegrationScheme(t *testing.T) *runtime.Scheme {
 //     graceful fallback to EPPMode=Disabled (Warning Event SharedEPPBlockedByPolicy,
 //     ClusterIP Service + Deployment created, no InferencePool, empty EPP/Pool status).
 //  3. Steady-state fingerprint-hit reconciles preserve empty Pool/EPP status with 0 applies.
-//  4. ModelRoute targeting that InferenceService with omitted backendKind automatically
+//  4. InferenceRoute targeting that InferenceDeployment with omitted backendKind automatically
 //     renders a Service backendRef (not a nonexistent InferencePool) and emits parentRefs[0]
 //     with gateway-system/shared + sectionName: https!
-func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.T) {
+func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndInferenceRoute(t *testing.T) {
 	ctx := context.Background()
 	s := workspaceIntegrationScheme(t)
 
@@ -148,9 +148,9 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 	}}
 	cm.SetGroupVersionKind(inferServicGVK(modelhub.KindClusterModel))
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen4-35b-a3b-eval", Namespace: "infra-llm", UID: "uid-eval", Generation: 1},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			DesiredState: v1.DesiredStateRunning,
 			ModelSource:  v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b", Version: "v1"}},
 			Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage, ServingPort: 8000},
@@ -158,14 +158,14 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 		},
 	}
 
-	route := &v1.ModelRoute{
+	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-llm-route", Namespace: "infra-llm", UID: "uid-route", Generation: 1},
-		Spec: v1.ModelRouteSpec{
-			ModelName:  "infra-llm/qwen4-35b-a3b",
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"infra-llm/qwen4-35b-a3b"},
 			GatewayRef: &v1.ObjectRef{Name: "shared", Namespace: "gateway-system"},
 			Hostnames:  []string{"qwen4.infra-llm.dev1.bz1.paratera.com"},
 			Backends: []v1.RouteBackend{
-				{ServiceRef: v1.ObjectRef{Name: "qwen4-35b-a3b-eval"}, Weight: 100},
+				{DeploymentRef: v1.ObjectRef{Name: "qwen4-35b-a3b-eval"}, Weight: 100},
 			},
 		},
 	}
@@ -179,14 +179,14 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 		Build()
 
 	recorder := events.NewFakeRecorder(16)
-	svcRec := &InferenceServiceReconciler{
+	svcRec := &InferenceDeploymentReconciler{
 		Client:                  cl,
 		APIReader:               cl,
 		Scheme:                  s,
 		Recorder:                recorder,
 		Fingerprints:            NewFingerprintCache(),
 		DefaultEPPMode:          v1.EPPModeShared,
-		SharedEPPServiceRef:     &v1.ObjectRef{Namespace: "infersvc-system", Name: "infersvc-shared-epp"},
+		SharedEPPServiceRef:     &v1.ObjectRef{Namespace: "inference-system", Name: "inference-shared-epp"},
 		DisableWorkspaceAdapter: true,
 		DisableKEDAIntegration:  true,
 		DisableGangIntegration:  true,
@@ -205,12 +205,12 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 	if got := applies.Load(); got != 0 {
 		t.Fatalf("expected 0 child resource applies while WarmingCache with no existing workload, got %d", got)
 	}
-	var gotSvc v1.InferenceService
+	var gotSvc v1.InferenceDeployment
 	if err := cl.Get(ctx, svcReq.NamespacedName, &gotSvc); err != nil {
 		t.Fatalf("get svc: %v", err)
 	}
-	if gotSvc.Status.Phase != v1.ServicePhaseWarmingCache {
-		t.Fatalf("phase = %q, want %q", gotSvc.Status.Phase, v1.ServicePhaseWarmingCache)
+	if gotSvc.Status.Phase != v1.DeploymentPhaseWarmingCache {
+		t.Fatalf("phase = %q, want %q", gotSvc.Status.Phase, v1.DeploymentPhaseWarmingCache)
 	}
 	if gotSvc.Status.InferencePoolName != "" || gotSvc.Status.EPPServiceEndpoint != "" {
 		t.Fatalf("expected empty InferencePool/EPP status during WarmingCache, got pool=%q epp=%q",
@@ -232,7 +232,7 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 	if err := cl.Get(ctx, svcReq.NamespacedName, &gotSvc); err != nil {
 		t.Fatalf("get svc after Ready: %v", err)
 	}
-	if gotSvc.Status.Phase != v1.ServicePhaseStarting {
+	if gotSvc.Status.Phase != v1.DeploymentPhaseStarting {
 		t.Fatalf("phase = %q, want Starting", gotSvc.Status.Phase)
 	}
 	if gotSvc.Status.InferencePoolName != "" || gotSvc.Status.EPPServiceEndpoint != "" {
@@ -266,12 +266,12 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 		t.Fatalf("expected Deployment created: %v", err)
 	}
 	var extSvc corev1.Service
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: inferpack.EPPName(svc.Name)}, &extSvc); !apierrors.IsNotFound(err) {
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: compiler.EPPName(svc.Name)}, &extSvc); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ExternalName Service absent, got err=%v", err)
 	}
 	ipool := &unstructured.Unstructured{}
 	ipool.SetGroupVersionKind(inferencePoolGVK)
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: inferpack.InferencePoolName(svc.Name)}, ipool); !apierrors.IsNotFound(err) {
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: compiler.InferencePoolName(svc.Name)}, ipool); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected InferencePool absent after SharedEPP fallback, got err=%v", err)
 	}
 
@@ -291,8 +291,8 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 			gotSvc.Status.InferencePoolName, gotSvc.Status.EPPServiceEndpoint)
 	}
 
-	// --- Step 4 (PLAT-009 + PLAT-010): ModelRoute renders Service backend + parentRef sectionName ---
-	routeRec := &ModelRouteReconciler{
+	// --- Step 4 (PLAT-009 + PLAT-010): InferenceRoute renders Service backend + parentRef sectionName ---
+	routeRec := &InferenceRouteReconciler{
 		Client:                    cl,
 		APIReader:                 cl,
 		Scheme:                    s,
@@ -303,19 +303,19 @@ func TestWorkspaceEndToEndWarmingCacheSharedEPPFallbackAndModelRoute(t *testing.
 	}
 	routeReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "infra-llm", Name: "infra-llm-route"}}
 	if _, err := routeRec.Reconcile(ctx, routeReq); err != nil {
-		t.Fatalf("ModelRoute reconcile failed: %v", err)
+		t.Fatalf("InferenceRoute reconcile failed: %v", err)
 	}
-	var gotRoute v1.ModelRoute
+	var gotRoute v1.InferenceRoute
 	if err := cl.Get(ctx, routeReq.NamespacedName, &gotRoute); err != nil {
-		t.Fatalf("get ModelRoute: %v", err)
+		t.Fatalf("get InferenceRoute: %v", err)
 	}
-	if gotRoute.Status.Phase != v1.ModelRouteReady {
-		t.Fatalf("ModelRoute phase = %q (%s), want Ready", gotRoute.Status.Phase, gotRoute.Status.Message)
+	if gotRoute.Status.Phase != v1.InferenceRouteReady {
+		t.Fatalf("InferenceRoute phase = %q (%s), want Ready", gotRoute.Status.Phase, gotRoute.Status.Message)
 	}
 
 	hr := &unstructured.Unstructured{}
 	hr.SetGroupVersionKind(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"})
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: inferpack.HTTPRouteName(route.Name)}, hr); err != nil {
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "infra-llm", Name: compiler.HTTPRouteName(route.Name)}, hr); err != nil {
 		t.Fatalf("get HTTPRoute: %v", err)
 	}
 	parentRefs, _, _ := unstructured.NestedSlice(hr.Object, "spec", "parentRefs")
@@ -339,9 +339,9 @@ func TestHelmChartGatewayDefaultFlags(t *testing.T) {
 	if err != nil {
 		t.Skip("helm binary not found in PATH")
 	}
-	chartDir := filepath.Join("..", "..", "charts", "infersvc")
-	cmd := exec.Command(helmBin, "template", "infersvc", chartDir,
-		"--namespace", "infersvc-system",
+	chartDir := filepath.Join("..", "..", "charts", "inference")
+	cmd := exec.Command(helmBin, "template", "inference", chartDir,
+		"--namespace", "inference-system",
 		"--set", "gateway.defaultName=shared",
 		"--set", "gateway.defaultNamespace=gateway-system",
 		"--set", "gateway.defaultSectionName=https",

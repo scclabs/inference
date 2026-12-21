@@ -128,5 +128,5 @@ jobs:
           prev="$(git describe --tags --abbrev=0 "${REF_NAME}^" 2>/dev/null || true)"
           args=()
           if [[ -n "$prev" ]]; then args+=(--notes-start-tag "$prev"); fi
-          gh release create "$REF_NAME" "dist/infersvc-${version}.tgz" \
+          gh release create "$REF_NAME" "dist/inference-${version}.tgz" \
             --verify-tag --generate-notes --title "$REF_NAME" "${args[@]}"

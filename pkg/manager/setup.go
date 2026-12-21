@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package manager provides embeddable controller-runtime setup helpers so
-// downstream Go operators can compose infersvc controllers with custom SPI
+// downstream Go operators can compose inference controllers with custom SPI
 // resolvers without forking this repository.
 package manager
 
@@ -26,17 +26,17 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/activity"
-	"github.com/scclabs/infersvc/internal/controller"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/activity"
+	"github.com/scclabs/inference/internal/controller"
+	"github.com/scclabs/inference/pkg/compiler"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 // CacheConfig tunes controller-runtime informer cache scoping and memory stripping.
 type CacheConfig = controller.CacheConfig
 
-// CacheOptions builds memory-optimized informer cache options for infersvc managers.
+// CacheOptions builds memory-optimized informer cache options for inference managers.
 func CacheOptions(cfg CacheConfig) cache.Options {
 	return controller.CacheOptions(cfg)
 }
@@ -55,7 +55,7 @@ func DefaultUnhealthyNodeTaints() []string {
 	return out
 }
 
-// Options configures infersvc controllers, webhooks, integrations, security policy,
+// Options configures inference controllers, webhooks, integrations, security policy,
 // and pluggable SPI implementations.
 type Options struct {
 	Now                            func() time.Time
@@ -81,7 +81,7 @@ type Options struct {
 	EnablePrometheusActivityProbe  bool
 	ActivityProbePromQL            string
 	ActivityProbeWindow            time.Duration
-	SecurityPolicy                 inferpack.SecurityPolicy
+	SecurityPolicy                 compiler.SecurityPolicy
 	PropagateLabelPrefixes         []string
 	PropagateAnnotationPrefixes    []string
 	TenantLabelKey                 string
@@ -94,13 +94,13 @@ type Options struct {
 	ModelResolver  spi.ModelSourceResolver
 	FlavorResolver spi.FlavorResolver
 	ActivityProbe  spi.ActivityProbe
-	EngineProfiles *inferpack.EngineProfileRegistry
+	EngineProfiles *compiler.EngineProfileRegistry
 }
 
-// RegisterControllers attaches all infersvc controllers (and optional admission webhooks)
+// RegisterControllers attaches all inference controllers (and optional admission webhooks)
 // to mgr using opts.
 func RegisterControllers(mgr ctrl.Manager, opts Options) error {
-	recorder := mgr.GetEventRecorder("infersvc")
+	recorder := mgr.GetEventRecorder("inference")
 
 	activityProbe := opts.ActivityProbe
 	if activityProbe == nil && opts.EnablePrometheusActivityProbe {
@@ -112,7 +112,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		}
 	}
 
-	if err := (&controller.InferenceServiceReconciler{
+	if err := (&controller.InferenceDeploymentReconciler{
 		Client:                         mgr.GetClient(),
 		APIReader:                      mgr.GetAPIReader(),
 		Scheme:                         mgr.GetScheme(),
@@ -151,10 +151,10 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
 		UnhealthyNodeTaints:            opts.UnhealthyNodeTaints,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup inferenceservice controller: %w", err)
+		return fmt.Errorf("setup inferencedeployment controller: %w", err)
 	}
 
-	if err := (&controller.ModelRouteReconciler{
+	if err := (&controller.InferenceRouteReconciler{
 		Client:                    mgr.GetClient(),
 		APIReader:                 mgr.GetAPIReader(),
 		Scheme:                    mgr.GetScheme(),
@@ -169,27 +169,27 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultGatewaySectionName: opts.DefaultGatewaySectionName,
 		DefaultModelHeader:        opts.DefaultModelHeader,
 	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup modelroute controller: %w", err)
+		return fmt.Errorf("setup inferenceroute controller: %w", err)
 	}
 
 	if opts.EnableWebhooks {
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
-			WithDefaulter(&controller.InferenceServiceDefaulter{
+		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
+			WithDefaulter(&controller.InferenceDeploymentDefaulter{
 				TotalShards:     opts.TotalShards,
 				StampShardLabel: opts.EnableShardLabelFilter,
 			}).
-			WithValidator(&controller.InferenceServiceValidator{
+			WithValidator(&controller.InferenceDeploymentValidator{
 				Reader:         mgr.GetAPIReader(),
 				SecurityPolicy: opts.SecurityPolicy,
 				EngineProfiles: opts.EngineProfiles,
 			}).
 			Complete(); err != nil {
-			return fmt.Errorf("setup inferenceservice webhook: %w", err)
+			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
 		}
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.ModelRoute{}).
-			WithValidator(&controller.ModelRouteValidator{}).
+		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
+			WithValidator(&controller.InferenceRouteValidator{}).
 			Complete(); err != nil {
-			return fmt.Errorf("setup modelroute webhook: %w", err)
+			return fmt.Errorf("setup inferenceroute webhook: %w", err)
 		}
 	}
 

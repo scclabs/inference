@@ -34,10 +34,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/metrics"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	infersvcmanager "github.com/scclabs/infersvc/pkg/manager"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/metrics"
+	"github.com/scclabs/inference/pkg/compiler"
+	inferencemanager "github.com/scclabs/inference/pkg/manager"
 )
 
 var (
@@ -103,8 +103,8 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", false,
 		"Serve metrics over HTTPS with Kubernetes TokenReview/SubjectAccessReview auth.")
-	flag.BoolVar(&enablePerServiceMetrics, "enable-per-service-metrics", true,
-		"Emit high-cardinality per-service Prometheus gauges alongside aggregated infersvc_services_by_phase.")
+	flag.BoolVar(&enablePerServiceMetrics, "enable-per-deployment-metrics", true,
+		"Emit high-cardinality per-deployment Prometheus gauges alongside aggregated inference_services_by_phase.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server.")
@@ -112,25 +112,25 @@ func main() {
 	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 100, "Maximum sustained QPS to the Kubernetes API server.")
 	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 200, "Maximum burst requests to the Kubernetes API server.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8, "Maximum concurrent reconciles per controller.")
-	flag.StringVar(&prometheusAddress, "prometheus-address", inferpack.DefaultPrometheusAddress,
+	flag.StringVar(&prometheusAddress, "prometheus-address", compiler.DefaultPrometheusAddress,
 		"Default Prometheus server address for KEDA autoscaling triggers.")
 	flag.StringVar(&defaultEPPMode, "default-epp-mode", string(v1.EPPModeDedicated),
-		"Default EPP mode for InferenceServices: Dedicated, Shared, or Disabled.")
-	flag.StringVar(&sharedEPPService, "shared-epp-service", "infersvc-system/infersvc-shared-epp",
+		"Default EPP mode for InferenceDeployments: Dedicated, Shared, or Disabled.")
+	flag.StringVar(&sharedEPPService, "shared-epp-service", "inference-system/inference-shared-epp",
 		"Namespace/Name of the shared EPP Service when default-epp-mode or eppMode is Shared.")
 	flag.StringVar(&defaultGatewayName, "default-gateway-name", "",
-		"Default Gateway name for ModelRoute HTTPRoutes when spec.gatewayRef.name is omitted.")
+		"Default Gateway name for InferenceRoute HTTPRoutes when spec.gatewayRef.name is omitted.")
 	flag.StringVar(&defaultGatewayNamespace, "default-gateway-namespace", "",
-		"Default Gateway namespace for ModelRoute HTTPRoutes when spec.gatewayRef is omitted.")
+		"Default Gateway namespace for InferenceRoute HTTPRoutes when spec.gatewayRef is omitted.")
 	flag.StringVar(&defaultGatewaySectionName, "default-gateway-section-name", "",
 		"Default parentRefs[0].sectionName for HTTPRoutes when gatewaySectionName is omitted.")
-	flag.StringVar(&defaultModelHeader, "default-model-header", inferpack.DefaultModelHeaderName,
+	flag.StringVar(&defaultModelHeader, "default-model-header", compiler.DefaultModelHeaderName,
 		"Default HTTP header key used to match logical model names in HTTPRoutes (use '-' to disable).")
 	flag.IntVar(&shardID, "shard-id", 0,
 		"Zero-based shard index for horizontally sharded managers (-1 parses StatefulSet POD_NAME ordinal).")
 	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
 	flag.BoolVar(&enableShardLabelFilter, "enable-shard-label-filter", false,
-		"Scope CRD informer caches to infer.scclabs.dev/shard=<shard-id> for linear 100k+ memory scaling.")
+		"Scope CRD informer caches to inference.scclabs.dev/shard=<shard-id> for linear 100k+ memory scaling.")
 	flag.StringVar(&watchNamespaces, "watch-namespaces", "",
 		"Optional comma-separated list of namespaces to watch (empty watches all namespaces).")
 	flag.BoolVar(&enableModelHubAdapter, "enable-modelhub-adapter", false,
@@ -154,22 +154,22 @@ func main() {
 	flag.DurationVar(&activityProbeWindow, "activity-probe-window", 5*time.Minute,
 		"Lookback window used by PrometheusActivityProbe.")
 	flag.StringVar(&propagateLabelPrefixes, "propagate-label-prefixes",
-		strings.Join(inferpack.DefaultPropagateLabelPrefixes, ","),
-		"Comma-separated label prefixes propagated from InferenceService metadata to workload Pods.")
+		strings.Join(compiler.DefaultPropagateLabelPrefixes, ","),
+		"Comma-separated label prefixes propagated from InferenceDeployment metadata to workload Pods.")
 	flag.StringVar(&propagateAnnotationPrefixes, "propagate-annotation-prefixes",
-		strings.Join(inferpack.DefaultPropagateAnnotationPrefixes, ","),
-		"Comma-separated annotation prefixes propagated from InferenceService metadata to workload Pods.")
+		strings.Join(compiler.DefaultPropagateAnnotationPrefixes, ","),
+		"Comma-separated annotation prefixes propagated from InferenceDeployment metadata to workload Pods.")
 	flag.StringVar(&tenantLabelKey, "tenant-label-key", "",
 		"Optional metadata label key used for TenantCacheSalt before falling back to namespace.")
-	flag.StringVar(&spotTolerationKey, "spot-toleration-key", inferpack.DefaultSpotTolerationKey,
-		"Node taint key automatically tolerated by capacityPolicy=Preemptible InferenceServices.")
+	flag.StringVar(&spotTolerationKey, "spot-toleration-key", compiler.DefaultSpotTolerationKey,
+		"Node taint key automatically tolerated by capacityPolicy=Preemptible InferenceDeployments.")
 	flag.StringVar(&defaultRDMAMode, "default-rdma-mode", v1.RDMAModeIB,
 		"Default RDMA networking mode when WorkerResources.RDMAMode is omitted (IB, Multus, or HostNetwork).")
 	flag.StringVar(
-		&defaultStorageInitializerImage, "default-storage-initializer-image", inferpack.DefaultModelFetcherImage,
+		&defaultStorageInitializerImage, "default-storage-initializer-image", compiler.DefaultModelFetcherImage,
 		"Default container image used for spec.modelSource.storageUri initialization when fetcherImage is omitted.")
 	flag.StringVar(&unhealthyNodeTaints, "unhealthy-node-taints",
-		strings.Join(infersvcmanager.DefaultUnhealthyNodeTaints(), ","),
+		strings.Join(inferencemanager.DefaultUnhealthyNodeTaints(), ","),
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
 	flag.StringVar(&allowedFetcherPrefixes, "allowed-fetcher-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.modelSource.fetcherImage.")
@@ -184,13 +184,13 @@ func main() {
 	flag.BoolVar(&enforceCSIDriverAllowlist, "enforce-csi-driver-allowlist", false,
 		"Reject inline CSI volumes unless their driver is listed in --allowed-csi-drivers.")
 	flag.BoolVar(&allowCustomPromAddr, "allow-custom-prometheus-address", true,
-		"Allow InferenceServices to override spec.autoscaling.prometheusAddress.")
+		"Allow InferenceDeployments to override spec.autoscaling.prometheusAddress.")
 	flag.BoolVar(&allowCustomMetricQueries, "allow-custom-metric-queries", true,
-		"Allow InferenceServices to supply custom PromQL in spec.autoscaling.customMetricQueries.")
+		"Allow InferenceDeployments to supply custom PromQL in spec.autoscaling.customMetricQueries.")
 	flag.BoolVar(&allowTenantHostNetwork, "allow-tenant-host-network", false,
-		"Allow tenant InferenceServices to request rdmaMode=HostNetwork without a cluster-scoped flavorRef.")
+		"Allow tenant InferenceDeployments to request rdmaMode=HostNetwork without a cluster-scoped flavorRef.")
 	flag.BoolVar(&requireSecretMountLabel, "require-secret-mount-label", false,
-		"Require Secrets mounted by InferenceService to carry infer.scclabs.dev/allow-mount=true.")
+		"Require Secrets mounted by InferenceDeployment to carry inference.scclabs.dev/allow-mount=true.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -199,7 +199,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	metrics.SetPerServiceMetricsEnabled(enablePerServiceMetrics)
 
-	resolvedShardID := infersvcmanager.ResolveShardID(shardID, os.Getenv("POD_NAME"))
+	resolvedShardID := inferencemanager.ResolveShardID(shardID, os.Getenv("POD_NAME"))
 
 	var tlsOpts []func(*tls.Config)
 	if !enableHTTP2 {
@@ -221,17 +221,17 @@ func main() {
 	restCfg.QPS = float32(kubeAPIQPS)
 	restCfg.Burst = kubeAPIBurst
 
-	leaderElectionID := "infer.scclabs.dev"
+	leaderElectionID := "inference.scclabs.dev"
 	if totalShards > 1 {
-		leaderElectionID = "infer.scclabs.dev-shard-" + strings.TrimSpace(os.Getenv("POD_NAME"))
-		if leaderElectionID == "infer.scclabs.dev-shard-" {
-			leaderElectionID = "infer.scclabs.dev-shard"
+		leaderElectionID = "inference.scclabs.dev-shard-" + strings.TrimSpace(os.Getenv("POD_NAME"))
+		if leaderElectionID == "inference.scclabs.dev-shard-" {
+			leaderElectionID = "inference.scclabs.dev-shard"
 		}
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
-		Cache: infersvcmanager.CacheOptions(infersvcmanager.CacheConfig{
+		Cache: inferencemanager.CacheOptions(inferencemanager.CacheConfig{
 			EnableNodeCache:        enableHardwareFaultHealing,
 			WatchNamespaces:        splitCSV(watchNamespaces),
 			ShardID:                resolvedShardID,
@@ -253,7 +253,7 @@ func main() {
 		sharedEPPRef = &v1.ObjectRef{Namespace: parts[0], Name: parts[1]}
 	}
 
-	if err := infersvcmanager.RegisterControllers(mgr, infersvcmanager.Options{
+	if err := inferencemanager.RegisterControllers(mgr, inferencemanager.Options{
 		MaxConcurrentReconciles:       maxConcurrentReconciles,
 		DefaultPrometheusAddress:      prometheusAddress,
 		DefaultEPPMode:                v1.EPPMode(defaultEPPMode),
@@ -276,7 +276,7 @@ func main() {
 		EnablePrometheusActivityProbe: enablePrometheusActivityProbe,
 		ActivityProbePromQL:           activityProbePromQL,
 		ActivityProbeWindow:           activityProbeWindow,
-		SecurityPolicy: inferpack.SecurityPolicy{
+		SecurityPolicy: compiler.SecurityPolicy{
 			AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
 			AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
 			AllowedSidecarImagePrefixes: splitCSV(allowedSidecarPrefixes),

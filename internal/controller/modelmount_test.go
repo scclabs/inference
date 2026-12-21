@@ -37,9 +37,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/modelhub"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/modelhub"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 // noKindReader reports the ModelHub group as unserved, the way a RESTMapper
@@ -222,20 +222,20 @@ func modelArtifact() *unstructured.Unstructured {
 	return obj
 }
 
-func modelService() *v1.InferenceService {
-	return &v1.InferenceService{
+func modelService() *v1.InferenceDeployment {
+	return &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen2-svc", Namespace: "team-a"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen2"}},
 		},
 	}
 }
 
-func mountReconciler(t *testing.T, objs ...client.Object) *InferenceServiceReconciler {
+func mountReconciler(t *testing.T, objs ...client.Object) *InferenceDeploymentReconciler {
 	t.Helper()
 	s := modelhubScheme(t)
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
-	return &InferenceServiceReconciler{
+	return &InferenceDeploymentReconciler{
 		Client: c,
 		Scheme: s,
 		Now:    func() time.Time { return time.Unix(0, 0) },
@@ -279,9 +279,9 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 	}}
 	cm.SetGroupVersionKind(inferServicGVK(modelhub.KindClusterModel))
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen4-svc", Namespace: "ai-serving", UID: "uid-qwen4", Generation: 1},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			DesiredState:    v1.DesiredStateRunning,
 			ModelSource:     v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen4-35b-a3b"}},
 			Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
@@ -296,7 +296,7 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 		WithObjects(ns, pool, cm, svc).
 		Build()
 
-	r := &InferenceServiceReconciler{
+	r := &InferenceDeploymentReconciler{
 		Client:                    c,
 		APIReader:                 c,
 		Scheme:                    s,
@@ -317,12 +317,12 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 	if res.RequeueAfter <= 0 {
 		t.Fatalf("expected RequeueAfter > 0 while Preparing, got %+v", res)
 	}
-	var gotSvc v1.InferenceService
+	var gotSvc v1.InferenceDeployment
 	if err := c.Get(ctx, req.NamespacedName, &gotSvc); err != nil {
 		t.Fatalf("get svc: %v", err)
 	}
-	if gotSvc.Status.Phase != v1.ServicePhaseWarmingCache {
-		t.Fatalf("phase = %q, want %q", gotSvc.Status.Phase, v1.ServicePhaseWarmingCache)
+	if gotSvc.Status.Phase != v1.DeploymentPhaseWarmingCache {
+		t.Fatalf("phase = %q, want %q", gotSvc.Status.Phase, v1.DeploymentPhaseWarmingCache)
 	}
 	var dep appsv1.Deployment
 	if err := c.Get(ctx, req.NamespacedName, &dep); !apierrors.IsNotFound(err) {
@@ -352,7 +352,7 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 	}
 	var foundVol, foundMount bool
 	for _, vol := range dep.Spec.Template.Spec.Volumes {
-		if vol.Name == inferpack.DefaultModelVolumeName && vol.PersistentVolumeClaim != nil {
+		if vol.Name == compiler.DefaultModelVolumeName && vol.PersistentVolumeClaim != nil {
 			foundVol = true
 			if vol.PersistentVolumeClaim.ClaimName != "modelhub-pool-public-vast" || !vol.PersistentVolumeClaim.ReadOnly {
 				t.Fatalf("model volume = %+v, want readOnly claim modelhub-pool-public-vast", vol.PersistentVolumeClaim)
@@ -360,7 +360,7 @@ func TestReconcileClusterModelPreparingThenReadyMountsShadowPVC(t *testing.T) {
 		}
 	}
 	for _, vm := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if vm.Name == inferpack.DefaultModelVolumeName {
+		if vm.Name == compiler.DefaultModelVolumeName {
 			foundMount = true
 			if vm.SubPath != "qwen4-35b-a3b/v1" || !vm.ReadOnly {
 				t.Fatalf("model volumeMount = %+v, want readOnly subPath qwen4-35b-a3b/v1", vm)

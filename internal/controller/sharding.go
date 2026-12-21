@@ -28,7 +28,7 @@ import (
 
 // ResolveShardID determines the active shard index. When configuredShardID < 0
 // (StatefulSet auto-ordinal mode), it parses the trailing "-<ordinal>" suffix
-// from podName (e.g. "infersvc-2" -> 2), falling back to 0.
+// from podName (e.g. "inference-2" -> 2), falling back to 0.
 func ResolveShardID(configuredShardID int, podName string) int {
 	if configuredShardID >= 0 {
 		return configuredShardID

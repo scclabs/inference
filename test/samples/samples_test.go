@@ -146,11 +146,11 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 	}
 
 	// Defaults declared with kubebuilder markers must be applied by the apiserver.
-	t.Run("defaults applied to minimal InferenceService", func(t *testing.T) {
+	t.Run("defaults applied to minimal InferenceDeployment", func(t *testing.T) {
 		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_inferenceservice.yaml")).GroupVersionKind())
+		obj.SetGroupVersionKind(decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml")).GroupVersionKind())
 		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "qwen3-32b-minimal"}, obj); err != nil {
-			t.Fatalf("get minimal InferenceService: %v", err)
+			t.Fatalf("get minimal InferenceDeployment: %v", err)
 		}
 		want := map[string]string{
 			"spec.desiredState":              "Running",
@@ -172,8 +172,8 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 
 	// Negative controls: the same client must reject objects that violate the schema,
 	// otherwise the positive results above would prove nothing.
-	t.Run("rejects InferenceService without engine.image", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_inferenceservice.yaml"))
+	t.Run("rejects InferenceDeployment without engine.image", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
 		obj.SetName("invalid-no-image")
 		if err := unstructured.SetNestedField(obj.Object, map[string]any{}, "spec", "engine"); err != nil {
 			t.Fatalf("set engine: %v", err)
@@ -184,8 +184,8 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects ModelRoute without backends", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "infer_v1alpha2_modelroute.yaml"))
+	t.Run("rejects InferenceRoute without backends", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferenceroute.yaml"))
 		obj.SetName("invalid-no-backends")
 		if err := unstructured.SetNestedSlice(obj.Object, []any{}, "spec", "backends"); err != nil {
 			t.Fatalf("set backends: %v", err)

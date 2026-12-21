@@ -31,9 +31,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/workspace"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/workspace"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
@@ -42,16 +42,16 @@ const (
 	testInterval    = 100 * time.Millisecond
 )
 
-var _ = Describe("InferSvc controllers", func() {
-	It("reconciles InferenceService deployments, EPP, KEDA-absent condition (no CPU HPA), and stop", func() {
+var _ = Describe("Inference controllers", func() {
+	It("reconciles InferenceDeployment deployments, EPP, KEDA-absent condition (no CPU HPA), and stop", func() {
 		minRep := int32(2)
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "llama-chat",
 				Namespace: "default",
 				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
 			},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{
 					Type:  v1.EngineVLLM,
 					Image: testEngineImage,
@@ -80,9 +80,9 @@ var _ = Describe("InferSvc controllers", func() {
 		})
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStarting))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStarting))
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
 			g.Expect(cur.Status.InferencePoolName).To(Equal("ipool-llama-chat"))
 			cond := meta.FindStatusCondition(cur.Status.Conditions, condAutoscalingReady)
@@ -99,16 +99,16 @@ var _ = Describe("InferSvc controllers", func() {
 
 		var eppSvc corev1.Service
 		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSvc)
+			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSvc)
 		}, testTimeout, testInterval).Should(Succeed())
 
 		var eppSA corev1.ServiceAccount
 		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSA)
+			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSA)
 		}, testTimeout, testInterval).Should(Succeed())
 		var eppRole rbacv1.Role
 		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: inferpack.EPPName(svc.Name), Namespace: svc.Namespace}, &eppRole)
+			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppRole)
 		}, testTimeout, testInterval).Should(Succeed())
 
 		// Verify NO broken CPU HPA fallback was created when KEDA CRD is absent.
@@ -116,7 +116,7 @@ var _ = Describe("InferSvc controllers", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &hpa))).To(BeTrue())
 
 		Eventually(func() error {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			if err := k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur); err != nil {
 				return err
 			}
@@ -125,29 +125,29 @@ var _ = Describe("InferSvc controllers", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStopped))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStopped))
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(0)))
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
-	It("reconciles ModelRoute", func() {
-		servingSvc := &v1.InferenceService{
+	It("reconciles InferenceRoute", func() {
+		servingSvc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-serving-pool", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Image: testEngineImage},
 			},
 		}
 		Expect(k8sClient.Create(ctx, servingSvc)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, servingSvc) })
 
-		mroute := &v1.ModelRoute{
+		mroute := &v1.InferenceRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-public", Namespace: "default"},
-			Spec: v1.ModelRouteSpec{
+			Spec: v1.InferenceRouteSpec{
 				ModelNames: []string{"qwen-72b"},
 				Backends: []v1.RouteBackend{
-					{ServiceRef: v1.ObjectRef{Name: servingSvc.Name}, Weight: 100},
+					{DeploymentRef: v1.ObjectRef{Name: servingSvc.Name}, Weight: 100},
 				},
 			},
 		}
@@ -155,10 +155,10 @@ var _ = Describe("InferSvc controllers", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, mroute) })
 
 		Eventually(func(g Gomega) {
-			var cur v1.ModelRoute
+			var cur v1.InferenceRoute
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: mroute.Name, Namespace: mroute.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ModelRouteReady))
-			g.Expect(cur.Status.HTTPRouteName).To(Equal("mroute-qwen-public"))
+			g.Expect(cur.Status.Phase).To(Equal(v1.InferenceRouteReady))
+			g.Expect(cur.Status.HTTPRouteName).To(Equal("iroute-qwen-public"))
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 })

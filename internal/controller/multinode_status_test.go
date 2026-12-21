@@ -25,8 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 var leaderWorkerSetGVK = schema.GroupVersionKind{
@@ -39,9 +39,9 @@ var _ = Describe("MultiNode replica status", func() {
 			name = "multi-node-pod-units"
 			ns   = "default"
 		)
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
 					Mode:                 v1.TopologyMultiNode,
@@ -56,7 +56,7 @@ var _ = Describe("MultiNode replica status", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
 
 		By("rendering the LeaderWorkerSet with group count and group size")
-		lws := getLeaderWorkerSet(inferpack.LeaderWorkerSetName(name), ns)
+		lws := getLeaderWorkerSet(compiler.LeaderWorkerSetName(name), ns)
 		groups, found, err := unstructured.NestedInt64(lws.Object, "spec", "replicas")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue())
@@ -68,34 +68,34 @@ var _ = Describe("MultiNode replica status", func() {
 
 		By("starting with 2 groups desired and no group ready")
 		Eventually(func(g Gomega) {
-			cur := getInferenceService(name, ns)
+			cur := getInferenceDeployment(name, ns)
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(4)), "2 groups x 2 Pods")
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(0)))
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStarting))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStarting))
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("reporting one ready group as two ready Pods while still Starting")
-		setLeaderWorkerSetReadyGroups(inferpack.LeaderWorkerSetName(name), ns, 1)
+		setLeaderWorkerSetReadyGroups(compiler.LeaderWorkerSetName(name), ns, 1)
 		Eventually(func(g Gomega) {
-			cur := getInferenceService(name, ns)
+			cur := getInferenceDeployment(name, ns)
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(2)), "1 ready group x 2 Pods")
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(4)))
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseStarting))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStarting))
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("becoming Ready when every desired Pod is ready")
-		setLeaderWorkerSetReadyGroups(inferpack.LeaderWorkerSetName(name), ns, 2)
+		setLeaderWorkerSetReadyGroups(compiler.LeaderWorkerSetName(name), ns, 2)
 		Eventually(func(g Gomega) {
-			cur := getInferenceService(name, ns)
+			cur := getInferenceDeployment(name, ns)
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(4)))
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseReady))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseReady))
 			g.Expect(cur.Status.ReadySince).NotTo(BeNil())
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 })
 
-func getInferenceService(name, namespace string) *v1.InferenceService {
-	var cur v1.InferenceService
+func getInferenceDeployment(name, namespace string) *v1.InferenceDeployment {
+	var cur v1.InferenceDeployment
 	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, &cur)).To(Succeed())
 	return &cur
 }

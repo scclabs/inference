@@ -33,53 +33,53 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/modelhub"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/modelhub"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
-func TestCrossNamespaceModelRouteHijackBlockedAndOptInAllowed(t *testing.T) {
+func TestCrossNamespaceInferenceRouteHijackBlockedAndOptInAllowed(t *testing.T) {
 	s := modelhubScheme(t)
 	ctx := context.Background()
 
-	victimSvc := &v1.InferenceService{
+	victimSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "victim-llm", Namespace: "tenant-victim"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
 	}
-	attackerRoute := &v1.ModelRoute{
+	attackerRoute := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "hijack-route", Namespace: "tenant-evil"},
-		Spec: v1.ModelRouteSpec{
-			ModelName: "Qwen/Qwen3-32B",
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"Qwen/Qwen3-32B"},
 			Backends: []v1.RouteBackend{{
-				ServiceRef: v1.ObjectRef{Namespace: "tenant-victim", Name: "victim-llm"},
-				Weight:     100,
+				DeploymentRef: v1.ObjectRef{Namespace: "tenant-victim", Name: "victim-llm"},
+				Weight:        100,
 			}},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&v1.ModelRoute{}).
+		WithStatusSubresource(&v1.InferenceRoute{}).
 		WithObjects(victimSvc, attackerRoute).
 		Build()
-	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
+	r := &InferenceRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attackerRoute)}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	var got v1.ModelRoute
+	var got v1.InferenceRoute
 	if err := c.Get(ctx, client.ObjectKeyFromObject(attackerRoute), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ModelRouteDegraded {
-		t.Fatalf("expected ModelRouteDegraded when cross-namespace backend has no policy, got %q", got.Status.Phase)
+	if got.Status.Phase != v1.InferenceRouteDegraded {
+		t.Fatalf("expected InferenceRouteDegraded when cross-namespace backend has no policy, got %q", got.Status.Phase)
 	}
 	cond := meta.FindStatusCondition(got.Status.Conditions, condReady)
 	if cond == nil || cond.Reason != crossNamespaceDeniedReason {
 		t.Fatalf("expected Ready=False/%s, got %+v", crossNamespaceDeniedReason, cond)
 	}
 
-	// Explicit opt-in on target InferenceService allows routing.
+	// Explicit opt-in on target InferenceDeployment allows routing.
 	victimSvc.Annotations = map[string]string{v1.AnnotationAllowedNamespaces: "tenant-evil"}
 	if err := c.Update(ctx, victimSvc); err != nil {
 		t.Fatal(err)
@@ -90,8 +90,8 @@ func TestCrossNamespaceModelRouteHijackBlockedAndOptInAllowed(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(attackerRoute), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ModelRouteReady {
-		t.Fatalf("expected ModelRouteReady after explicit target opt-in, got %q (%s)", got.Status.Phase, got.Status.Message)
+	if got.Status.Phase != v1.InferenceRouteReady {
+		t.Fatalf("expected InferenceRouteReady after explicit target opt-in, got %q (%s)", got.Status.Phase, got.Status.Message)
 	}
 }
 
@@ -107,16 +107,16 @@ func TestCrossNamespaceModelSourceInfoLeakBlocked(t *testing.T) {
 	}}
 	secretArt.SetGroupVersionKind(inferServicGVK("ModelArtifact"))
 
-	attackerSvc := &v1.InferenceService{
+	attackerSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "probe-svc", Namespace: "tenant-evil"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Namespace: "tenant-victim", Name: "private-weights"}},
 			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(secretArt, attackerSvc).Build()
-	r := &InferenceServiceReconciler{Client: c, APIReader: c, Scheme: s, Now: time.Now}
+	r := &InferenceDeploymentReconciler{Client: c, APIReader: c, Scheme: s, Now: time.Now}
 
 	res, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
 	if err != nil {
@@ -167,43 +167,43 @@ func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
 		"spec": map[string]any{
 			"from": []any{map[string]any{
 				"group":     v1.GroupVersion.Group,
-				"kind":      "ModelRoute",
+				"kind":      "InferenceRoute",
 				"namespace": "tenant-a",
 			}},
 			"to": []any{map[string]any{
 				"group": v1.GroupVersion.Group,
-				"kind":  "InferenceService",
+				"kind":  "InferenceDeployment",
 				"name":  "shared-llm",
 			}},
 		},
 	}}
 	grant.SetGroupVersionKind(grantGVK)
 
-	route := &v1.ModelRoute{
+	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "allowed-route", Namespace: "tenant-a"},
-		Spec: v1.ModelRouteSpec{
-			ModelName: "Qwen/Qwen3",
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"Qwen/Qwen3"},
 			Backends: []v1.RouteBackend{{
-				ServiceRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"},
-				Weight:     100,
+				DeploymentRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"},
+				Weight:        100,
 			}},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&v1.ModelRoute{}).
+		WithStatusSubresource(&v1.InferenceRoute{}).
 		WithObjects(grant, route).
 		Build()
-	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
+	r := &InferenceRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	var got v1.ModelRoute
+	var got v1.InferenceRoute
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(route), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1.ModelRouteReady {
-		t.Fatalf("expected ModelRouteReady with ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
+	if got.Status.Phase != v1.InferenceRouteReady {
+		t.Fatalf("expected InferenceRouteReady with ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
 	}
 }
 
@@ -250,7 +250,7 @@ func TestCacheTransformStripsHeavyFields(t *testing.T) {
 	if opts.DefaultTransform == nil {
 		t.Fatal("expected DefaultTransform to be set")
 	}
-	_ = inferpack.DefaultServingPort
+	_ = compiler.DefaultServingPort
 }
 
 func TestServiceDriftPredicateIgnoresUnchangedGeneration(t *testing.T) {
@@ -274,7 +274,7 @@ func TestServiceDriftPredicateIgnoresUnchangedGeneration(t *testing.T) {
 	}
 }
 
-func TestModelRouteWatchIndexAndSharedGateway(t *testing.T) {
+func TestInferenceRouteWatchIndexAndSharedGateway(t *testing.T) {
 	s := modelhubScheme(t)
 	gwGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
 	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
@@ -285,30 +285,30 @@ func TestModelRouteWatchIndexAndSharedGateway(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. ModelRoute index + watch mapping reconciles on target InferenceService / ReferenceGrant change.
-	targetSvc := &v1.InferenceService{
+	// 1. InferenceRoute index + watch mapping reconciles on target InferenceDeployment / ReferenceGrant change.
+	targetSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
 	}
-	unrelatedSvc := &v1.InferenceService{
+	unrelatedSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "other-llm", Namespace: "infer-shared"},
-		Spec:       v1.InferenceServiceSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
 	}
-	route := &v1.ModelRoute{
+	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "tenant-route", Namespace: "tenant-a"},
-		Spec: v1.ModelRouteSpec{
-			ModelName: "shared",
-			Backends:  []v1.RouteBackend{{ServiceRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"}, Weight: 100}},
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"shared"},
+			Backends:   []v1.RouteBackend{{DeploymentRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"}, Weight: 100}},
 		},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).
-		WithIndex(&v1.ModelRoute{}, modelRouteServiceIndex, indexModelRouteServices).
-		WithIndex(&v1.ModelRoute{}, modelRouteTargetNSIndex, indexModelRouteTargetNamespaces).
+		WithIndex(&v1.InferenceRoute{}, inferenceRouteDeploymentIndex, indexInferenceRouteServices).
+		WithIndex(&v1.InferenceRoute{}, inferenceRouteTargetNSIndex, indexInferenceRouteTargetNamespaces).
 		WithObjects(targetSvc, unrelatedSvc, route).
 		Build()
 
-	mrRec := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
+	mrRec := &InferenceRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if reqs := mrRec.routesForService(ctx, targetSvc); len(reqs) != 1 || reqs[0].Name != "tenant-route" {
 		t.Fatalf("routesForService(targetSvc) = %v, want [tenant-a/tenant-route]", reqs)
 	}

@@ -28,8 +28,8 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func regressionScheme(t *testing.T) *runtime.Scheme {
@@ -46,23 +46,23 @@ func regressionScheme(t *testing.T) *runtime.Scheme {
 
 func TestUnownedPDRouterCleanupSkipsForeignDeployment(t *testing.T) {
 	s := regressionScheme(t)
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "llm", Namespace: "team-a", UID: types.UID("uid-llm")},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM},
 		},
 	}
 	foreignRouter := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: inferpack.PDRouterName("llm"), Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: compiler.PDRouterName("llm"), Namespace: "team-a"},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, foreignRouter).Build()
-	r := &InferenceServiceReconciler{Client: cl, Scheme: s}
+	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s}
 
-	if _, err := r.reconcileCompiledPlan(context.Background(), svc, v1.TopologySingleNode, inferpack.ModelMountSpec{}, true, time.Now()); err != nil {
+	if _, err := r.reconcileCompiledPlan(context.Background(), svc, v1.TopologySingleNode, compiler.ModelMountSpec{}, nil, true, time.Now()); err != nil {
 		t.Fatalf("reconcileCompiledPlan: %v", err)
 	}
 	var stillThere appsv1.Deployment
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: inferpack.PDRouterName("llm")}, &stillThere); err != nil {
-		t.Fatalf("unowned Deployment %s must not be deleted: %v", inferpack.PDRouterName("llm"), err)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: compiler.PDRouterName("llm")}, &stillThere); err != nil {
+		t.Fatalf("unowned Deployment %s must not be deleted: %v", compiler.PDRouterName("llm"), err)
 	}
 }

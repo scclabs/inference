@@ -1,15 +1,18 @@
-## Sample CRs for the infer.scclabs.dev/v1alpha2 API.
+## Sample CRs for the inference.scclabs.dev/v1alpha1 API.
 resources:
-- infer_v1alpha2_clusterinferenceflavor.yaml
-- infer_v1alpha2_inferenceservice.yaml
-- infer_v1alpha2_inferenceservice_oci_flavor.yaml
-- infer_v1alpha2_inferenceservice_hardened.yaml
-- infer_v1alpha2_inferenceservice_custom.yaml
-- infer_v1alpha2_inferenceservice_external_flavor.yaml
-- infer_v1alpha2_inferenceservice_multinode.yaml
-- infer_v1alpha2_inferenceservice_sglang_multinode.yaml
-- infer_v1alpha2_inferenceservice_disaggregated.yaml
-- infer_v1alpha2_inferenceservice_multilora_sidecar.yaml
-- infer_v1alpha2_inferenceservice_rl_headless.yaml
-- infer_v1alpha2_modelroute.yaml
+- inference_v1alpha1_clusterinferenceflavor.yaml
+- inference_v1alpha1_inferencedeployment.yaml
+- inference_v1alpha1_inferencedeployment_oci_flavor.yaml
+- inference_v1alpha1_inferencedeployment_hardened.yaml
+- inference_v1alpha1_inferencedeployment_custom.yaml
+- inference_v1alpha1_inferencedeployment_external_flavor.yaml
+- inference_v1alpha1_inferencedeployment_multinode.yaml
+- inference_v1alpha1_inferencedeployment_sglang_multinode.yaml
+- inference_v1alpha1_inferencedeployment_disaggregated.yaml
+- inference_v1alpha1_inferencedeployment_multilora_sidecar.yaml
+- inference_v1alpha1_inferencedeployment_rl_headless.yaml
+- inference_v1alpha1_inferencedeployment_kv_offload.yaml
+- inference_v1alpha1_inferencedeployment_vemlp_hetero_pd.yaml
+- inference_v1alpha1_inferenceroute.yaml
+- inference_v1alpha1_inferenceroute_mirror_failover.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

@@ -12,8 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/modelhub"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/modelhub"
 )
 
 // Issue #24: while the ModelCache is not Ready the service is in WarmingCache
@@ -50,9 +50,9 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		Expect(k8sClient.Create(ctx, cache)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cache) })
 
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: warmSvcName, Namespace: warmNS},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: warmArtifact}},
 				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
@@ -68,12 +68,12 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		key := types.NamespacedName{Name: warmSvcName, Namespace: warmNS}
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseWarmingCache))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseWarmingCache))
 		}, testTimeout, testInterval).Should(Succeed())
 
-		var cur v1.InferenceService
+		var cur v1.InferenceDeployment
 		Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
 
 		var dep appsv1.Deployment
@@ -115,9 +115,9 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		Expect(k8sClient.Create(ctx, cache)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cache) })
 
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: liveSvcName, Namespace: warmNS},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: liveArtifact}},
 				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				Topology: v1.InferTopologySpec{
@@ -143,9 +143,9 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 			g.Expect(k8sClient.Status().Update(ctx, &dep)).To(Succeed())
 		}, testTimeout, testInterval).Should(Succeed())
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseReady))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseReady))
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(2)))
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -158,16 +158,16 @@ var _ = Describe("Warmup gate (issue #24)", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
 			cur.Spec.Topology.Replicas = 3
 			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
 		}, testTimeout, testInterval).Should(Succeed())
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, key, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseWarmingCache))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseWarmingCache))
 			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(3)))
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(2)))
 		}, testTimeout, testInterval).Should(Succeed())

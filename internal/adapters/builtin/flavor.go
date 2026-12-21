@@ -24,9 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 // FlavorResolver reads built-in cluster-scoped ClusterInferenceFlavor resources in
@@ -46,25 +46,25 @@ func IsBuiltinClusterFlavor(ref v1.TypedObjectRef) bool {
 }
 
 // ResolveFlavor implements spi.FlavorResolver.
-func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (inferpack.InstanceTypeShape, string, error) {
+func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (compiler.InstanceTypeShape, string, error) {
 	if !IsBuiltinClusterFlavor(ref) {
 		if r.Fallback != nil {
 			return r.Fallback.ResolveFlavor(ctx, ref)
 		}
-		return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
+		return compiler.InstanceTypeShape{}, "", fmt.Errorf(
 			"no flavor adapter configured for %s/%s %q", ref.APIGroup, ref.Kind, ref.Name)
 	}
 	if r.Reader == nil {
-		return inferpack.InstanceTypeShape{}, "", fmt.Errorf("ClusterInferenceFlavor reader is not configured")
+		return compiler.InstanceTypeShape{}, "", fmt.Errorf("ClusterInferenceFlavor reader is not configured")
 	}
 	name := strings.TrimSpace(ref.Name)
 	var flavor v1.ClusterInferenceFlavor
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: name}, &flavor); err != nil {
-		return inferpack.InstanceTypeShape{}, "", fmt.Errorf("read ClusterInferenceFlavor %s: %w", name, err)
+		return compiler.InstanceTypeShape{}, "", fmt.Errorf("read ClusterInferenceFlavor %s: %w", name, err)
 	}
-	shape, err := inferpack.ShapeFromClusterInferenceFlavor(&flavor)
+	shape, err := compiler.ShapeFromClusterInferenceFlavor(&flavor)
 	if err != nil {
-		return inferpack.InstanceTypeShape{}, "", err
+		return compiler.InstanceTypeShape{}, "", err
 	}
 	return shape, flavor.ResourceVersion, nil
 }

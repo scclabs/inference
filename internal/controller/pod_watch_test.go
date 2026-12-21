@@ -30,7 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 // Only Pod events that reflect workload health, fault isolation, or disruption reach the queue.
@@ -38,7 +38,7 @@ var _ = Describe("Pod watch filtering", func() {
 	podWith := func(service, role string, phase corev1.PodPhase) *corev1.Pod {
 		labels := map[string]string{v1.LabelRole: role}
 		if service != "" {
-			labels[v1.LabelService] = service
+			labels[v1.LabelDeployment] = service
 		}
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", Labels: labels},
@@ -89,9 +89,9 @@ var _ = Describe("Pod watch filtering", func() {
 	})
 
 	Describe("request mapping", func() {
-		r := &InferenceServiceReconciler{}
+		r := &InferenceDeploymentReconciler{}
 
-		It("maps a Pod to the InferenceService named by its service label", func() {
+		It("maps a Pod to the InferenceDeployment named by its service label", func() {
 			requests := r.servicesForPod(ctx, podWith("my-svc", "serving", corev1.PodRunning))
 			Expect(requests).To(HaveLen(1))
 			Expect(requests[0].Namespace).To(Equal("default"))
@@ -139,14 +139,14 @@ var _ = Describe("Pod watch filtering", func() {
 			Expect(stripped.Spec.Containers).To(BeEmpty())
 			Expect(stripped.ManagedFields).To(BeEmpty())
 			Expect(stripped.Status.Phase).To(Equal(corev1.PodRunning))
-			Expect(stripped.Labels).To(HaveKeyWithValue(v1.LabelService, "svc-1"))
+			Expect(stripped.Labels).To(HaveKeyWithValue(v1.LabelDeployment, "svc-1"))
 		})
 
 		It("leaves CRD objects unfiltered by label selector", func() {
 			opts := CacheOptions(CacheConfig{EnableNodeCache: true})
 			for obj := range opts.ByObject {
 				switch obj.(type) {
-				case *v1.InferenceService, *v1.ModelRoute:
+				case *v1.InferenceDeployment, *v1.InferenceRoute:
 					Fail("CRD objects must not be filtered by label selector in default CacheOptions")
 				}
 			}

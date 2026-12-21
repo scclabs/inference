@@ -30,9 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/workspace"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/workspace"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func TestInferencePoolApplyResultTreatsOnlyNoKindMatchAsCRDAbsent(t *testing.T) {
@@ -120,13 +120,13 @@ func findCondition(t *testing.T, conds []metav1.Condition, typ string) metav1.Co
 var _ = Describe("InferencePool on the served v1 schema", func() {
 	It("creates an inference.networking.k8s.io/v1 InferencePool and reports InferencePoolSynced", func() {
 		minRep := int32(1)
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pool-v1",
 				Namespace: "default",
 				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
 			},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{
 					Type:  v1.EngineVLLM,
 					Image: testEngineImage,
@@ -150,13 +150,13 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 				Group: "inference.networking.k8s.io", Version: "v1", Kind: "InferencePool",
 			})
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: inferpack.InferencePoolName(svc.Name), Namespace: svc.Namespace,
+				Name: compiler.InferencePoolName(svc.Name), Namespace: svc.Namespace,
 			}, pool)).To(Succeed())
 			g.Expect(pool.GetAPIVersion()).To(Equal("inference.networking.k8s.io/v1"))
 		}, testTimeout, testInterval).Should(Succeed())
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
 			cond := meta.FindStatusCondition(cur.Status.Conditions, "InferencePoolReady")
 			g.Expect(cond).NotTo(BeNil())

@@ -27,8 +27,8 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
@@ -40,7 +40,7 @@ const (
 )
 
 // PrometheusActivityProbe queries a Prometheus-compatible endpoint to determine
-// whether an InferenceService has handled recent traffic, falling back to
+// whether an InferenceDeployment has handled recent traffic, falling back to
 // AnnotationHeartbeatProbe when an annotation heartbeat is also present.
 type PrometheusActivityProbe struct {
 	ServerAddress string
@@ -63,7 +63,7 @@ type promQueryResponse struct {
 }
 
 // LastActiveTime implements spi.ActivityProbe.
-func (p *PrometheusActivityProbe) LastActiveTime(ctx context.Context, svc *v1.InferenceService) (*time.Time, error) {
+func (p *PrometheusActivityProbe) LastActiveTime(ctx context.Context, svc *v1.InferenceDeployment) (*time.Time, error) {
 	if svc == nil {
 		return nil, nil
 	}
@@ -74,7 +74,7 @@ func (p *PrometheusActivityProbe) LastActiveTime(ctx context.Context, svc *v1.In
 		return annTS, nil
 	}
 	if !p.SkipSSRFCheck {
-		if err := inferpack.ValidateHTTPURLNoSSRF(addr); err != nil {
+		if err := compiler.ValidateHTTPURLNoSSRF(addr); err != nil {
 			return annTS, fmt.Errorf("invalid activity probe Prometheus address: %w", err)
 		}
 	}
