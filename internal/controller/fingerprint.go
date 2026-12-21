@@ -137,8 +137,6 @@ type serviceFingerprintInput struct {
 	Flavor          string
 	InstanceType    string
 	InstanceTypeRV  string
-	CronMin         int32
-	CronMax         int32
 	EPPMode         string
 	SharedEPP       string
 	GangProvider    string
@@ -179,8 +177,6 @@ func computeServiceFingerprint(in serviceFingerprintInput) string {
 	writeStr(in.Flavor)
 	writeStr(in.InstanceType)
 	writeStr(in.InstanceTypeRV)
-	writeInt(int64(in.CronMin))
-	writeInt(int64(in.CronMax))
 	writeStr(in.EPPMode)
 	writeStr(in.SharedEPP)
 	writeStr(in.GangProvider)

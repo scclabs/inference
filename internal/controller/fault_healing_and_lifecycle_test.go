@@ -242,7 +242,7 @@ func TestModelRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 		WithObjects(primary, fallback, route).
 		WithStatusSubresource(primary, fallback, route).
 		Build()
-	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s}
+	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: "qwen-route"}}
 
 	if _, err := r.Reconcile(context.Background(), req); err != nil {

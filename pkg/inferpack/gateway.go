@@ -18,26 +18,160 @@ package inferpack
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
-// DefaultRequestTimeoutSeconds is the default Gateway API HTTPRoute request timeout
-// suited for streaming LLM inference responses.
-const DefaultRequestTimeoutSeconds = int32(300)
+const (
+	// DefaultRequestTimeoutSeconds is the default Gateway API HTTPRoute request timeout
+	// suited for streaming LLM inference responses.
+	DefaultRequestTimeoutSeconds = int32(300)
+	// DefaultModelHeaderName is the standard upstream header key used to match logical
+	// model names across Envoy AI Gateway / Kgateway / GAIE Body-Based Routing.
+	DefaultModelHeaderName = "X-Gateway-Model-Name"
+	// DefaultRoutePathPrefix is the default OpenAI-compatible API path prefix.
+	DefaultRoutePathPrefix = "/v1"
+	// ModelHeaderDisabled disables header-based model matching when configured as modelHeaderName.
+	ModelHeaderDisabled = "-"
+	// InferenceExtensionGroup is the GAIE experimental API group (InferenceObjective / InferenceModelRewrite).
+	InferenceExtensionGroup = "inference.networking.x-k8s.io"
+
+	fieldValue  = "value"
+	fieldWeight = "weight"
+)
+
+var (
+	// HTTPRouteGVK identifies Gateway API v1 HTTPRoute resources.
+	HTTPRouteGVK = schema.GroupVersionKind{
+		Group:   "gateway.networking.k8s.io",
+		Version: "v1",
+		Kind:    "HTTPRoute",
+	}
+	// InferenceModelRewriteGVK identifies GAIE InferenceModelRewrite resources.
+	InferenceModelRewriteGVK = schema.GroupVersionKind{
+		Group:   InferenceExtensionGroup,
+		Version: "v1alpha2",
+		Kind:    "InferenceModelRewrite",
+	}
+)
 
 // HTTPRouteName returns the deterministic Gateway API HTTPRoute name for a ModelRoute.
 func HTTPRouteName(routeName string) string {
 	return "mroute-" + routeName
 }
 
+// ServiceHTTPRouteName returns the deterministic Gateway API HTTPRoute name for a
+// single-pool InferenceService using spec.expose.
+func ServiceHTTPRouteName(svcName string) string {
+	return "isvc-route-" + svcName
+}
+
+// ServiceModelRewriteName returns the deterministic GAIE InferenceModelRewrite name
+// for a single-pool InferenceService using spec.expose.match.emitInferenceModelRewrite.
+func ServiceModelRewriteName(svcName string) string {
+	return "isvc-rewrite-" + svcName
+}
+
+// ModelRouteRewriteName returns the deterministic GAIE InferenceModelRewrite name
+// for a ModelRoute using spec.match.emitInferenceModelRewrite.
+func ModelRouteRewriteName(routeName string) string {
+	return "mroute-rewrite-" + routeName
+}
+
+// EffectiveModelRouteModelNames returns the deduplicated list of logical model names
+// declared on route via spec.modelName and spec.modelNames.
+func EffectiveModelRouteModelNames(route *v1.ModelRoute) []string {
+	if route == nil {
+		return nil
+	}
+	var out []string
+	add := func(raw string) {
+		if s := strings.TrimSpace(raw); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	add(route.Spec.ModelName)
+	for _, n := range route.Spec.ModelNames {
+		add(n)
+	}
+	return out
+}
+
+// EffectiveServiceExposeModelNames returns the deduplicated logical model names
+// exposed by svc.Spec.Expose, defaulting to [svc.Name] when omitted.
+func EffectiveServiceExposeModelNames(svc *v1.InferenceService) []string {
+	if svc == nil || svc.Spec.Expose == nil {
+		return nil
+	}
+	var out []string
+	for _, raw := range svc.Spec.Expose.ModelNames {
+		if s := strings.TrimSpace(raw); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 && svc.Name != "" {
+		return []string{svc.Name}
+	}
+	return out
+}
+
+// ValidateRouteMatchSpec validates path prefix and model header settings.
+func ValidateRouteMatchSpec(path string, m *v1.RouteMatchSpec) error {
+	if m == nil {
+		return nil
+	}
+	if p := strings.TrimSpace(m.PathPrefix); p != "" {
+		if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, " \t\x00\r\n") {
+			return fmt.Errorf("%s.pathPrefix %q must start with '/' and contain no whitespace", path, m.PathPrefix)
+		}
+	}
+	if h := strings.TrimSpace(m.ModelHeaderName); h != "" && h != ModelHeaderDisabled {
+		if strings.ContainsAny(h, " \t:\x00\r\n") {
+			return fmt.Errorf("%s.modelHeaderName %q contains invalid HTTP header characters", path, m.ModelHeaderName)
+		}
+	}
+	return nil
+}
+
+// ValidateServiceExposeSpec validates InferenceService.spec.expose.
+func ValidateServiceExposeSpec(expose *v1.InferExposeSpec) error {
+	if expose == nil {
+		return nil
+	}
+	if expose.RequestTimeoutSeconds < 0 {
+		return fmt.Errorf("spec.expose.requestTimeoutSeconds must be non-negative")
+	}
+	if sec := strings.TrimSpace(expose.GatewaySectionName); sec != "" {
+		if len(sec) > 253 || strings.ContainsAny(sec, "\x00\r\n") {
+			return fmt.Errorf("spec.expose.gatewaySectionName %q is invalid", expose.GatewaySectionName)
+		}
+	}
+	for i, name := range expose.ModelNames {
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\x00\r\n") {
+			return fmt.Errorf("spec.expose.modelNames[%d] %q is invalid", i, name)
+		}
+	}
+	return ValidateRouteMatchSpec("spec.expose.match", expose.Match)
+}
+
 // ValidateModelRoute checks semantic validity of a ModelRoute spec.
 func ValidateModelRoute(route *v1.ModelRoute) error {
-	if strings.TrimSpace(route.Spec.ModelName) == "" {
-		return fmt.Errorf("spec.modelName must not be empty")
+	if len(EffectiveModelRouteModelNames(route)) == 0 {
+		return fmt.Errorf("spec.modelName or spec.modelNames must specify at least one model name")
+	}
+	for i, name := range route.Spec.ModelNames {
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\x00\r\n") {
+			return fmt.Errorf("spec.modelNames[%d] %q is invalid", i, name)
+		}
+	}
+	if err := ValidateRouteMatchSpec("spec.match", route.Spec.Match); err != nil {
+		return err
 	}
 	if len(route.Spec.Backends) == 0 {
 		return fmt.Errorf("spec.backends must define at least one backend")
@@ -70,7 +204,7 @@ func ValidateModelRoute(route *v1.ModelRoute) error {
 }
 
 // HTTPRouteOptions configures dynamic port resolution, backend kind overrides,
-// default Gateway parentRef fields, and automatic failover for RenderHTTPRoute.
+// default Gateway parentRef fields, model header key, and automatic failover for RenderHTTPRoute.
 type HTTPRouteOptions struct {
 	FailoverActive bool
 	// BackendPorts maps "<namespace>/<serviceName>" to the target InferenceService's EffectiveServingPort.
@@ -84,51 +218,81 @@ type HTTPRouteOptions struct {
 	// FallbackBackendKind optionally sets the effective fallback RouteBackendKind when
 	// route.Spec.FallbackBackendKind is omitted.
 	FallbackBackendKind v1.RouteBackendKind
-	// DefaultGatewayName overrides the default Gateway name ("infersvc-ai-gateway")
-	// when route.Spec.GatewayRef.Name is omitted.
+	// DefaultGatewayName sets the Gateway name when route.Spec.GatewayRef.Name is omitted.
+	// When both are empty, RenderHTTPRoute returns nil (no hardcoded gateway name fallback).
 	DefaultGatewayName string
-	// DefaultGatewayNamespace overrides the default Gateway namespace (route.Namespace)
-	// when route.Spec.GatewayRef.Name is omitted.
+	// DefaultGatewayNamespace sets the Gateway namespace when route.Spec.GatewayRef.Name is omitted.
 	DefaultGatewayNamespace string
 	// DefaultGatewaySectionName sets parentRefs[0].sectionName when route.Spec.GatewaySectionName is omitted.
 	DefaultGatewaySectionName string
+	// DefaultModelHeader sets the header key matched against model names when spec.match.modelHeaderName is empty.
+	DefaultModelHeader string
 }
 
-func renderHTTPRouteParentRef(route *v1.ModelRoute, opts HTTPRouteOptions) map[string]any {
-	gwName := strings.TrimSpace(opts.DefaultGatewayName)
-	if gwName == "" {
-		gwName = "infersvc-ai-gateway"
-	}
-	gwNS := strings.TrimSpace(opts.DefaultGatewayNamespace)
+// ServiceExposeOptions configures 1:1 HTTPRoute rendering for InferenceService.spec.expose.
+type ServiceExposeOptions struct {
+	DefaultEPPMode            v1.EPPMode
+	BackendKind               v1.RouteBackendKind
+	DefaultGatewayName        string
+	DefaultGatewayNamespace   string
+	DefaultGatewaySectionName string
+	DefaultModelHeader        string
+}
+
+// ResolveGatewayParentRef resolves the target Gateway (name, namespace, optional sectionName)
+// without falling back to any hardcoded private gateway name. Returns (nil, false) when
+// neither explicitRef.Name nor defaultName is configured.
+func ResolveGatewayParentRef(
+	ownerNamespace string,
+	explicitRef *v1.ObjectRef,
+	explicitSection string,
+	defaultName, defaultNS, defaultSection string,
+) (map[string]any, bool) {
+	gwName := strings.TrimSpace(defaultName)
+	gwNS := strings.TrimSpace(defaultNS)
 	if gwNS == "" {
-		gwNS = route.Namespace
+		gwNS = ownerNamespace
 	}
-	if route.Spec.GatewayRef != nil && strings.TrimSpace(route.Spec.GatewayRef.Name) != "" {
-		gwName = strings.TrimSpace(route.Spec.GatewayRef.Name)
-		if ns := strings.TrimSpace(route.Spec.GatewayRef.Namespace); ns != "" {
+	if explicitRef != nil && strings.TrimSpace(explicitRef.Name) != "" {
+		gwName = strings.TrimSpace(explicitRef.Name)
+		if ns := strings.TrimSpace(explicitRef.Namespace); ns != "" {
 			gwNS = ns
 		} else {
-			gwNS = route.Namespace
+			gwNS = ownerNamespace
 		}
+	}
+	if gwName == "" {
+		return nil, false
 	}
 	parentRef := map[string]any{
 		fieldName:      gwName,
 		fieldNamespace: gwNS,
 	}
-	gwSection := strings.TrimSpace(route.Spec.GatewaySectionName)
+	gwSection := strings.TrimSpace(explicitSection)
 	if gwSection == "" {
-		gwSection = strings.TrimSpace(opts.DefaultGatewaySectionName)
+		gwSection = strings.TrimSpace(defaultSection)
 	}
 	if gwSection != "" {
 		parentRef["sectionName"] = gwSection
 	}
-	return parentRef
+	return parentRef, true
 }
 
 // RenderHTTPRoute compiles a ModelRoute into a Gateway API v1 HTTPRoute with
-// resolved per-backend ports, zero-leak fallback weights, and visibility annotations.
+// resolved per-backend ports, zero-leak fallback weights, and configurable header matching.
+// Returns nil when neither spec.gatewayRef.name nor opts.DefaultGatewayName is configured.
 func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
-	parentRef := renderHTTPRouteParentRef(route, opts)
+	parentRef, ok := ResolveGatewayParentRef(
+		route.Namespace,
+		route.Spec.GatewayRef,
+		route.Spec.GatewaySectionName,
+		opts.DefaultGatewayName,
+		opts.DefaultGatewayNamespace,
+		opts.DefaultGatewaySectionName,
+	)
+	if !ok {
+		return nil
+	}
 
 	hasFallback := route.Spec.FallbackServiceRef != nil && route.Spec.FallbackServiceRef.Name != ""
 	effectiveFailover := opts.FailoverActive && hasFallback
@@ -179,90 +343,253 @@ func RenderHTTPRoute(route *v1.ModelRoute, opts HTTPRouteOptions) *unstructured.
 		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight, fbPort))
 	}
 
-	rule := map[string]any{
-		"matches": []any{map[string]any{
-			"path": map[string]any{fieldType: "PathPrefix", "value": "/v1"},
-			"headers": []any{map[string]any{
-				fieldName: "x-infersvc-model",
-				"value":   route.Spec.ModelName,
+	annotations := maps.Clone(route.Spec.RouteAnnotations)
+	if route.Spec.Visibility != "" {
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		if _, exists := annotations[v1.AnnotationVisibility]; !exists {
+			annotations[v1.AnnotationVisibility] = string(route.Spec.Visibility)
+		}
+	}
+
+	return renderHTTPRouteObject(
+		route.Namespace,
+		HTTPRouteName(route.Name),
+		map[string]any{
+			v1.LabelManagedBy:               v1.ManagedBy,
+			"infer.scclabs.dev/model-route": route.Name,
+		},
+		annotations,
+		parentRef,
+		route.Spec.Hostnames,
+		EffectiveModelRouteModelNames(route),
+		route.Spec.Match,
+		opts.DefaultModelHeader,
+		backendRefs,
+		route.Spec.RequestTimeoutSeconds,
+		route.Spec.BackendRequestTimeoutSeconds,
+		route.Spec.CORS,
+	)
+}
+
+// RenderServiceHTTPRoute compiles a single-pool InferenceService.spec.expose into a
+// Gateway API v1 HTTPRoute (isvc-route-<name>). Returns nil when expose is disabled,
+// the service is Stopped, or neither spec.expose.gatewayRef.name nor opts.DefaultGatewayName is set.
+func RenderServiceHTTPRoute(svc *v1.InferenceService, opts ServiceExposeOptions) *unstructured.Unstructured {
+	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
+		svc.Spec.DesiredState == v1.DesiredStateStopped {
+		return nil
+	}
+	expose := svc.Spec.Expose
+	parentRef, ok := ResolveGatewayParentRef(
+		svc.Namespace,
+		expose.GatewayRef,
+		expose.GatewaySectionName,
+		opts.DefaultGatewayName,
+		opts.DefaultGatewayNamespace,
+		opts.DefaultGatewaySectionName,
+	)
+	if !ok {
+		return nil
+	}
+
+	kind := opts.BackendKind
+	if kind == "" {
+		if EffectiveEPPMode(svc, opts.DefaultEPPMode) == v1.EPPModeDisabled {
+			kind = v1.RouteBackendService
+		} else {
+			kind = v1.RouteBackendInferencePool
+		}
+	}
+	backendRefs := []any{
+		renderHTTPRouteBackendRef(svc.Name, svc.Namespace, kind, 100, EffectiveServingPort(svc)),
+	}
+
+	return renderHTTPRouteObject(
+		svc.Namespace,
+		ServiceHTTPRouteName(svc.Name),
+		map[string]any{
+			v1.LabelManagedBy: v1.ManagedBy,
+			v1.LabelAppName:   svc.Name,
+			v1.LabelService:   svc.Name,
+		},
+		maps.Clone(expose.RouteAnnotations),
+		parentRef,
+		expose.Hostnames,
+		EffectiveServiceExposeModelNames(svc),
+		expose.Match,
+		opts.DefaultModelHeader,
+		backendRefs,
+		expose.RequestTimeoutSeconds,
+		0,
+		nil,
+	)
+}
+
+// RenderInferenceModelRewrite builds a GAIE InferenceModelRewrite object mapping
+// logical model names onto targetPoolName.
+func RenderInferenceModelRewrite(
+	namespace, name, targetPoolName string,
+	modelNames []string,
+	labels map[string]any,
+) *unstructured.Unstructured {
+	if strings.TrimSpace(targetPoolName) == "" || len(modelNames) == 0 {
+		return nil
+	}
+	rules := make([]any, 0, len(modelNames))
+	for _, m := range modelNames {
+		rules = append(rules, map[string]any{
+			"matches": []any{map[string]any{
+				fieldType:  "Exact",
+				fieldValue: m,
 			}},
-		}},
+			"targets": []any{map[string]any{
+				"modelRewrite": m,
+				fieldWeight:    int64(100),
+			}},
+		})
+	}
+	return newNamespacedUnstructured(
+		InferenceModelRewriteGVK.GroupVersion().String(),
+		InferenceModelRewriteGVK.Kind,
+		name,
+		namespace,
+		labels,
+		map[string]any{
+			"poolRef": map[string]any{
+				"group":   InferencePoolGroup,
+				fieldName: targetPoolName,
+			},
+			"rules": rules,
+		},
+	)
+}
+
+func renderHTTPRouteObject(
+	namespace, name string,
+	labels map[string]any,
+	annotations map[string]string,
+	parentRef map[string]any,
+	hostnames []string,
+	modelNames []string,
+	match *v1.RouteMatchSpec,
+	defaultModelHeader string,
+	backendRefs []any,
+	reqTimeout, backendTimeout int32,
+	cors *v1.RouteCORSSpec,
+) *unstructured.Unstructured {
+	rule := map[string]any{
+		"matches":     buildHTTPRouteMatches(modelNames, match, defaultModelHeader),
 		"backendRefs": backendRefs,
 	}
 
-	reqTimeout := route.Spec.RequestTimeoutSeconds
 	if reqTimeout == 0 {
 		reqTimeout = DefaultRequestTimeoutSeconds
 	}
 	timeouts := map[string]any{
 		"request": fmt.Sprintf("%ds", reqTimeout),
 	}
-	if route.Spec.BackendRequestTimeoutSeconds > 0 {
-		timeouts["backendRequest"] = fmt.Sprintf("%ds", route.Spec.BackendRequestTimeoutSeconds)
+	if backendTimeout > 0 {
+		timeouts["backendRequest"] = fmt.Sprintf("%ds", backendTimeout)
 	}
 	rule["timeouts"] = timeouts
 
-	if cors := route.Spec.CORS; cors != nil {
-		corsMap := map[string]any{}
-		if len(cors.AllowOrigins) > 0 {
-			origins := make([]any, len(cors.AllowOrigins))
-			for i, o := range cors.AllowOrigins {
-				origins[i] = o
-			}
-			corsMap["allowOrigins"] = origins
-		}
-		if len(cors.AllowMethods) > 0 {
-			methods := make([]any, len(cors.AllowMethods))
-			for i, m := range cors.AllowMethods {
-				methods[i] = m
-			}
-			corsMap["allowMethods"] = methods
-		}
-		if len(cors.AllowHeaders) > 0 {
-			headers := make([]any, len(cors.AllowHeaders))
-			for i, h := range cors.AllowHeaders {
-				headers[i] = h
-			}
-			corsMap["allowHeaders"] = headers
-		}
-		if cors.MaxAgeSeconds > 0 {
-			corsMap["maxAge"] = int64(cors.MaxAgeSeconds)
-		}
-		rule["filters"] = []any{map[string]any{
-			fieldType: "CORS",
-			"cors":    corsMap,
-		}}
+	if filter := buildCORSFilter(cors); filter != nil {
+		rule["filters"] = []any{filter}
 	}
 
 	specMap := map[string]any{
 		"parentRefs": []any{parentRef},
 		"rules":      []any{rule},
 	}
-	if len(route.Spec.Hostnames) > 0 {
-		hosts := make([]any, len(route.Spec.Hostnames))
-		for i, h := range route.Spec.Hostnames {
+	if len(hostnames) > 0 {
+		hosts := make([]any, len(hostnames))
+		for i, h := range hostnames {
 			hosts[i] = h
 		}
 		specMap["hostnames"] = hosts
 	}
 
 	hr := newNamespacedUnstructured(
-		"gateway.networking.k8s.io/v1",
-		"HTTPRoute",
-		HTTPRouteName(route.Name),
-		route.Namespace,
-		map[string]any{
-			v1.LabelManagedBy:               v1.ManagedBy,
-			"infer.scclabs.dev/model-route": route.Name,
-		},
+		HTTPRouteGVK.GroupVersion().String(),
+		HTTPRouteGVK.Kind,
+		name,
+		namespace,
+		labels,
 		specMap,
 	)
-	if route.Spec.Visibility != "" {
-		hr.SetAnnotations(map[string]string{
-			v1.AnnotationVisibility: string(route.Spec.Visibility),
-		})
+	if len(annotations) > 0 {
+		hr.SetAnnotations(annotations)
 	}
 	return hr
+}
+
+func buildHTTPRouteMatches(modelNames []string, match *v1.RouteMatchSpec, defaultModelHeader string) []any {
+	pathPrefix := DefaultRoutePathPrefix
+	headerName := strings.TrimSpace(defaultModelHeader)
+	if match != nil {
+		if p := strings.TrimSpace(match.PathPrefix); p != "" {
+			pathPrefix = p
+		}
+		if h := strings.TrimSpace(match.ModelHeaderName); h != "" {
+			headerName = h
+		}
+	}
+	if headerName == "" {
+		headerName = DefaultModelHeaderName
+	}
+	if headerName == ModelHeaderDisabled || len(modelNames) == 0 {
+		return []any{map[string]any{
+			"path": map[string]any{fieldType: "PathPrefix", fieldValue: pathPrefix},
+		}}
+	}
+	matches := make([]any, 0, len(modelNames))
+	for _, model := range modelNames {
+		matches = append(matches, map[string]any{
+			"path": map[string]any{fieldType: "PathPrefix", fieldValue: pathPrefix},
+			"headers": []any{map[string]any{
+				fieldName:  headerName,
+				fieldValue: model,
+			}},
+		})
+	}
+	return matches
+}
+
+func buildCORSFilter(cors *v1.RouteCORSSpec) map[string]any {
+	if cors == nil {
+		return nil
+	}
+	corsMap := map[string]any{}
+	if len(cors.AllowOrigins) > 0 {
+		origins := make([]any, len(cors.AllowOrigins))
+		for i, o := range cors.AllowOrigins {
+			origins[i] = o
+		}
+		corsMap["allowOrigins"] = origins
+	}
+	if len(cors.AllowMethods) > 0 {
+		methods := make([]any, len(cors.AllowMethods))
+		for i, m := range cors.AllowMethods {
+			methods[i] = m
+		}
+		corsMap["allowMethods"] = methods
+	}
+	if len(cors.AllowHeaders) > 0 {
+		headers := make([]any, len(cors.AllowHeaders))
+		for i, h := range cors.AllowHeaders {
+			headers[i] = h
+		}
+		corsMap["allowHeaders"] = headers
+	}
+	if cors.MaxAgeSeconds > 0 {
+		corsMap["maxAge"] = int64(cors.MaxAgeSeconds)
+	}
+	return map[string]any{
+		fieldType: "CORS",
+		"cors":    corsMap,
+	}
 }
 
 func resolveRoutePort(ports map[string]int32, ns, name string, fallback int32) int32 {
@@ -281,7 +608,7 @@ func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, wei
 			fieldName:      svcName,
 			fieldNamespace: ns,
 			fieldPort:      int64(port),
-			"weight":       int64(weight),
+			fieldWeight:    int64(weight),
 		}
 	}
 	return map[string]any{
@@ -290,6 +617,6 @@ func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, wei
 		fieldName:      InferencePoolName(svcName),
 		fieldNamespace: ns,
 		fieldPort:      int64(port),
-		"weight":       int64(weight),
+		fieldWeight:    int64(weight),
 	}
 }

@@ -238,7 +238,7 @@ func TestModelRouteFailoverAndPriorityObjective(t *testing.T) {
 			FallbackServiceRef: &v1.ObjectRef{Name: "ondemand-fallback"},
 		},
 	}
-	hr := RenderHTTPRoute(route, HTTPRouteOptions{FailoverActive: true})
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{FailoverActive: true, DefaultGatewayName: "test-gateway"})
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
 	if brefs[0].(map[string]any)["weight"] != int64(0) || brefs[1].(map[string]any)["weight"] != int64(100) {

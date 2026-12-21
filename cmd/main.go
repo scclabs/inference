@@ -67,6 +67,7 @@ func main() {
 	var defaultGatewayName string
 	var defaultGatewayNamespace string
 	var defaultGatewaySectionName string
+	var defaultModelHeader string
 	var shardID int
 	var totalShards int
 	var enableShardLabelFilter bool
@@ -122,7 +123,9 @@ func main() {
 	flag.StringVar(&defaultGatewayNamespace, "default-gateway-namespace", "",
 		"Default Gateway namespace for ModelRoute HTTPRoutes when spec.gatewayRef is omitted.")
 	flag.StringVar(&defaultGatewaySectionName, "default-gateway-section-name", "",
-		"Default parentRefs[0].sectionName for ModelRoute HTTPRoutes when spec.gatewaySectionName is omitted.")
+		"Default parentRefs[0].sectionName for HTTPRoutes when gatewaySectionName is omitted.")
+	flag.StringVar(&defaultModelHeader, "default-model-header", inferpack.DefaultModelHeaderName,
+		"Default HTTP header key used to match logical model names in HTTPRoutes (use '-' to disable).")
 	flag.IntVar(&shardID, "shard-id", 0,
 		"Zero-based shard index for horizontally sharded managers (-1 parses StatefulSet POD_NAME ordinal).")
 	flag.IntVar(&totalShards, "total-shards", 1, "Total number of manager shards (1 disables sharding).")
@@ -258,6 +261,7 @@ func main() {
 		DefaultGatewayName:            defaultGatewayName,
 		DefaultGatewayNamespace:       defaultGatewayNamespace,
 		DefaultGatewaySectionName:     defaultGatewaySectionName,
+		DefaultModelHeader:            defaultModelHeader,
 		ShardID:                       resolvedShardID,
 		TotalShards:                   totalShards,
 		EnableShardLabelFilter:        enableShardLabelFilter,

@@ -612,6 +612,11 @@ type InferenceServiceSpec struct {
 	// Discovery configures optional Pod-level headless Service discovery for engine workers.
 	// +optional
 	Discovery *InferDiscoverySpec `json:"discovery,omitempty"`
+	// Expose optionally exposes this single InferenceService directly via a Gateway API
+	// HTTPRoute (isvc-route-<name>) without creating a separate ModelRoute. For multi-pool
+	// canary weights or cross-pool autoFailover, leave Expose disabled and use ModelRoute.
+	// +optional
+	Expose *InferExposeSpec `json:"expose,omitempty"`
 	// Scheduling constrains where serving, prefill, and decode workers run.
 	// +optional
 	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
@@ -624,6 +629,40 @@ type InferenceServiceSpec struct {
 	// NetworkPolicy optionally renders a NetworkPolicy restricting access to serving and internal ports.
 	// +optional
 	NetworkPolicy *InferNetworkPolicySpec `json:"networkPolicy,omitempty"`
+}
+
+// InferExposeSpec optionally exposes a single InferenceService over Gateway API
+// HTTPRoute (isvc-route-<name>) without requiring an extra ModelRoute object.
+type InferExposeSpec struct {
+	// Enabled turns on 1:1 HTTPRoute generation for this InferenceService.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// GatewayRef targets the parent Gateway; inherits --default-gateway-name /
+	// --default-gateway-namespace when omitted.
+	// +optional
+	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
+	// GatewaySectionName sets parentRefs[0].sectionName; inherits
+	// --default-gateway-section-name when omitted.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	GatewaySectionName string `json:"gatewaySectionName,omitempty"`
+	// ModelNames lists one or more logical model names served by this pool (e.g. base
+	// model plus static/sidecar LoRA names). Defaults to [metadata.name] when empty.
+	// +optional
+	ModelNames []string `json:"modelNames,omitempty"`
+	// Hostnames optionally restricts the HTTPRoute to these hostnames.
+	// +optional
+	Hostnames []string `json:"hostnames,omitempty"`
+	// Match customizes path prefix, model header key, and optional InferenceModelRewrite output.
+	// +optional
+	Match *RouteMatchSpec `json:"match,omitempty"`
+	// RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request (default 300s).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestTimeoutSeconds int32 `json:"requestTimeoutSeconds,omitempty"`
+	// RouteAnnotations propagates custom annotations onto the generated HTTPRoute.
+	// +optional
+	RouteAnnotations map[string]string `json:"routeAnnotations,omitempty"`
 }
 
 // InferSchedulingSpec places workers on matching nodes. A configured
@@ -662,6 +701,7 @@ type InferenceServiceStatus struct {
 	BoundModelCache     string             `json:"boundModelCache,omitempty"`
 	InferencePoolName   string             `json:"inferencePoolName,omitempty"`
 	EPPServiceEndpoint  string             `json:"eppServiceEndpoint,omitempty"`
+	HTTPRouteName       string             `json:"httpRouteName,omitempty"`
 	ReadyReplicas       int32              `json:"readyReplicas,omitempty"`
 	CanaryReadyReplicas int32              `json:"canaryReadyReplicas,omitempty"`
 	DesiredReplicas     int32              `json:"desiredReplicas,omitempty"`

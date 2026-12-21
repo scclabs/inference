@@ -69,10 +69,18 @@ type RouteBackend struct {
 	Weight int32 `json:"weight"`
 }
 
-// ModelRouteSpec exposes a logical model name over Gateway API HTTPRoute + weighted pools.
+// ModelRouteSpec exposes one or more logical model names over a Gateway API HTTPRoute
+// backed by weighted InferenceService pools and optional cross-pool autoFailover.
 type ModelRouteSpec struct {
-	// +kubebuilder:validation:MinLength=1
-	ModelName string `json:"modelName"`
+	// ModelName exposes a single logical model name. Optional when ModelNames is set.
+	// +optional
+	ModelName string `json:"modelName,omitempty"`
+	// ModelNames exposes multiple logical model names over the same backend pool set
+	// (e.g. a shared base model and its sidecar/static LoRA adapters). Merged with ModelName.
+	// +optional
+	ModelNames []string `json:"modelNames,omitempty"`
+	// Visibility records a visibility hint annotation.
+	// Legacy (planned for removal in v1alpha2): use RouteAnnotations or Gateway Policy Attachment.
 	// +kubebuilder:default=TenantPrivate
 	// +optional
 	Visibility RouteVisibility `json:"visibility,omitempty"`
@@ -86,6 +94,9 @@ type ModelRouteSpec struct {
 	// Hostnames optionally restricts the HTTPRoute to these hostnames.
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`
+	// Match customizes path prefix, model header key, and optional InferenceModelRewrite output.
+	// +optional
+	Match *RouteMatchSpec `json:"match,omitempty"`
 	// RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request (default 300s).
 	// +kubebuilder:validation:Minimum=0
 	// +optional
@@ -95,8 +106,12 @@ type ModelRouteSpec struct {
 	// +optional
 	BackendRequestTimeoutSeconds int32 `json:"backendRequestTimeoutSeconds,omitempty"`
 	// CORS optionally adds a CORS response filter to the HTTPRoute.
+	// Legacy (planned for removal in v1alpha2): prefer Gateway API native filters/policies.
 	// +optional
 	CORS *RouteCORSSpec `json:"cors,omitempty"`
+	// RouteAnnotations propagates custom annotations onto the generated HTTPRoute.
+	// +optional
+	RouteAnnotations map[string]string `json:"routeAnnotations,omitempty"`
 	// +kubebuilder:validation:MinItems=1
 	Backends []RouteBackend `json:"backends"`
 	// +optional

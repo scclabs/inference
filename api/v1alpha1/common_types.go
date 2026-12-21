@@ -135,6 +135,24 @@ type ExternalModelRef struct {
 	Version string `json:"version,omitempty"`
 }
 
+// RouteMatchSpec configures Gateway API HTTPRoute path/header matching and optional
+// GAIE InferenceModelRewrite generation shared by InferenceService.spec.expose and ModelRoute.
+type RouteMatchSpec struct {
+	// PathPrefix sets the Gateway API PathPrefix match value (default "/v1").
+	// +kubebuilder:default="/v1"
+	// +optional
+	PathPrefix string `json:"pathPrefix,omitempty"`
+	// ModelHeaderName sets the HTTP header key used to match logical model names.
+	// Empty inherits the manager's --default-model-header (default "X-Gateway-Model-Name").
+	// Set to "-" to omit header matching (for dedicated hostnames or path prefixes).
+	// +optional
+	ModelHeaderName string `json:"modelHeaderName,omitempty"`
+	// EmitInferenceModelRewrite renders a GAIE InferenceModelRewrite resource alongside
+	// the HTTPRoute when true.
+	// +optional
+	EmitInferenceModelRewrite bool `json:"emitInferenceModelRewrite,omitempty"`
+}
+
 // ModelRef locates model weights via an OCI ImageVolume (ociImage), a direct PVC
 // (optionally selecting a training checkpoint subdirectory), a remote storageUri,
 // or an optional external model catalog reference (externalRef or legacy name/version).

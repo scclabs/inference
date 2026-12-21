@@ -53,8 +53,9 @@ spec:
           metadata:
             type: object
           spec:
-            description: ModelRouteSpec exposes a logical model name over Gateway
-              API HTTPRoute + weighted pools.
+            description: |-
+              ModelRouteSpec exposes one or more logical model names over a Gateway API HTTPRoute
+              backed by weighted InferenceService pools and optional cross-pool autoFailover.
             properties:
               autoFailover:
                 description: |-
@@ -105,7 +106,9 @@ spec:
                 minItems: 1
                 type: array
               cors:
-                description: CORS optionally adds a CORS response filter to the HTTPRoute.
+                description: |-
+                  CORS optionally adds a CORS response filter to the HTTPRoute.
+                  Legacy (planned for removal in v1alpha2): prefer Gateway API native filters/policies.
                 properties:
                   allowHeaders:
                     items:
@@ -171,24 +174,61 @@ spec:
                 items:
                   type: string
                 type: array
+              match:
+                description: Match customizes path prefix, model header key, and optional
+                  InferenceModelRewrite output.
+                properties:
+                  emitInferenceModelRewrite:
+                    description: |-
+                      EmitInferenceModelRewrite renders a GAIE InferenceModelRewrite resource alongside
+                      the HTTPRoute when true.
+                    type: boolean
+                  modelHeaderName:
+                    description: |-
+                      ModelHeaderName sets the HTTP header key used to match logical model names.
+                      Empty inherits the manager's --default-model-header (default "X-Gateway-Model-Name").
+                      Set to "-" to omit header matching (for dedicated hostnames or path prefixes).
+                    type: string
+                  pathPrefix:
+                    default: /v1
+                    description: PathPrefix sets the Gateway API PathPrefix match
+                      value (default "/v1").
+                    type: string
+                type: object
               modelName:
-                minLength: 1
+                description: ModelName exposes a single logical model name. Optional
+                  when ModelNames is set.
                 type: string
+              modelNames:
+                description: |-
+                  ModelNames exposes multiple logical model names over the same backend pool set
+                  (e.g. a shared base model and its sidecar/static LoRA adapters). Merged with ModelName.
+                items:
+                  type: string
+                type: array
               requestTimeoutSeconds:
                 description: RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request
                   (default 300s).
                 format: int32
                 minimum: 0
                 type: integer
+              routeAnnotations:
+                additionalProperties:
+                  type: string
+                description: RouteAnnotations propagates custom annotations onto the
+                  generated HTTPRoute.
+                type: object
               visibility:
                 default: TenantPrivate
+                description: |-
+                  Visibility records a visibility hint annotation.
+                  Legacy (planned for removal in v1alpha2): use RouteAnnotations or Gateway Policy Attachment.
                 enum:
                 - Public
                 - TenantPrivate
                 type: string
             required:
             - backends
-            - modelName
             type: object
           status:
             description: ModelRouteStatus reports HTTPRoute sync status.

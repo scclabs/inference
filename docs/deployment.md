@@ -4,13 +4,13 @@
 
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
-| Kubernetes | 1.28+ | — |
-| Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
+| Kubernetes | 1.28+（使用 `modelRef.ociImage` 原生卷需 kubelet 支持 `ImageVolume`） | — |
+| Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `ModelRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
 | Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceService` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
 | LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `MultiNode` 拓扑无法创建 `LWS` |
 | KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 启用 `spec.autoscaling` 时上报 `AutoscalingReady=False / KEDACRDAbsent`（不回退 CPU HPA） |
-| ModelHub / Workspace | 可选，**默认关闭**（需通过 `integrations.{modelhub,workspace}.enabled=true` 按需开启） | 裸 Kubernetes 集群零私有 CRD / 零私有 RBAC 独立运行 |
+| ModelHub / Workspace | 可选，**默认关闭**（需通过 `integrations.{modelhub,workspace}.enabled=true` 按需开启） | 纯原生集群可直接使用内置 `ClusterInferenceFlavor` + `ociImage`/`pvcName`/`storageUri` |
 | cert-manager | 可选，`webhook.enabled=true` 时需要 | 签发准入 Webhook TLS 证书 |
 
 ## Helm 安装与升级
@@ -19,17 +19,19 @@
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
-  --namespace infersvc-system --create-namespace
+  --namespace infersvc-system --create-namespace \
+  --set gateway.defaultName=ai-gateway --set gateway.defaultNamespace=gateway-system
 ```
 
-生产推荐（启用全量准入 Webhook、RollingUpdate 无中断升级、共享 EPP 与 Workspace InstanceType 集成）：
+生产推荐（启用全量准入 Webhook、RollingUpdate 无中断升级、共享 EPP 与 Prometheus 闲置探测）：
 
 ```bash
 helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
   --namespace infersvc-system --create-namespace \
   --set webhook.enabled=true \
+  --set gateway.defaultName=ai-gateway --set gateway.defaultNamespace=gateway-system \
   --set epp.defaultMode=Shared --set epp.shared.enabled=true \
-  --set integrations.workspace.enabled=true
+  --set features.activityProbe.prometheusEnabled=true
 ```
 
 超大规模多片部署（`StatefulSet` 自动按 Pod 序号分配分片 + 低基数指标）：
@@ -48,16 +50,18 @@ helm upgrade --install infersvc oci://ghcr.io/scclabs/charts/infersvc \
 
 | Chart 参数 | Manager CLI 参数 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `webhook.enabled` | `--enable-webhooks` | `false` | 启用全部 2 个 CRD 的准入 Webhook（生产启用后自动使用 `RollingUpdate` `maxUnavailable=0`） |
+| `webhook.enabled` | `--enable-webhooks` | `false` | 启用 `InferenceService` 与 `ModelRoute` 准入 Webhook（生产启用后自动使用 `RollingUpdate` `maxUnavailable=0`） |
 | `epp.defaultMode` | `--default-epp-mode` | `Dedicated` | `Dedicated`、`Shared` 或 `Disabled`；非 `Dedicated` 时自动移除全集群 `roles`/`rolebindings`/`serviceaccounts` RBAC |
-| `sharding.totalShards` / `useStatefulSet` | `--shard-id=-1` / `--total-shards` | `1` / `true` | 大于 1 时自动部署 `StatefulSet` 按 `POD_NAME` 序号全链路分片（2 个控制器均生效） |
+| `gateway.default{Name,Namespace,SectionName}` | `--default-gateway-{name,namespace,section-name}` | `""` | `spec.expose` 与 `ModelRoute` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
+| `gateway.defaultModelHeader` | `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
+| `sharding.totalShards` / `useStatefulSet` | `--shard-id=-1` / `--total-shards` | `1` / `true` | 大于 1 时自动部署 `StatefulSet` 按 `POD_NAME` 序号全链路分片 |
 | `watchNamespaces` | `--watch-namespaces` | `[]` | 可选命名空间白名单限制缓存范围 |
-| `integrations.modelhub.enabled` | `--enable-modelhub-adapter` | `false` | 是否启用 `ModelHub` 适配器与对应 RBAC |
-| `integrations.workspace.enabled` | `--enable-workspace-adapter` | `false` | 是否启用 `Workspace` `InstanceType` 适配器与对应 RBAC |
+| `integrations.modelhub.enabled` | `--enable-modelhub-adapter` | `false` | 是否启用可选 `ModelHub` 适配器与对应 RBAC |
+| `integrations.workspace.enabled` | `--enable-workspace-adapter` | `false` | 是否启用可选 `Workspace` `InstanceType` 适配器与对应 RBAC |
 | `integrations.{gang,lws,gateway,keda}.enabled` | `--enable-{gang,lws,gateway,keda}-integration` | `true` | 同时控制 Helm RBAC 与 Manager 运行时集成开关 |
 | `features.hardwareFaultHealing.enabled` | `--enable-hardware-fault-healing` | `true` | 控制 Node 健康 Watch 与 Pod 摘流/驱逐权限 |
-| `defaultRDMAMode` | `--default-rdma-mode` | `IB` | 未显式声明 `rdmaMode` 时的默认模式（安全默认 `IB`，避免普通租户误获 `hostNetwork`） |
-| `security.allowTenantHostNetwork` | `--allow-tenant-host-network` | `false` | 是否允许未通过 `instanceTypeRef` 的租户直接声明 `rdmaMode=HostNetwork` |
-| `security.allowed*` / `requireSecretMountLabel` | `--allowed-*-prefixes` / `--allowed-csi-drivers` / `--require-secret-mount-label` | 空 / `false` | 在 Webhook 与 Reconciler **双端强制**的安全白名单与 Secret 挂载授权标签策略 |
-| `metrics.perServiceMetrics` / `secureServing` | `--enable-per-service-metrics` / `--metrics-secure` | `true` / `false` | 大规模集群建议关闭 per-service 指标改用聚合指标 `infersvc_services_by_phase`，并开启 HTTPS 鉴权抓取 |
-| `propagateLabelPrefixes` / `propagateAnnotationPrefixes` | `--propagate-label-prefixes` / `--propagate-annotation-prefixes` | `workspace.scclabs.dev/,kueue.x-k8s.io/` | 透传至工作负载 Pod 的标签/注解前缀 |
+| `features.activityProbe.prometheusEnabled` | `--enable-prometheus-activity-probe` | `false` | 基于 Prometheus 流量指标驱动 `idleStopSeconds`（默认仅读心跳注解） |
+| `defaultRDMAMode` / `defaultStorageInitializerImage` | `--default-rdma-mode` / `--default-storage-initializer-image` | `IB` / 内置默认 | 默认安全 RDMA 模式与 `storageUri` 拉取器镜像 |
+| `spotTolerationKey` / `tenantLabelKey` | `--spot-toleration-key` / `--tenant-label-key` | `cloud.kubernetes.io/spot` / `""` | 中立 Spot 污点键与可选租户盐标签键（空时默认使用 Namespace） |
+| `security.allowed*` / `requireSecretMountLabel` | `--allowed-*-prefixes` / `--allowed-csi-drivers` / `--require-secret-mount-label` | 空 / `false` | 在 Webhook 与 Reconciler **双端强制**的镜像（Fetcher/EPP/Sidecar）、Prometheus、CSI 白名单与 Secret 挂载授权策略 |
+| `propagateLabelPrefixes` / `propagateAnnotationPrefixes` | `--propagate-label-prefixes` / `--propagate-annotation-prefixes` | `kueue.x-k8s.io/` | 透传至工作负载 Pod 的标签/注解前缀 |

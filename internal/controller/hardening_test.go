@@ -241,7 +241,7 @@ func TestModelRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing.T) 
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(primary, backup, route).WithStatusSubresource(route).Build()
-	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s}
+	r := &ModelRouteReconciler{Client: cl, APIReader: cl, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: "ai", Name: "rt-port"},
 	}); err != nil {

@@ -100,6 +100,9 @@ spec:
             {{- if .defaultSectionName }}
             - --default-gateway-section-name={{ .defaultSectionName }}
             {{- end }}
+            {{- if .defaultModelHeader }}
+            - --default-model-header={{ .defaultModelHeader }}
+            {{- end }}
             {{- end }}
             {{- if $useStatefulSet }}
             - --shard-id=-1
@@ -121,6 +124,15 @@ spec:
             {{- if .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
             - --unhealthy-node-taints={{ join "," .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
             {{- end }}
+            {{- with .Values.features.activityProbe }}
+            - --enable-prometheus-activity-probe={{ .prometheusEnabled }}
+            {{- if .promQL }}
+            - --activity-probe-promql={{ .promQL }}
+            {{- end }}
+            {{- if .window }}
+            - --activity-probe-window={{ .window }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.propagateLabelPrefixes }}
             - --propagate-label-prefixes={{ join "," .Values.propagateLabelPrefixes }}
             {{- end }}
@@ -136,11 +148,17 @@ spec:
             {{- if .Values.defaultRDMAMode }}
             - --default-rdma-mode={{ .Values.defaultRDMAMode }}
             {{- end }}
+            {{- if .Values.defaultStorageInitializerImage }}
+            - --default-storage-initializer-image={{ .Values.defaultStorageInitializerImage }}
+            {{- end }}
             {{- if .Values.security.allowedFetcherImagePrefixes }}
             - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
             {{- end }}
             {{- if .Values.security.allowedEPPImagePrefixes }}
             - --allowed-epp-image-prefixes={{ join "," .Values.security.allowedEPPImagePrefixes }}
+            {{- end }}
+            {{- if .Values.security.allowedSidecarImagePrefixes }}
+            - --allowed-sidecar-image-prefixes={{ join "," .Values.security.allowedSidecarImagePrefixes }}
             {{- end }}
             {{- if .Values.security.allowedPrometheusHosts }}
             - --allowed-prometheus-hosts={{ join "," .Values.security.allowedPrometheusHosts }}

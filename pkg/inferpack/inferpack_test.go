@@ -163,16 +163,31 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 
 func TestAutoscalingCronAndGateway(t *testing.T) {
 	svc := baseService()
-	nightMin := int32(0)
+	peakMin := int32(4)
 	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
-		Name: "night-scale-zero", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &nightMin,
+		Name: "peak-window", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &peakMin, DaysOfWeek: []int32{1, 3, 5},
 	}}
 	so := RenderScaledObject(
 		svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress,
 		time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC),
 	)
-	if so == nil || so.Object["spec"].(map[string]any)["minReplicaCount"] != int64(0) {
-		t.Fatalf("expected minReplicaCount=0 in wrap-around night window: %+v", so)
+	if so == nil {
+		t.Fatalf("expected ScaledObject")
+	}
+	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
+	cronFound := false
+	for _, raw := range triggers {
+		tr := raw.(map[string]any)
+		if tr["type"] == "cron" {
+			cronFound = true
+			meta := tr["metadata"].(map[string]any)
+			if meta["start"] != "0 22 * * 1,3,5" || meta["end"] != "0 6 * * 1,3,5" || meta["desiredReplicas"] != "4" {
+				t.Errorf("unexpected cron trigger metadata: %+v", meta)
+			}
+		}
+	}
+	if !cronFound {
+		t.Fatalf("expected native KEDA cron trigger in %+v", triggers)
 	}
 
 	route := RenderHTTPRoute(&v1.ModelRoute{
@@ -185,9 +200,9 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 			},
 			FallbackServiceRef: &v1.ObjectRef{Name: "backup"},
 		},
-	}, HTTPRouteOptions{})
-	if route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
-		t.Fatalf("unexpected HTTPRoute: %s/%s", route.GetKind(), route.GetName())
+	}, HTTPRouteOptions{DefaultGatewayName: "ai-gw"})
+	if route == nil || route.GetKind() != "HTTPRoute" || route.GetName() != "mroute-qwen" {
+		t.Fatalf("unexpected HTTPRoute: %+v", route)
 	}
 }
 

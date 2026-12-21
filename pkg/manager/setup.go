@@ -66,6 +66,7 @@ type Options struct {
 	DefaultGatewayName             string
 	DefaultGatewayNamespace        string
 	DefaultGatewaySectionName      string
+	DefaultModelHeader             string
 	ShardID                        int
 	TotalShards                    int
 	EnableShardLabelFilter         bool
@@ -121,6 +122,10 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultPrometheusAddress:       opts.DefaultPrometheusAddress,
 		DefaultEPPMode:                 opts.DefaultEPPMode,
 		SharedEPPServiceRef:            opts.SharedEPPServiceRef,
+		DefaultGatewayName:             opts.DefaultGatewayName,
+		DefaultGatewayNamespace:        opts.DefaultGatewayNamespace,
+		DefaultGatewaySectionName:      opts.DefaultGatewaySectionName,
+		DefaultModelHeader:             opts.DefaultModelHeader,
 		Fingerprints:                   controller.NewFingerprintCache(),
 		PodIndex:                       controller.NewPodHealthIndex(),
 		NodeIndex:                      controller.NewNodeHealthIndex(),
@@ -162,6 +167,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultGatewayName:        opts.DefaultGatewayName,
 		DefaultGatewayNamespace:   opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName: opts.DefaultGatewaySectionName,
+		DefaultModelHeader:        opts.DefaultModelHeader,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup modelroute controller: %w", err)
 	}

@@ -62,7 +62,7 @@ func TestCrossNamespaceModelRouteHijackBlockedAndOptInAllowed(t *testing.T) {
 		WithStatusSubresource(&v1.ModelRoute{}).
 		WithObjects(victimSvc, attackerRoute).
 		Build()
-	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
+	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attackerRoute)}); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -195,7 +195,7 @@ func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
 		WithStatusSubresource(&v1.ModelRoute{}).
 		WithObjects(grant, route).
 		Build()
-	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
+	r := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestModelRouteWatchIndexAndSharedGateway(t *testing.T) {
 		WithObjects(targetSvc, unrelatedSvc, route).
 		Build()
 
-	mrRec := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s}
+	mrRec := &ModelRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
 	if reqs := mrRec.routesForService(ctx, targetSvc); len(reqs) != 1 || reqs[0].Name != "tenant-route" {
 		t.Fatalf("routesForService(targetSvc) = %v, want [tenant-a/tenant-route]", reqs)
 	}

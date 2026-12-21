@@ -166,9 +166,10 @@ func TestModelRouteDynamicPortsZeroLeakFallbackAndVisibility(t *testing.T) {
 		},
 	}
 	hr := RenderHTTPRoute(route, HTTPRouteOptions{
-		FailoverActive: false,
-		BackendPorts:   map[string]int32{"ai/svc-a": 8080},
-		FallbackPort:   9000,
+		FailoverActive:     false,
+		BackendPorts:       map[string]int32{"ai/svc-a": 8080},
+		FallbackPort:       9000,
+		DefaultGatewayName: "test-gateway",
 	})
 	if hr.GetAnnotations()[v1.AnnotationVisibility] != string(v1.RouteVisibilityTenantPrivate) {
 		t.Fatalf("expected visibility annotation, got %v", hr.GetAnnotations())

@@ -52,12 +52,14 @@ import (
 )
 
 const (
-	condLifecycleAutoStopped = "LifecycleAutoStopped"
-	condGangSchedulingReady  = "GangSchedulingReady"
-	condAutoscalingReady     = "AutoscalingReady"
-	condWorkloadDiagnosis    = "WorkloadDiagnosis"
-	condHardwareHealth       = "HardwareHealth"
-	condPDRouterReady        = "PDRouterReady"
+	condLifecycleAutoStopped     = "LifecycleAutoStopped"
+	condGangSchedulingReady      = "GangSchedulingReady"
+	condAutoscalingReady         = "AutoscalingReady"
+	condWorkloadDiagnosis        = "WorkloadDiagnosis"
+	condHardwareHealth           = "HardwareHealth"
+	condPDRouterReady            = "PDRouterReady"
+	condExposeReady              = "ExposeReady"
+	condReasonGatewayRefRequired = "GatewayRefRequired"
 )
 
 // InferenceServiceReconciler compiles InferenceService objects into workloads,
@@ -72,6 +74,10 @@ type InferenceServiceReconciler struct {
 	DefaultPrometheusAddress       string
 	DefaultEPPMode                 v1.EPPMode
 	SharedEPPServiceRef            *v1.ObjectRef
+	DefaultGatewayName             string
+	DefaultGatewayNamespace        string
+	DefaultGatewaySectionName      string
+	DefaultModelHeader             string
 	Fingerprints                   *FingerprintCache
 	PodIndex                       *PodHealthIndex
 	NodeIndex                      *NodeHealthIndex
@@ -118,10 +124,13 @@ var inferencePoolGVK = schema.GroupVersionKind{
 }
 
 type applyPlanResult struct {
-	poolApplied         bool
-	poolErr             error
-	sharedEPPBlocked    bool
-	sharedEPPBlockedMsg string
+	poolApplied          bool
+	poolErr              error
+	sharedEPPBlocked     bool
+	sharedEPPBlockedMsg  string
+	exposeGatewayMissing bool
+	exposeRouteApplied   bool
+	exposeRouteName      string
 }
 
 // +kubebuilder:rbac:groups=infer.scclabs.dev,resources=inferenceservices;modelroutes;clusterinferenceflavors,verbs=get;list;watch
@@ -135,7 +144,7 @@ type applyPlanResult struct {
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferenceobjectives,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferencemodelrewrites,verbs=get;list;watch
+// +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferencemodelrewrites,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes;namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.volcano.sh,resources=podgroups,verbs=get;list;watch;create;update;patch;delete
@@ -228,8 +237,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.populateBaseStatus(&svc, mount, eppMode, desiredPods)
 
-	cronMin, cronMax := inferpack.ResolveScalingBounds(svc.Spec.Autoscaling, now)
-	fp := r.buildServiceFingerprint(&svc, flavorRV, mount, cacheReady, autoStopped, eppMode, cronMin, cronMax)
+	fp := r.buildServiceFingerprint(&svc, flavorRV, mount, cacheReady, autoStopped, eppMode)
 	fingerprintHit := r.Fingerprints != nil && r.Fingerprints.Matches(svc.UID, fp)
 
 	var applyRes applyPlanResult
@@ -246,9 +254,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			svc.Status.InferencePoolName = ""
 			svc.Status.EPPServiceEndpoint = ""
 		}
-	} else if isSharedEPPBlockedCondition(origStatus.Conditions, svc.Generation) {
-		svc.Status.InferencePoolName = ""
-		svc.Status.EPPServiceEndpoint = ""
+		r.updateExposeStatus(&svc, applyRes)
+	} else {
+		r.preserveFingerprintHitStatus(&svc, origStatus)
 	}
 
 	readiness, err := r.observeWorkloadReadiness(ctx, &svc, topo)
@@ -431,7 +439,6 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 	mount inferpack.ModelMountSpec,
 	cacheReady, autoStopped bool,
 	eppMode v1.EPPMode,
-	cronMin, cronMax int32,
 ) string {
 	sharedEPP := ""
 	if r.SharedEPPServiceRef != nil {
@@ -449,8 +456,6 @@ func (r *InferenceServiceReconciler) buildServiceFingerprint(
 		Flavor:          svc.Status.Flavor,
 		InstanceType:    svc.Status.InstanceType,
 		InstanceTypeRV:  flavorRV,
-		CronMin:         cronMin,
-		CronMax:         cronMax,
 		EPPMode:         string(eppMode),
 		SharedEPP:       sharedEPP,
 		GangProvider:    r.DetectedGangProvider,
@@ -504,17 +509,21 @@ func (r *InferenceServiceReconciler) reconcileCompiledPlan(
 	}
 
 	plan, err := inferpack.Compile(svc, inferpack.CompileInput{
-		ModelMount:               mount,
-		RenderOptions:            renderOpts,
-		DefaultEPPMode:           r.DefaultEPPMode,
-		SharedEPPServiceRef:      r.SharedEPPServiceRef,
-		DefaultPrometheusAddress: r.DefaultPrometheusAddress,
-		Now:                      now,
-		IncludeWorkloads:         includeWorkloads,
-		EnableGang:               false, // Already applied before workload template wiring above.
-		EnableLWS:                !r.DisableLWSIntegration,
-		EnableGateway:            !r.DisableGatewayIntegration,
-		EnableKEDA:               !r.DisableKEDAIntegration,
+		ModelMount:                mount,
+		RenderOptions:             renderOpts,
+		DefaultEPPMode:            r.DefaultEPPMode,
+		SharedEPPServiceRef:       r.SharedEPPServiceRef,
+		DefaultGatewayName:        r.DefaultGatewayName,
+		DefaultGatewayNamespace:   r.DefaultGatewayNamespace,
+		DefaultGatewaySectionName: r.DefaultGatewaySectionName,
+		DefaultModelHeader:        r.DefaultModelHeader,
+		DefaultPrometheusAddress:  r.DefaultPrometheusAddress,
+		Now:                       now,
+		IncludeWorkloads:          includeWorkloads,
+		EnableGang:                false, // Already applied before workload template wiring above.
+		EnableLWS:                 !r.DisableLWSIntegration,
+		EnableGateway:             !r.DisableGatewayIntegration,
+		EnableKEDA:                !r.DisableKEDAIntegration,
 	})
 	if err != nil {
 		return applyPlanResult{}, err
@@ -526,8 +535,9 @@ func (r *InferenceServiceReconciler) reconcileCompiledPlan(
 	}
 
 	res := applyPlanResult{
-		sharedEPPBlocked:    sharedEPPBlocked,
-		sharedEPPBlockedMsg: sharedEPPBlockedMsg,
+		sharedEPPBlocked:     sharedEPPBlocked,
+		sharedEPPBlockedMsg:  sharedEPPBlockedMsg,
+		exposeGatewayMissing: plan.ExposeGatewayMissing,
 	}
 	if sharedEPPBlocked {
 		// PLAT-009: When the cross-namespace Shared EPP ExternalName bridge Service is
@@ -551,6 +561,10 @@ func (r *InferenceServiceReconciler) reconcileCompiledPlan(
 		}
 	}
 
+	if err := r.applyPlanExposure(ctx, svc, plan, sharedEPPBlocked, &res); err != nil {
+		return res, err
+	}
+
 	if err := r.applyPlanAutoscaling(ctx, svc, plan); err != nil {
 		return res, err
 	}
@@ -561,6 +575,99 @@ func (r *InferenceServiceReconciler) reconcileCompiledPlan(
 		return res, err
 	}
 	return res, nil
+}
+
+func (r *InferenceServiceReconciler) applyPlanExposure(
+	ctx context.Context,
+	svc *v1.InferenceService,
+	plan *inferpack.CompiledPlan,
+	sharedEPPBlocked bool,
+	res *applyPlanResult,
+) error {
+	hr := plan.HTTPRoute
+	if hr == nil {
+		return nil
+	}
+	if sharedEPPBlocked {
+		// Re-render targeting the ClusterIP Service since Shared EPP fell back to Disabled.
+		hr = inferpack.RenderServiceHTTPRoute(svc, inferpack.ServiceExposeOptions{
+			DefaultEPPMode:            v1.EPPModeDisabled,
+			BackendKind:               v1.RouteBackendService,
+			DefaultGatewayName:        r.DefaultGatewayName,
+			DefaultGatewayNamespace:   r.DefaultGatewayNamespace,
+			DefaultGatewaySectionName: r.DefaultGatewaySectionName,
+			DefaultModelHeader:        r.DefaultModelHeader,
+		})
+	}
+	if hr != nil {
+		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, hr)
+		if err != nil {
+			return err
+		}
+		res.exposeRouteApplied = applied
+		res.exposeRouteName = hr.GetName()
+	}
+	if !sharedEPPBlocked && plan.InferenceModelRewrite != nil {
+		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceModelRewrite); err != nil {
+			return err
+		}
+	} else if sharedEPPBlocked {
+		if err := r.deleteOwnedUnstructured(
+			ctx, svc, inferpack.InferenceModelRewriteGVK, inferpack.ServiceModelRewriteName(svc.Name),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *InferenceServiceReconciler) preserveFingerprintHitStatus(
+	svc *v1.InferenceService,
+	origStatus *v1.InferenceServiceStatus,
+) {
+	if isSharedEPPBlockedCondition(origStatus.Conditions, svc.Generation) {
+		svc.Status.InferencePoolName = ""
+		svc.Status.EPPServiceEndpoint = ""
+	}
+	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
+		svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableGatewayIntegration {
+		svc.Status.HTTPRouteName = ""
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
+	}
+}
+
+func (r *InferenceServiceReconciler) updateExposeStatus(svc *v1.InferenceService, res applyPlanResult) {
+	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
+		svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableGatewayIntegration {
+		svc.Status.HTTPRouteName = ""
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
+		return
+	}
+	if res.exposeGatewayMissing {
+		msg := "Gateway reference is required for spec.expose: set spec.expose.gatewayRef.name or --default-gateway-name"
+		svc.Status.HTTPRouteName = ""
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condExposeReady, Status: metav1.ConditionFalse,
+			Reason: condReasonGatewayRefRequired, Message: msg,
+			ObservedGeneration: svc.Generation,
+		})
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, condReasonGatewayRefRequired, "Expose", msg)
+		return
+	}
+	svc.Status.HTTPRouteName = res.exposeRouteName
+	if !res.exposeRouteApplied {
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condExposeReady, Status: metav1.ConditionFalse,
+			Reason: "GatewayAPIAbsent", Message: "Gateway API HTTPRoute CRD absent",
+			ObservedGeneration: svc.Generation,
+		})
+		return
+	}
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: condExposeReady, Status: metav1.ConditionTrue,
+		Reason: "HTTPRouteSynced", Message: "Single-service HTTPRoute synchronized",
+		ObservedGeneration: svc.Generation,
+	})
 }
 
 func (r *InferenceServiceReconciler) applyPlanWorkloadsAndServices(
@@ -932,15 +1039,12 @@ const warmingCacheRequeue = 15 * time.Second
 
 func (r *InferenceServiceReconciler) nextRequeueResult(
 	svc *v1.InferenceService,
-	now time.Time,
+	_ time.Time,
 	lifecycleRequeue time.Duration,
 ) ctrl.Result {
 	var requeueAfter time.Duration
 	if svc.Status.Phase == v1.ServicePhaseWarmingCache {
 		requeueAfter = warmingCacheRequeue
-	}
-	if d, ok := nextServiceCronRequeue(svc, now); ok && d > 0 && (requeueAfter == 0 || d < requeueAfter) {
-		requeueAfter = d
 	}
 	if lifecycleRequeue > 0 && (requeueAfter == 0 || lifecycleRequeue < requeueAfter) {
 		requeueAfter = lifecycleRequeue
@@ -1276,6 +1380,7 @@ func equalServiceStatus(a, b *v1.InferenceServiceStatus) bool {
 		a.BoundModelCache != b.BoundModelCache ||
 		a.InferencePoolName != b.InferencePoolName ||
 		a.EPPServiceEndpoint != b.EPPServiceEndpoint ||
+		a.HTTPRouteName != b.HTTPRouteName ||
 		a.ReadyReplicas != b.ReadyReplicas ||
 		a.CanaryReadyReplicas != b.CanaryReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
@@ -1404,36 +1509,4 @@ func (r *InferenceServiceReconciler) deleteOwnedUnstructured(
 		return nil
 	}
 	return client.IgnoreNotFound(r.Delete(ctx, u))
-}
-
-func nextServiceCronRequeue(svc *v1.InferenceService, now time.Time) (time.Duration, bool) {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
-		return 0, false
-	}
-	var best time.Duration
-	found := false
-	for _, as := range []*v1.AutoscalingSpec{
-		svc.Spec.Autoscaling,
-		func() *v1.AutoscalingSpec {
-			if svc.Spec.Topology.PrefillPool != nil {
-				return svc.Spec.Topology.PrefillPool.Autoscaling
-			}
-			return nil
-		}(),
-		func() *v1.AutoscalingSpec {
-			if svc.Spec.Topology.DecodePool != nil {
-				return svc.Spec.Topology.DecodePool.Autoscaling
-			}
-			return nil
-		}(),
-	} {
-		if d, ok := inferpack.NextCronTransition(as, now); ok && (!found || d < best) {
-			best = d
-			found = true
-		}
-	}
-	if !found {
-		return 0, false
-	}
-	return best, true
 }

@@ -38,8 +38,6 @@ func TestFingerprintCacheLifecycle(t *testing.T) {
 		ModelSubPath: "sub",
 		ModelDigest:  "sha256:abc",
 		InstanceType: "h800",
-		CronMin:      1,
-		CronMax:      4,
 		EPPMode:      "Shared",
 	})
 	if fc.Matches(uid, fp) {

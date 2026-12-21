@@ -96,7 +96,7 @@ func TestFallbackBackendKindService(t *testing.T) {
 			FallbackBackendKind: v1.RouteBackendService,
 		},
 	}
-	hr := RenderHTTPRoute(route, HTTPRouteOptions{})
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{DefaultGatewayName: "test-gateway"})
 	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
 	brefs := rules[0].(map[string]any)["backendRefs"].([]any)
 	fb := brefs[1].(map[string]any)

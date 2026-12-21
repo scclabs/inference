@@ -139,8 +139,8 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 		t.Fatalf("expected ScaledObject")
 	}
 	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
-	if len(triggers) != 2 {
-		t.Fatalf("triggers = %d, want 2", len(triggers))
+	if len(triggers) != 3 {
+		t.Fatalf("triggers = %d, want 3 (2 prometheus + 1 native cron)", len(triggers))
 	}
 	t0 := triggers[0].(map[string]any)["metadata"].(map[string]any)
 	if t0["serverAddress"] != "http://vmselect.mon.svc:8481/select/0/prometheus" {
@@ -150,10 +150,11 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 	if !strings.Contains(t1["query"].(string), "sglang:token_usage") {
 		t.Errorf("sglang kv query = %v", t1["query"])
 	}
-
-	d, ok := NextCronTransition(svc.Spec.Autoscaling, now)
-	if !ok || d != 45*time.Minute {
-		t.Errorf("NextCronTransition = (%v, %v), want (45m, true)", d, ok)
+	t2 := triggers[2].(map[string]any)
+	t2Meta := t2["metadata"].(map[string]any)
+	if t2["type"] != "cron" || t2Meta["timezone"] != "UTC" ||
+		t2Meta["start"] != "0 9 * * *" || t2Meta["end"] != "0 18 * * *" {
+		t.Errorf("unexpected native cron trigger: %+v", t2)
 	}
 }
 
@@ -179,7 +180,7 @@ func TestF6ModelRouteInferencePoolAndObjective(t *testing.T) {
 	if err := ValidateModelRoute(route); err != nil {
 		t.Fatalf("ValidateModelRoute unexpected error: %v", err)
 	}
-	hr := RenderHTTPRoute(route, HTTPRouteOptions{})
+	hr := RenderHTTPRoute(route, HTTPRouteOptions{DefaultGatewayName: "test-gateway"})
 	hosts, _, _ := unstructured.NestedStringSlice(hr.Object, "spec", "hostnames")
 	if !slices.Equal(hosts, []string{"api.example.com"}) {
 		t.Errorf("hostnames = %v", hosts)

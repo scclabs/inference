@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -135,25 +134,6 @@ var _ = Describe("Recommended features envtest", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 })
-
-func TestNextServiceCronRequeue(t *testing.T) {
-	now := time.Date(2026, 6, 1, 8, 30, 0, 0, time.UTC)
-	svc := &v1.InferenceService{
-		Spec: v1.InferenceServiceSpec{
-			DesiredState: v1.DesiredStateRunning,
-			Autoscaling: &v1.AutoscalingSpec{
-				MaxReplicas: 4,
-				CronSchedules: []v1.InferCronSchedule{
-					{Name: "peak", StartHourUTC: 9, EndHourUTC: 18},
-				},
-			},
-		},
-	}
-	d, ok := nextServiceCronRequeue(svc, now)
-	if !ok || d != 30*time.Minute {
-		t.Errorf("nextServiceCronRequeue = (%v, %v), want (30m, true)", d, ok)
-	}
-}
 
 func TestAllAdmissionWebhooks(t *testing.T) {
 	ctx := context.Background()

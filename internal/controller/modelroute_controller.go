@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -45,9 +47,11 @@ import (
 )
 
 const (
-	modelRouteServiceIndex  = "spec.referencedServices"
-	modelRouteTargetNSIndex = "spec.targetNamespaces"
-	condFailoverActive      = "FailoverActive"
+	modelRouteServiceIndex      = "spec.referencedServices"
+	modelRouteTargetNSIndex     = "spec.targetNamespaces"
+	condFailoverActive          = "FailoverActive"
+	condExposureConflict        = "ExposureConflict"
+	condReasonDuplicateExposure = "DuplicateSingleServiceExposure"
 )
 
 // ModelRouteReconciler compiles ModelRoute resources into Gateway API HTTPRoutes
@@ -66,6 +70,7 @@ type ModelRouteReconciler struct {
 	DefaultGatewayName        string
 	DefaultGatewayNamespace   string
 	DefaultGatewaySectionName string
+	DefaultModelHeader        string
 }
 
 func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -145,6 +150,25 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 
+	if len(eval.duplicateExposures) > 0 {
+		msg := fmt.Sprintf(
+			"Overlapping single-service spec.expose detected on backend(s): %s; disable spec.expose on those services",
+			strings.Join(eval.duplicateExposures, "; "),
+		)
+		prevCond := meta.FindStatusCondition(origStatus.Conditions, condExposureConflict)
+		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+			Type: condExposureConflict, Status: metav1.ConditionTrue,
+			Reason: condReasonDuplicateExposure, Message: msg,
+			ObservedGeneration: route.Generation,
+		})
+		if prevCond == nil || prevCond.Message != msg {
+			recordEvent(r.Recorder, &route, corev1.EventTypeWarning,
+				condReasonDuplicateExposure, "DetectExposureConflict", msg)
+		}
+	} else {
+		meta.RemoveStatusCondition(&route.Status.Conditions, condExposureConflict)
+	}
+
 	applied := false
 	if !r.DisableGatewayIntegration {
 		httpRoute := inferpack.RenderHTTPRoute(&route, inferpack.HTTPRouteOptions{
@@ -156,9 +180,35 @@ func (r *ModelRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			DefaultGatewayName:        r.DefaultGatewayName,
 			DefaultGatewayNamespace:   r.DefaultGatewayNamespace,
 			DefaultGatewaySectionName: r.DefaultGatewaySectionName,
+			DefaultModelHeader:        r.DefaultModelHeader,
 		})
+		if httpRoute == nil {
+			if delErr := r.deleteOwnedHTTPRoute(ctx, &route); delErr != nil {
+				return ctrl.Result{}, delErr
+			}
+			if delErr := r.deleteOwnedModelRewrite(ctx, &route); delErr != nil {
+				return ctrl.Result{}, delErr
+			}
+			msg := "Gateway reference is required: set spec.gatewayRef.name or configure --default-gateway-name"
+			route.Status.Phase = v1.ModelRouteDegraded
+			route.Status.HTTPRouteName = ""
+			route.Status.Message = msg
+			meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+				Type: condReady, Status: metav1.ConditionFalse, Reason: condReasonGatewayRefRequired,
+				Message: msg, ObservedGeneration: route.Generation,
+			})
+			recordEvent(r.Recorder, &route, corev1.EventTypeWarning, condReasonGatewayRefRequired, "RenderHTTPRoute", msg)
+			metrics.ReconcileErrors.WithLabelValues("modelroute", condReasonGatewayRefRequired).Inc()
+			if !equality.Semantic.DeepEqual(origStatus, &route.Status) {
+				return ctrl.Result{}, r.Status().Update(ctx, &route)
+			}
+			return ctrl.Result{}, nil
+		}
 		applied, err = serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
 		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.reconcileModelRewrite(ctx, &route, eval); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -194,6 +244,7 @@ type routeBackendEvaluation struct {
 	backendKinds        map[string]v1.RouteBackendKind
 	fallbackPort        int32
 	fallbackBackendKind v1.RouteBackendKind
+	duplicateExposures  []string
 }
 
 func (r *ModelRouteReconciler) effectiveBackendKind(svc *v1.InferenceService, explicit v1.RouteBackendKind) v1.RouteBackendKind {
@@ -241,6 +292,9 @@ func (r *ModelRouteReconciler) evaluateBackendsAndFailover(
 		}
 		out.backendPorts[key] = inferpack.EffectiveServingPort(&svc)
 		out.backendKinds[key] = r.effectiveBackendKind(&svc, b.BackendKind)
+		if conflict := r.detectDuplicateExposure(route, &svc); conflict != "" {
+			out.duplicateExposures = append(out.duplicateExposures, conflict)
+		}
 		if b.Weight == 0 {
 			continue
 		}
@@ -347,6 +401,100 @@ func (r *ModelRouteReconciler) validateCrossNamespaceBackends(ctx context.Contex
 		}
 	}
 	return nil
+}
+
+func (r *ModelRouteReconciler) detectDuplicateExposure(route *v1.ModelRoute, svc *v1.InferenceService) string {
+	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
+		svc.Spec.DesiredState == v1.DesiredStateStopped {
+		return ""
+	}
+	routeGW, ok1 := inferpack.ResolveGatewayParentRef(
+		route.Namespace, route.Spec.GatewayRef, route.Spec.GatewaySectionName,
+		r.DefaultGatewayName, r.DefaultGatewayNamespace, r.DefaultGatewaySectionName,
+	)
+	svcGW, ok2 := inferpack.ResolveGatewayParentRef(
+		svc.Namespace, svc.Spec.Expose.GatewayRef, svc.Spec.Expose.GatewaySectionName,
+		r.DefaultGatewayName, r.DefaultGatewayNamespace, r.DefaultGatewaySectionName,
+	)
+	if !ok1 || !ok2 {
+		return ""
+	}
+	if routeGW["name"] != svcGW["name"] || routeGW["namespace"] != svcGW["namespace"] {
+		return ""
+	}
+	routeModels := inferpack.EffectiveModelRouteModelNames(route)
+	svcModels := inferpack.EffectiveServiceExposeModelNames(svc)
+	var overlap []string
+	for _, m := range routeModels {
+		if slices.Contains(svcModels, m) {
+			overlap = append(overlap, m)
+		}
+	}
+	if len(overlap) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s (models=%s)", svc.Namespace, svc.Name, strings.Join(overlap, ","))
+}
+
+func (r *ModelRouteReconciler) reconcileModelRewrite(
+	ctx context.Context,
+	route *v1.ModelRoute,
+	eval routeBackendEvaluation,
+) error {
+	if route.Spec.Match == nil || !route.Spec.Match.EmitInferenceModelRewrite {
+		return r.deleteOwnedModelRewrite(ctx, route)
+	}
+	var poolName string
+	for _, b := range route.Spec.Backends {
+		ns := defaultNamespace(b.ServiceRef.Namespace, route.Namespace)
+		kind := b.BackendKind
+		if kind == "" {
+			kind = eval.backendKinds[ns+"/"+b.ServiceRef.Name]
+		}
+		if kind == v1.RouteBackendInferencePool || kind == "" {
+			poolName = inferpack.InferencePoolName(b.ServiceRef.Name)
+			break
+		}
+	}
+	if poolName == "" {
+		return r.deleteOwnedModelRewrite(ctx, route)
+	}
+	rw := inferpack.RenderInferenceModelRewrite(
+		route.Namespace,
+		inferpack.ModelRouteRewriteName(route.Name),
+		poolName,
+		inferpack.EffectiveModelRouteModelNames(route),
+		map[string]any{
+			v1.LabelManagedBy:               v1.ManagedBy,
+			"infer.scclabs.dev/model-route": route.Name,
+		},
+	)
+	if rw == nil {
+		return r.deleteOwnedModelRewrite(ctx, route)
+	}
+	_, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, route, rw)
+	return err
+}
+
+func (r *ModelRouteReconciler) deleteOwnedModelRewrite(ctx context.Context, route *v1.ModelRoute) error {
+	if r.DisableGatewayIntegration {
+		return nil
+	}
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(inferpack.InferenceModelRewriteGVK)
+	err := r.Get(ctx, types.NamespacedName{
+		Namespace: route.Namespace, Name: inferpack.ModelRouteRewriteName(route.Name),
+	}, existing)
+	if isCRDNotInstalled(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(existing, route) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, existing))
 }
 
 func (r *ModelRouteReconciler) deleteOwnedHTTPRoute(ctx context.Context, route *v1.ModelRoute) error {

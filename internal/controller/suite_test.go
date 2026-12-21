@@ -101,9 +101,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	Expect((&InferenceServiceReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
+		Client:             mgr.GetClient(),
+		APIReader:          mgr.GetAPIReader(),
+		Scheme:             mgr.GetScheme(),
+		DefaultGatewayName: "test-gateway",
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
@@ -116,8 +117,9 @@ var _ = BeforeSuite(func() {
 		Complete()).To(Succeed())
 
 	Expect((&ModelRouteReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		DefaultGatewayName: "test-gateway",
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

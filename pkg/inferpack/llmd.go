@@ -361,7 +361,7 @@ func RenderEPPRole(svc *v1.InferenceService) *rbacv1.Role {
 			{APIGroups: []string{InferencePoolGroup}, Resources: []string{"inferencepools"}, Verbs: readOnly},
 			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: readOnly},
 			{
-				APIGroups: []string{"inference.networking.x-k8s.io"},
+				APIGroups: []string{InferenceExtensionGroup},
 				Resources: []string{"inferenceobjectives", "inferencemodelrewrites"},
 				Verbs:     readOnly,
 			},

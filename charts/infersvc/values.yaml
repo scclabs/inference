@@ -52,11 +52,12 @@ epp:
         cpu: 1000m
         memory: 1Gi
 
-# Default Gateway API parentRef settings for ModelRoute HTTPRoutes when omitted per CR.
+# Default Gateway API parentRef & model header settings for HTTPRoutes when omitted per CR.
 gateway:
   defaultName: ""
   defaultNamespace: ""
   defaultSectionName: ""
+  defaultModelHeader: "X-Gateway-Model-Name"
 
 # Horizontal sharding for 100,000+ InferenceService scale.
 # When totalShards > 1 and useStatefulSet is true, deploys a StatefulSet with automatic
@@ -94,25 +95,29 @@ features:
     enabled: true
     unhealthyNodeTaints:
       - nvidia.com/gpu=unhealthy
-      - nodehealth.scclabs.dev/unhealthy
       - node.kubernetes.io/out-of-service
+  activityProbe:
+    prometheusEnabled: false
+    promQL: ""
+    window: "5m"
 
 # Label and annotation prefixes copied from InferenceService metadata onto rendered workload Pods.
 propagateLabelPrefixes:
-  - workspace.scclabs.dev/
   - kueue.x-k8s.io/
 propagateAnnotationPrefixes:
   - kueue.x-k8s.io/
 
 # Decoupled runtime defaults (override to integrate with non-default cloud/platform conventions).
-tenantLabelKey: "workspace.scclabs.dev/name"
-spotTolerationKey: "scclabs.dev/spot"
+tenantLabelKey: ""
+spotTolerationKey: "cloud.kubernetes.io/spot"
 defaultRDMAMode: "IB"
+defaultStorageInitializerImage: ""
 
 # Security policies enforced identically in BOTH admission webhooks and controllers.
 security:
   allowedFetcherImagePrefixes: []
   allowedEPPImagePrefixes: []
+  allowedSidecarImagePrefixes: []
   allowedPrometheusHosts: []
   allowedCSIDrivers: []
   enforceCSIDriverAllowlist: false

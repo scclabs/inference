@@ -413,6 +413,9 @@ func ValidateInferenceService(svc *v1.InferenceService) error {
 	if err := validateNetworkPolicySpec(svc.Spec.NetworkPolicy); err != nil {
 		return err
 	}
+	if err := ValidateServiceExposeSpec(svc.Spec.Expose); err != nil {
+		return err
+	}
 	return validateAutoscalingAndRouter(svc)
 }
 

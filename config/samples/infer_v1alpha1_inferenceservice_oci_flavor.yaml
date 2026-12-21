@@ -13,5 +13,12 @@ spec:
     type: vllm
     image: vllm/vllm-openai:v0.9.2
     maxModelLen: 32768
+  expose:
+    enabled: true
+    gatewayRef:
+      name: ai-gateway
+      namespace: gateway-system
+    modelNames:
+      - qwen3-8b
   lifecycle:
     idleStopSeconds: 1800
