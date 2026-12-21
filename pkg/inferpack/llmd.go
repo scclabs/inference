@@ -192,6 +192,57 @@ func RenderInferenceObjective(svc *v1.InferenceService) *unstructured.Unstructur
 	return u
 }
 
+// WorkersHeadlessServiceName returns the deterministic Headless Service name
+// selecting every real engine worker Pod across all topologies.
+func WorkersHeadlessServiceName(svcName string) string {
+	return svcName + "-workers"
+}
+
+// RenderWorkersHeadlessService builds a ClusterIP=None Service covering every real
+// engine worker Pod (SingleNode, MultiNode LWS leader+worker, Disaggregated prefill+decode)
+// while excluding pd-router, canary, and EPP Pods.
+func RenderWorkersHeadlessService(svc *v1.InferenceService) *corev1.Service {
+	if svc.Spec.Discovery == nil || !svc.Spec.Discovery.HeadlessService {
+		return nil
+	}
+	port := EffectiveServingPort(svc)
+	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.ExtraPorts))
+	ports = append(ports, corev1.ServicePort{
+		Name:       portNameHTTP,
+		Port:       port,
+		TargetPort: intstr.FromInt32(port),
+		Protocol:   corev1.ProtocolTCP,
+	})
+	for _, ep := range svc.Spec.ExtraPorts {
+		proto := ep.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		ports = append(ports, corev1.ServicePort{
+			Name:       ep.Name,
+			Port:       ep.Port,
+			TargetPort: intstr.FromInt32(ep.Port),
+			Protocol:   proto,
+		})
+	}
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      WorkersHeadlessServiceName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleServing),
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP:                corev1.ClusterIPNone,
+			PublishNotReadyAddresses: svc.Spec.Discovery.PublishNotReadyAddresses,
+			Selector: map[string]string{
+				v1.LabelService:      svc.Name,
+				v1.LabelEngineWorker: v1.LabelEngineWorkerValue,
+			},
+			Ports: ports,
+		},
+	}
+}
+
 // RenderServingService builds the ClusterIP Service targeting primary serving pods.
 func RenderServingService(svc *v1.InferenceService) *corev1.Service {
 	port := EffectiveServingPort(svc)

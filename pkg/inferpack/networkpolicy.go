@@ -17,6 +17,7 @@ limitations under the License.
 package inferpack
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -109,6 +110,51 @@ func RenderNetworkPolicy(svc *v1.InferenceService) *networkingv1.NetworkPolicy {
 			From:  peers,
 			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &servingPort}},
 		})
+	}
+
+	// Rule 3: fine-grained peer rules (e.g. cross-namespace RL trainers accessing extraPorts).
+	for _, extra := range cfg.ExtraIngressRules {
+		peer := networkingv1.NetworkPolicyPeer{}
+		if ns := strings.TrimSpace(extra.Namespace); ns != "" {
+			peer.NamespaceSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"kubernetes.io/metadata.name": ns,
+				},
+			}
+		}
+		if extra.PodSelector != nil {
+			peer.PodSelector = extra.PodSelector.DeepCopy()
+		}
+		var rulePorts []networkingv1.NetworkPolicyPort
+		seenPorts := map[string]struct{}{}
+		addPort := func(proto corev1.Protocol, portNum int32) {
+			if proto == "" {
+				proto = corev1.ProtocolTCP
+			}
+			key := fmt.Sprintf("%s:%d", proto, portNum)
+			if _, ok := seenPorts[key]; ok {
+				return
+			}
+			seenPorts[key] = struct{}{}
+			p := intstr.FromInt32(portNum)
+			pr := proto
+			rulePorts = append(rulePorts, networkingv1.NetworkPolicyPort{Protocol: &pr, Port: &p})
+		}
+		if extra.AllowExtraPorts {
+			addPort(corev1.ProtocolTCP, EffectiveServingPort(svc))
+			for _, ep := range svc.Spec.ExtraPorts {
+				addPort(ep.Protocol, ep.Port)
+			}
+		}
+		for _, ep := range extra.Ports {
+			addPort(ep.Protocol, ep.Port)
+		}
+		if len(rulePorts) > 0 {
+			ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+				From:  []networkingv1.NetworkPolicyPeer{peer},
+				Ports: rulePorts,
+			})
+		}
 	}
 
 	return &networkingv1.NetworkPolicy{

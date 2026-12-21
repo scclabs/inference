@@ -301,7 +301,84 @@ func ValidateInferenceService(svc *v1.InferenceService) error {
 	if err := validateAvailabilityAndLifecycle(svc); err != nil {
 		return err
 	}
+	if err := validateAuxiliaryContainers(svc); err != nil {
+		return err
+	}
+	if err := validateNetworkPolicySpec(svc.Spec.NetworkPolicy); err != nil {
+		return err
+	}
 	return validateAutoscalingAndRouter(svc)
+}
+
+func validateAuxiliaryContainers(svc *v1.InferenceService) error {
+	seenInit := map[string]struct{}{"model-fetcher": {}}
+	for i, c := range svc.Spec.InitContainers {
+		if err := validateAuxContainer(fmt.Sprintf("spec.initContainers[%d]", i), c, seenInit); err != nil {
+			return err
+		}
+	}
+	seenSidecar := map[string]struct{}{"engine": {}}
+	for i, sc := range svc.Spec.Sidecars {
+		if err := validateAuxContainer(fmt.Sprintf("spec.sidecars[%d].container", i), sc.Container, seenSidecar); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAuxContainer(pathPrefix string, c corev1.Container, seen map[string]struct{}) error {
+	name := strings.TrimSpace(c.Name)
+	if name == "" {
+		return fmt.Errorf("%s.name must not be empty", pathPrefix)
+	}
+	if _, dup := seen[name]; dup {
+		return fmt.Errorf("%s.name %q collides with an existing container name", pathPrefix, name)
+	}
+	seen[name] = struct{}{}
+	if strings.TrimSpace(c.Image) == "" {
+		return fmt.Errorf("%s.image must not be empty", pathPrefix)
+	}
+	for i, cmd := range c.Command {
+		if strings.ContainsAny(cmd, "\x00\r\n") || strings.Contains(cmd, "$(") {
+			return fmt.Errorf("%s.command[%d] contains forbidden control characters or $(...) substitution", pathPrefix, i)
+		}
+	}
+	for i, arg := range c.Args {
+		if strings.ContainsAny(arg, "\x00\r\n") || strings.Contains(arg, "$(") {
+			return fmt.Errorf("%s.args[%d] contains forbidden control characters or $(...) substitution", pathPrefix, i)
+		}
+	}
+	for i, vm := range c.VolumeMounts {
+		if err := validateContainerMountPath(vm.MountPath); err != nil {
+			return fmt.Errorf("%s.volumeMounts[%d].mountPath: %w", pathPrefix, i, err)
+		}
+		if vm.SubPath != "" {
+			if err := validateVolumeSubPath(vm.SubPath); err != nil {
+				return fmt.Errorf("%s.volumeMounts[%d].subPath: %w", pathPrefix, i, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateNetworkPolicySpec(np *v1.InferNetworkPolicySpec) error {
+	if np == nil {
+		return nil
+	}
+	for i, rule := range np.ExtraIngressRules {
+		if strings.TrimSpace(rule.Namespace) == "" && rule.PodSelector == nil {
+			return fmt.Errorf("spec.networkPolicy.extraIngressRules[%d] must specify namespace or podSelector", i)
+		}
+		if !rule.AllowExtraPorts && len(rule.Ports) == 0 {
+			return fmt.Errorf("spec.networkPolicy.extraIngressRules[%d] must enable allowExtraPorts or specify ports", i)
+		}
+		for j, p := range rule.Ports {
+			if p.Port < 1 || p.Port > 65535 {
+				return fmt.Errorf("spec.networkPolicy.extraIngressRules[%d].ports[%d].port %d must be in [1, 65535]", i, j, p.Port)
+			}
+		}
+	}
+	return nil
 }
 
 func validateCanaryOverrides(rollout *v1.RolloutSpec) error {
@@ -1047,6 +1124,9 @@ func buildWorkerPodTemplate(
 	if servesUserTraffic(svc, role) && mn != multiNodeWorker {
 		labels[v1.LabelServing] = v1.LabelServingValue
 	}
+	if isEngineWorkerRole(role) {
+		labels[v1.LabelEngineWorker] = v1.LabelEngineWorkerValue
+	}
 	if mn != "" {
 		labels[v1.LabelLWSNode] = string(mn)
 	}
@@ -1150,6 +1230,10 @@ func buildWorkerPodTemplate(
 		volumes = append(volumes, vol)
 		mounts = append(mounts, vm)
 	}
+	sharedMounts := sharedAuxiliaryVolumeMounts(mounts)
+	for i := range svc.Spec.InitContainers {
+		initContainers = append(initContainers, hardenAuxiliaryContainer(svc.Spec.InitContainers[i], sharedMounts, true))
+	}
 
 	servingPort := EffectiveServingPort(svc)
 	ports := make([]corev1.ContainerPort, 0, 1+len(svc.Spec.ExtraPorts))
@@ -1195,6 +1279,15 @@ func buildWorkerPodTemplate(
 	if err := applyMultiNodeCommand(svc, mn, &engineContainer); err != nil {
 		return corev1.PodTemplateSpec{}, err
 	}
+	containers := make([]corev1.Container, 0, 1+len(svc.Spec.Sidecars))
+	containers = append(containers, engineContainer)
+	for _, sc := range svc.Spec.Sidecars {
+		if !sidecarMatchesRole(sc.TargetRoles, role, mn) {
+			continue
+		}
+		shareVol := sc.ShareModelVolume == nil || *sc.ShareModelVolume
+		containers = append(containers, hardenAuxiliaryContainer(sc.Container, sharedMounts, shareVol))
+	}
 	podSpec := corev1.PodSpec{
 		AutomountServiceAccountToken:  new(false),
 		ImagePullSecrets:              svc.Spec.Engine.ImagePullSecrets,
@@ -1203,7 +1296,7 @@ func buildWorkerPodTemplate(
 			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
 		InitContainers: initContainers,
-		Containers:     []corev1.Container{engineContainer},
+		Containers:     containers,
 		Volumes:        volumes,
 	}
 	if useRDMA && rdmaMode == v1.RDMAModeHostNetwork {
@@ -1335,6 +1428,72 @@ func buildEngineEnvWithOptions(
 		})
 	}
 	return env
+}
+
+// isEngineWorkerRole reports whether role runs actual inference engine worker Pods
+// (eligible for <name>-workers headless discovery), excluding pd-router, canary, and EPP.
+func isEngineWorkerRole(role string) bool {
+	switch role {
+	case roleServing, rolePrefill, roleDecode:
+		return true
+	default:
+		return false
+	}
+}
+
+func sidecarMatchesRole(targetRoles []string, role string, mn multiNodeRole) bool {
+	if len(targetRoles) == 0 {
+		return true
+	}
+	for _, r := range targetRoles {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == role || (mn != "" && trimmed == string(mn)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sharedAuxiliaryVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	out := make([]corev1.VolumeMount, 0, len(mounts))
+	for _, vm := range mounts {
+		if vm.Name == DefaultShmVolumeName {
+			continue
+		}
+		out = append(out, vm)
+	}
+	return out
+}
+
+func hardenAuxiliaryContainer(in corev1.Container, sharedMounts []corev1.VolumeMount, shareVolumes bool) corev1.Container {
+	c := *in.DeepCopy()
+	if c.SecurityContext == nil {
+		c.SecurityContext = &corev1.SecurityContext{}
+	}
+	c.SecurityContext.AllowPrivilegeEscalation = new(false)
+	c.SecurityContext.Privileged = new(false)
+	if c.SecurityContext.Capabilities == nil {
+		c.SecurityContext.Capabilities = &corev1.Capabilities{}
+	}
+	c.SecurityContext.Capabilities.Add = nil
+	if !slices.Contains(c.SecurityContext.Capabilities.Drop, capDropAll) {
+		c.SecurityContext.Capabilities.Drop = append(c.SecurityContext.Capabilities.Drop, capDropAll)
+	}
+	if shareVolumes && len(sharedMounts) > 0 {
+		existingPaths := make(map[string]struct{}, len(c.VolumeMounts))
+		for _, vm := range c.VolumeMounts {
+			existingPaths[path.Clean(vm.MountPath)] = struct{}{}
+		}
+		for _, vm := range sharedMounts {
+			if _, exists := existingPaths[path.Clean(vm.MountPath)]; !exists {
+				c.VolumeMounts = append(c.VolumeMounts, vm)
+			}
+		}
+	}
+	return c
 }
 
 // servesUserTraffic reports whether Pods of role should carry LabelServing=true so they

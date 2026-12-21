@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+
 	v1 "github.com/scclabs/infersvc/api/v1alpha1"
 )
 
@@ -36,6 +38,7 @@ var promNamespaceMatcherRe = regexp.MustCompile(`\bnamespace\s*(=~|=)\s*"([^"]+)
 type SecurityPolicy struct {
 	AllowedFetcherImagePrefixes []string
 	AllowedEPPImagePrefixes     []string
+	AllowedSidecarImagePrefixes []string
 	AllowedPrometheusHosts      []string
 	// AllowedCSIDrivers restricts spec.volumes[].csi.driver when
 	// EnforceCSIDriverAllowlist is true (empty list disables inline CSI).
@@ -82,6 +85,18 @@ func validateSecurityImages(svc *v1.InferenceService, policy SecurityPolicy) err
 	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(policy.AllowedEPPImagePrefixes) > 0 {
 		if !matchesAnyPrefix(img, policy.AllowedEPPImagePrefixes) {
 			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
+		}
+	}
+	if len(policy.AllowedSidecarImagePrefixes) > 0 {
+		for i, c := range svc.Spec.InitContainers {
+			if img := strings.TrimSpace(c.Image); img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+				return fmt.Errorf("spec.initContainers[%d].image %q is not in allowed sidecar image prefixes", i, img)
+			}
+		}
+		for i, sc := range svc.Spec.Sidecars {
+			if img := strings.TrimSpace(sc.Container.Image); img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+				return fmt.Errorf("spec.sidecars[%d].container.image %q is not in allowed sidecar image prefixes", i, img)
+			}
 		}
 	}
 	return nil
@@ -259,16 +274,35 @@ func ValidateCustomMetricQuery(namespace, query string) error {
 	return nil
 }
 
-// SecretNamesReferencedByService returns all Secret names mounted into Pods by svc.
+// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc.
 func SecretNamesReferencedByService(svc *v1.InferenceService) []string {
 	var out []string
-	if name := strings.TrimSpace(svc.Spec.ModelRef.CredentialsSecretRef); name != "" {
-		out = append(out, name)
-	}
-	for _, vol := range svc.Spec.Volumes {
-		if name := strings.TrimSpace(vol.SecretName); name != "" && !slices.Contains(out, name) {
+	add := func(name string) {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
+	}
+	add(svc.Spec.ModelRef.CredentialsSecretRef)
+	for _, vol := range svc.Spec.Volumes {
+		add(vol.SecretName)
+	}
+	collectContainerSecrets := func(c corev1.Container) {
+		for _, ef := range c.EnvFrom {
+			if ef.SecretRef != nil {
+				add(ef.SecretRef.Name)
+			}
+		}
+		for _, ev := range c.Env {
+			if ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil {
+				add(ev.ValueFrom.SecretKeyRef.Name)
+			}
+		}
+	}
+	for _, c := range svc.Spec.InitContainers {
+		collectContainerSecrets(c)
+	}
+	for _, sc := range svc.Spec.Sidecars {
+		collectContainerSecrets(sc.Container)
 	}
 	return out
 }

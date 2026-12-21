@@ -148,6 +148,13 @@ func Compile(svc *v1.InferenceService, in CompileInput) (*CompiledPlan, error) {
 	StampSpecHash(servingSvc)
 	plan.Services = append(plan.Services, servingSvc)
 
+	if workersSvc := RenderWorkersHeadlessService(svc); workersSvc != nil {
+		StampSpecHash(workersSvc)
+		plan.Services = append(plan.Services, workersSvc)
+	} else {
+		plan.PruneServices = append(plan.PruneServices, WorkersHeadlessServiceName(svc.Name))
+	}
+
 	pdServices := RenderDisaggregatedPoolServices(svc)
 	keepPD := make(map[string]struct{}, len(pdServices))
 	for _, s := range pdServices {

@@ -89,6 +89,7 @@ func main() {
 	var unhealthyNodeTaints string
 	var allowedFetcherPrefixes string
 	var allowedEPPPrefixes string
+	var allowedSidecarPrefixes string
 	var allowedPromHosts string
 	var allowedCSIDrivers string
 	var enforceCSIDriverAllowlist bool
@@ -167,6 +168,8 @@ func main() {
 		"Comma-separated allowlist of container image prefixes for spec.modelRef.fetcherImage.")
 	flag.StringVar(&allowedEPPPrefixes, "allowed-epp-image-prefixes", "",
 		"Comma-separated allowlist of container image prefixes for spec.routingAndCache.eppImage.")
+	flag.StringVar(&allowedSidecarPrefixes, "allowed-sidecar-image-prefixes", "",
+		"Comma-separated allowlist of container image prefixes for spec.initContainers and spec.sidecars.")
 	flag.StringVar(&allowedPromHosts, "allowed-prometheus-hosts", "",
 		"Comma-separated allowlist of hostnames allowed in spec.autoscaling.prometheusAddress.")
 	flag.StringVar(&allowedCSIDrivers, "allowed-csi-drivers", "",
@@ -268,6 +271,7 @@ func main() {
 		SecurityPolicy: inferpack.SecurityPolicy{
 			AllowedFetcherImagePrefixes: splitCSV(allowedFetcherPrefixes),
 			AllowedEPPImagePrefixes:     splitCSV(allowedEPPPrefixes),
+			AllowedSidecarImagePrefixes: splitCSV(allowedSidecarPrefixes),
 			AllowedPrometheusHosts:      splitCSV(allowedPromHosts),
 			AllowedCSIDrivers:           splitCSV(allowedCSIDrivers),
 			EnforceCSIDriverAllowlist:   enforceCSIDriverAllowlist || len(splitCSV(allowedCSIDrivers)) > 0,

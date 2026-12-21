@@ -48,6 +48,12 @@ const (
 	LabelServing = "infer.scclabs.dev/serving"
 	// LabelServingValue is the LabelServing value that marks a Pod as accepting user traffic.
 	LabelServingValue = "true"
+	// LabelEngineWorker marks Pods running actual inference engine workers across every
+	// topology (SingleNode, MultiNode LWS leader+worker, Disaggregated prefill+decode),
+	// strictly excluding pd-router, canary, and EPP Pods.
+	LabelEngineWorker = "infer.scclabs.dev/engine-worker"
+	// LabelEngineWorkerValue is the LabelEngineWorker value stamped onto engine worker Pods.
+	LabelEngineWorkerValue = "true"
 	// LabelLWSNode distinguishes the two Pod templates of a MultiNode LeaderWorkerSet:
 	// the leader runs the OpenAI API server and serves user traffic, while workers run
 	// headless engine processes and must not be selected by the serving Service or

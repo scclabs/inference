@@ -7,5 +7,7 @@ resources:
 - infer_v1alpha1_inferenceservice_multinode.yaml
 - infer_v1alpha1_inferenceservice_sglang_multinode.yaml
 - infer_v1alpha1_inferenceservice_disaggregated.yaml
+- infer_v1alpha1_inferenceservice_multilora_sidecar.yaml
+- infer_v1alpha1_inferenceservice_rl_headless.yaml
 - infer_v1alpha1_modelroute.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

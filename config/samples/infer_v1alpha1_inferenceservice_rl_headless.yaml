@@ -1,0 +1,45 @@
+# Pure-mechanism disaggregated RL rollout sampling pool exposing every real GPU
+# worker via <name>-workers Headless Service and granting cross-namespace peer
+# NetworkPolicy access to extra control/rendezvous ports for external RL trainers.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-rl-headless-pool
+  namespace: default
+spec:
+  modelRef:
+    pvcName: rl-checkpoints-pvc
+    subPath: policy/init
+  engine:
+    type: sglang
+    image: lmsysorg/sglang:v0.4.5
+  topology:
+    mode: MultiNode
+    replicas: 2
+    tensorParallelSize: 8
+    pipelineParallelSize: 2
+    resourcesPerWorker:
+      gpus: 8
+      rdmaHCA: 1
+      cpu: "64"
+      memory: 512Gi
+  scheduling:
+    gangScheduling:
+      enabled: true
+      provider: auto
+  extraPorts:
+    - name: rl-ctrl
+      port: 19000
+    - name: nixl-rdzv
+      port: 29500
+  discovery:
+    headlessService: true
+    publishNotReadyAddresses: true
+  networkPolicy:
+    enabled: true
+    extraIngressRules:
+      - namespace: rl-trainer
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/part-of: verl-grpo-job
+        allowExtraPorts: true

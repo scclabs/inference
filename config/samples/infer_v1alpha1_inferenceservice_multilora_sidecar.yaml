@@ -1,0 +1,42 @@
+# Pure-mechanism multi-LoRA serving using shared volumes and a standard sidecar
+# container (e.g. llm-d lora-syncer) without binding to proprietary LoRA CRDs.
+apiVersion: infer.scclabs.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-32b-lora-sidecar
+  namespace: default
+spec:
+  modelRef:
+    pvcName: shared-models-pvc
+    subPath: base/qwen3-32b
+  engine:
+    type: vllm
+    image: vllm/vllm-openai:v0.9.2
+    extraArgs:
+      - --enable-lora
+      - --max-loras=16
+      - --max-lora-rank=64
+  topology:
+    replicas: 2
+    tensorParallelSize: 2
+    resourcesPerWorker:
+      gpus: 2
+      cpu: "16"
+      memory: 128Gi
+  volumes:
+    - name: lora-store
+      claimName: shared-loras-pvc
+      mountPath: /loras
+      readOnly: true
+  sidecars:
+    - container:
+        name: lora-syncer
+        image: ghcr.io/llm-d/lora-sidecar:v0.2.0
+        env:
+          - name: LORA_WATCH_DIR
+            value: /loras
+          - name: ENGINE_BASE_URL
+            value: http://127.0.0.1:8000
+      targetRoles:
+        - serving
+      shareModelVolume: true

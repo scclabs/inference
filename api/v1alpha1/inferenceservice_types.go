@@ -202,6 +202,24 @@ type InferLifecycleSpec struct {
 	IdleStopSeconds *int64 `json:"idleStopSeconds,omitempty"`
 }
 
+// InferNetworkPeerRule permits specific peer namespaces/Pods (such as a training cluster)
+// to reach servingPort, extraPorts, or explicit ports on engine worker Pods.
+type InferNetworkPeerRule struct {
+	// Namespace matches the peer namespace via kubernetes.io/metadata.name.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// PodSelector optionally narrows peer Pods within Namespace (or the service's own
+	// namespace when Namespace is empty).
+	// +optional
+	PodSelector *metav1.LabelSelector `json:"podSelector,omitempty"`
+	// AllowExtraPorts permits traffic to servingPort and every port in spec.extraPorts.
+	// +optional
+	AllowExtraPorts bool `json:"allowExtraPorts,omitempty"`
+	// Ports explicitly lists additional permitted ingress ports for this peer.
+	// +optional
+	Ports []InferPort `json:"ports,omitempty"`
+}
+
 // InferNetworkPolicySpec controls automatic NetworkPolicy generation for tenant isolation.
 type InferNetworkPolicySpec struct {
 	// +optional
@@ -213,6 +231,41 @@ type InferNetworkPolicySpec struct {
 	// MonitoringNamespace permits Prometheus scraping on the serving port from this namespace.
 	// +optional
 	MonitoringNamespace string `json:"monitoringNamespace,omitempty"`
+	// ExtraIngressRules grants fine-grained peer ingress (e.g. cross-namespace RL trainers
+	// reaching extra control or RDMA rendezvous ports).
+	// +optional
+	ExtraIngressRules []InferNetworkPeerRule `json:"extraIngressRules,omitempty"`
+}
+
+// InferSidecarSpec declares an auxiliary container mounted alongside engine workers
+// (e.g. a dynamic LoRA syncer, weight streamer, or telemetry sidecar).
+type InferSidecarSpec struct {
+	// Container defines the auxiliary container specification. Non-privileged security
+	// defaults (AllowPrivilegeEscalation=false, Capabilities.Drop=["ALL"]) are enforced.
+	Container corev1.Container `json:"container"`
+	// TargetRoles restricts injection to specific topology roles (e.g. "serving", "prefill",
+	// "decode", "leader", "worker"). Empty injects into all engine worker Pods.
+	// +optional
+	TargetRoles []string `json:"targetRoles,omitempty"`
+	// ShareModelVolume mounts the resolved /models weight volume and spec.volumes into
+	// the sidecar when true (default true).
+	// +kubebuilder:default=true
+	// +optional
+	ShareModelVolume *bool `json:"shareModelVolume,omitempty"`
+}
+
+// InferDiscoverySpec configures Pod-level direct discovery for external co-scheduled
+// systems (such as distributed RL training frameworks).
+type InferDiscoverySpec struct {
+	// HeadlessService renders <name>-workers (clusterIP: None) selecting every real
+	// engine worker Pod across all topologies (SingleNode, MultiNode LWS leader+worker,
+	// Disaggregated prefill+decode) while excluding pd-router, canary, and EPP Pods.
+	// +optional
+	HeadlessService bool `json:"headlessService,omitempty"`
+	// PublishNotReadyAddresses publishes DNS records before Pods become Ready so
+	// distributed process groups can bootstrap rendezvous connections early.
+	// +optional
+	PublishNotReadyAddresses bool `json:"publishNotReadyAddresses,omitempty"`
 }
 
 // InferEngineSpec configures the model serving engine container.
@@ -545,6 +598,15 @@ type InferenceServiceSpec struct {
 	ExtraPorts []InferPort `json:"extraPorts,omitempty"`
 	// +optional
 	Volumes []InferVolume `json:"volumes,omitempty"`
+	// InitContainers declares extra init containers run before the engine container.
+	// +optional
+	InitContainers []corev1.Container `json:"initContainers,omitempty"`
+	// Sidecars declares auxiliary containers injected into engine worker Pods.
+	// +optional
+	Sidecars []InferSidecarSpec `json:"sidecars,omitempty"`
+	// Discovery configures optional Pod-level headless Service discovery for engine workers.
+	// +optional
+	Discovery *InferDiscoverySpec `json:"discovery,omitempty"`
 	// Scheduling constrains where serving, prefill, and decode workers run.
 	// +optional
 	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
