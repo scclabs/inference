@@ -1,0 +1,50 @@
+# Prefill/Decode disaggregated InferenceDeployment with dedicated P/D data-plane router
+# and gang scheduling.
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
+metadata:
+  name: qwen3-32b-pd
+  namespace: default
+spec:
+  engine:
+    image: vllm/vllm-openai:v0.9.2
+  modelSource:
+    pvc:
+      claimName: models-pvc
+      subPath: qwen3-32b-instruct-bf16
+  topology:
+    mode: Disaggregated
+    kvTransferBackend: nixl-rdma
+    prefillPool:
+      replicas: 4
+      tensorParallelSize: 2
+      resourcesPerWorker:
+        accelerator:
+          resourceName: nvidia.com/gpu
+          count: 2
+          productLabelKey: nvidia.com/gpu.product
+          productLabelValue: NVIDIA-H800-80GB
+        networkDevice:
+          resourceName: rdma/hca
+          count: 1
+          mode: IB
+    decodePool:
+      replicas: 2
+      tensorParallelSize: 4
+      resourcesPerWorker:
+        accelerator:
+          resourceName: nvidia.com/gpu
+          count: 4
+          productLabelKey: nvidia.com/gpu.product
+          productLabelValue: NVIDIA-H800-80GB
+        networkDevice:
+          resourceName: rdma/hca
+          count: 1
+          mode: IB
+    disaggregatedRouter:
+      enabled: true
+      replicas: 2
+  scheduling:
+    gangScheduling:
+      enabled: true
+      provider: auto

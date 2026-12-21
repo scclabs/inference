@@ -1,5 +1,5 @@
-namespace: infersvc-system
-namePrefix: infersvc-
+namespace: inference-system
+namePrefix: inference-
 
 resources:
 - ../crd

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"strings"
 	"sync"
@@ -42,11 +43,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 const (
-	fieldOwner = "infersvc"
+	fieldOwner = "inference"
 	condReady  = "Ready"
 	// modelSourceUnavailableReason is the CacheReady reason for a modelRef.name
 	// that resolves to no ModelArtifact while no pvcName fallback is configured
@@ -90,8 +91,11 @@ func serverSideApply(ctx context.Context, c client.Client, obj client.Object) er
 	}
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
 	unstructured.RemoveNestedField(u.Object, "status")
-	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
-		client.FieldOwner(fieldOwner), client.ForceOwnership)
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+	}
+	return nil
 }
 
 func applyOwnedTyped(ctx context.Context, c client.Client, scheme *runtime.Scheme, owner, obj client.Object) error {
@@ -203,8 +207,11 @@ func applyOwned(
 	}
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
 	unstructured.RemoveNestedField(u.Object, "status")
-	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
-		client.FieldOwner(fieldOwner), client.ForceOwnership)
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+	}
+	return nil
 }
 
 // inferencePoolApplyResult maps an InferencePool apply error onto (applied, err).
@@ -277,7 +284,7 @@ func specOrMetaChangedPredicate() predicate.Predicate {
 	)
 }
 
-// serviceChangedPredicate wakes InferenceService on external Service Spec, Labels,
+// serviceChangedPredicate wakes InferenceDeployment on external Service Spec, Labels,
 // Annotations, or OwnerReferences drift while ignoring status-only loadBalancer updates.
 func serviceChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
@@ -301,7 +308,7 @@ func serviceChangedPredicate() predicate.Predicate {
 	}
 }
 
-// deploymentChangedPredicate wakes InferenceService only when an owned Deployment
+// deploymentChangedPredicate wakes InferenceDeployment only when an owned Deployment
 // is created, deleted, changes generation, or changes ReadyReplicas.
 func deploymentChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
@@ -322,7 +329,7 @@ func deploymentChangedPredicate() predicate.Predicate {
 	}
 }
 
-// lwsChangedPredicate wakes InferenceService when an owned LeaderWorkerSet
+// lwsChangedPredicate wakes InferenceDeployment when an owned LeaderWorkerSet
 // changes generation or status.readyReplicas.
 func lwsChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{

@@ -35,7 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 // TestReconcileWithoutModelHubCRD starts a dedicated envtest control plane that
@@ -65,13 +65,13 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	r := &InferenceServiceReconciler{Client: c, APIReader: c, Scheme: s,
+	r := &InferenceDeploymentReconciler{Client: c, APIReader: c, Scheme: s,
 		Now: func() time.Time { return time.Unix(0, 0) }}
 
-	newService := func(name string, src v1.ModelSource) *v1.InferenceService {
-		return &v1.InferenceService{
+	newService := func(name string, src v1.ModelSource) *v1.InferenceDeployment {
+		return &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				DesiredState: v1.DesiredStateRunning,
 				ModelSource:  src,
 				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
@@ -83,13 +83,13 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 			},
 		}
 	}
-	reconcile := func(name string) v1.InferenceService {
+	reconcile := func(name string) v1.InferenceDeployment {
 		t.Helper()
 		key := types.NamespacedName{Namespace: "default", Name: name}
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
 			t.Fatalf("reconcile %s: %v", name, err)
 		}
-		var cur v1.InferenceService
+		var cur v1.InferenceDeployment
 		if err := c.Get(ctx, key, &cur); err != nil {
 			t.Fatalf("get %s: %v", name, err)
 		}
@@ -101,7 +101,7 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 			ExternalRef: &v1.ExternalModelRef{Name: "qwen3-32b-instruct-bf16"},
 		})
 		if err := c.Create(ctx, svc); err != nil {
-			t.Fatalf("create InferenceService: %v", err)
+			t.Fatalf("create InferenceDeployment: %v", err)
 		}
 
 		cur := reconcile(svc.Name)
@@ -111,8 +111,8 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("Deployment get err = %v, want NotFound: no workload may be rendered without a model source", err)
 		}
-		if cur.Status.Phase != v1.ServicePhaseDegraded {
-			t.Fatalf("phase = %q, want %q", cur.Status.Phase, v1.ServicePhaseDegraded)
+		if cur.Status.Phase != v1.DeploymentPhaseDegraded {
+			t.Fatalf("phase = %q, want %q", cur.Status.Phase, v1.DeploymentPhaseDegraded)
 		}
 		cond := meta.FindStatusCondition(cur.Status.Conditions, "CacheReady")
 		if cond == nil {
@@ -135,7 +135,7 @@ func TestReconcileWithoutModelHubCRD(t *testing.T) {
 			PVC:         &v1.PVCModelSource{ClaimName: "shared-models"},
 		})
 		if err := c.Create(ctx, svc); err != nil {
-			t.Fatalf("create InferenceService: %v", err)
+			t.Fatalf("create InferenceDeployment: %v", err)
 		}
 
 		cur := reconcile(svc.Name)

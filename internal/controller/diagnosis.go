@@ -22,29 +22,31 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
 	labelTrue = "true"
 	// DiagnosisCategoryOOMKilled indicates a container exceeded its memory limit (ExitCode 137 / OOMKilled).
-	DiagnosisCategoryOOMKilled = "OOMKilled"
+	DiagnosisCategoryOOMKilled = v1.ReasonOOMKilled
 	// DiagnosisCategoryImagePullFailure indicates container image pull or registry auth failure.
-	DiagnosisCategoryImagePullFailure = "ImagePullFailure"
+	DiagnosisCategoryImagePullFailure = v1.ReasonImagePullFailure
 	// DiagnosisCategoryInitContainerFailed indicates model-fetcher or another init container failed.
-	DiagnosisCategoryInitContainerFailed = "InitContainerFailed"
+	DiagnosisCategoryInitContainerFailed = v1.ReasonInitContainerFailed
 	// DiagnosisCategoryEngineCrash indicates engine CrashLoopBackOff or non-zero termination (e.g. CUDA OOM / NCCL error).
-	DiagnosisCategoryEngineCrash = "EngineCrash"
+	DiagnosisCategoryEngineCrash = v1.ReasonEngineCrash
 )
 
 // PodHealthSummary aggregates structured root-cause diagnosis, preemption signals,
-// and isolated pod counts across all workload Pods belonging to an InferenceService.
+// unschedulable queue signals, and isolated pod counts across all workload Pods.
 type PodHealthSummary struct {
-	FailureCategory string
-	FailureMessage  string
-	Preempting      bool
-	IsolatedPods    int32
+	FailureCategory      string
+	FailureMessage       string
+	Preempting           bool
+	Unschedulable        bool
+	UnschedulableMessage string
+	IsolatedPods         int32
 }
 
 // DiagnoseServicePods inspects workload Pods for container failure root causes,
@@ -53,7 +55,7 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 	var summary PodHealthSummary
 	for i := range pods {
 		pod := &pods[i]
-		if !inferpack.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
+		if !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
 			continue
 		}
 		if pod.Labels[v1.LabelIsolate] == labelTrue {
@@ -69,6 +71,12 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 		// graceful shutdown is never misclassified as OOMKilled.
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
+		}
+		if !summary.Unschedulable {
+			if unsched, msg := podUnschedulable(pod); unsched {
+				summary.Unschedulable = true
+				summary.UnschedulableMessage = msg
+			}
 		}
 		if summary.FailureCategory != "" {
 			continue

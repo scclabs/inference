@@ -1,0 +1,30 @@
+# veMLP-style multi-deployment InferenceRoute: 90/10 canary traffic split,
+# 5% asynchronous shadow RequestMirror to a new engine candidate, and zero-leak
+# autoFailover from Preemptible primary to Guaranteed backup deployment.
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceRoute
+metadata:
+  name: deepseek-v3-online-service
+  namespace: default
+spec:
+  modelNames:
+    - deepseek-v3
+    - deepseek-v3-chat
+  gatewayRef:
+    name: ai-gateway
+    namespace: gateway-system
+  gatewaySectionName: https
+  backends:
+    - deploymentRef:
+        name: deepseek-v3-spot-v1
+      weight: 90
+    - deploymentRef:
+        name: deepseek-v3-canary-v2
+      weight: 10
+  mirrors:
+    - deploymentRef:
+        name: deepseek-v3-shadow-v3
+      percent: 5
+  fallbackDeploymentRef:
+    name: deepseek-v3-vemlp-pd
+  autoFailover: true

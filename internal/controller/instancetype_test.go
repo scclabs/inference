@@ -29,8 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/adapters/workspace"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/adapters/workspace"
 )
 
 // instanceTypeFixture is the cluster-scoped flavor the specs below reference.
@@ -68,7 +68,7 @@ func instanceTypeFixture(name, cpu string, gpu int64) *unstructured.Unstructured
 
 var instanceTypeCounter int
 
-var _ = Describe("InferenceService instanceTypeRef", func() {
+var _ = Describe("InferenceDeployment instanceTypeRef", func() {
 	var flavor *unstructured.Unstructured
 
 	BeforeEach(func() {
@@ -79,9 +79,9 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 	})
 
 	It("applies the flavor to workers and records it in status", func() {
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "flavored-svc", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Image: testEngineImage},
 				FlavorRef: &v1.TypedObjectRef{
 					APIGroup: workspace.InstanceTypeGVK.Group,
@@ -125,7 +125,7 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		Expect(dep.Spec.Template.Labels).To(HaveKeyWithValue(workspace.LabelInstanceType, flavor.GetName()))
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Flavor).To(Equal(flavor.GetName()))
 			g.Expect(cur.Spec.FlavorRef.Name).To(Equal(flavor.GetName()))
@@ -147,9 +147,9 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		}, "spec", "rdma")).To(Succeed())
 		Expect(k8sClient.Update(ctx, flavor)).To(Succeed())
 
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "multus-svc", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Image: testEngineImage},
 				FlavorRef: &v1.TypedObjectRef{
 					APIGroup: workspace.InstanceTypeGVK.Group,
@@ -178,9 +178,9 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 	})
 
 	It("degrades on a missing flavor and recovers when it appears", func() {
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "missing-flavor-svc", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Image: testEngineImage},
 				FlavorRef: &v1.TypedObjectRef{
 					APIGroup: workspace.InstanceTypeGVK.Group,
@@ -193,9 +193,9 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseDegraded))
 			g.Expect(cur.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", "FlavorReady"),
 				HaveField("Reason", "FlavorUnavailable"),
@@ -208,7 +208,7 @@ var _ = Describe("InferenceService instanceTypeRef", func() {
 
 		By("recovering once the reference names an existing flavor")
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			cur.Spec.FlavorRef.Name = flavor.GetName()
 			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
@@ -250,9 +250,9 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
 		Expect(k8sClient.Create(ctx, cif)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, cif) })
 
-		svc := &v1.InferenceService{
+		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "oci-cif-svc", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				FlavorRef: &v1.TypedObjectRef{Name: cif.Name},
 				ModelSource: v1.ModelSource{
 					OCIImage:           "ghcr.io/models/qwen3-8b:fp8",
@@ -289,7 +289,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
 		Expect(dep.Spec.Template.Spec.NodeSelector).To(HaveKeyWithValue("amd.com/gpu.product-name", "MI300X"))
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Flavor).To(Equal(cif.Name))
 			g.Expect(cur.Spec.Topology.ResourcesPerWorker.CPU).To(Equal("8"),
@@ -316,9 +316,9 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("degrading with FlavorUnavailable when ClusterInferenceFlavor is missing")
-		missingSvc := &v1.InferenceService{
+		missingSvc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "missing-cif-svc", Namespace: "default"},
-			Spec: v1.InferenceServiceSpec{
+			Spec: v1.InferenceDeploymentSpec{
 				FlavorRef: &v1.TypedObjectRef{Name: "does-not-exist-cif"},
 				Engine:    v1.InferEngineSpec{Image: testEngineImage},
 			},
@@ -327,9 +327,9 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage (WS-5)", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, missingSvc) })
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceService
+			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: missingSvc.Name, Namespace: "default"}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.ServicePhaseDegraded))
+			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseDegraded))
 			g.Expect(cur.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", "FlavorReady"),
 				HaveField("Status", metav1.ConditionFalse),

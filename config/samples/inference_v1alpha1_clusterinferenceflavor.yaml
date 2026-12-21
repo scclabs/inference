@@ -1,0 +1,19 @@
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: ClusterInferenceFlavor
+metadata:
+  name: gpu-l20-1x
+spec:
+  cpu: "16"
+  memory: 64Gi
+  shmRatio: "0.5"
+  accelerator:
+    resourceName: nvidia.com/gpu
+    count: 1
+    productLabelKey: nvidia.com/gpu.product
+    productLabelValue: NVIDIA-L20
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule

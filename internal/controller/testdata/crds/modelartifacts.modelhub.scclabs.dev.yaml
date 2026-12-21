@@ -1,5 +1,5 @@
 # Test-only fixture: the subset of the ModelHub ModelArtifact schema that the
-# InferenceService ModelHub adapter reads. The production CRD is owned
+# InferenceDeployment ModelHub adapter reads. The production CRD is owned
 # by ModelHub and is not vendored in this repository.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition

@@ -24,9 +24,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/metrics"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/metrics"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func TestFingerprintCacheLifecycle(t *testing.T) {
@@ -78,8 +78,8 @@ func TestHorizontalShardingUniformDistribution(t *testing.T) {
 }
 
 func TestSecurityAllowlistsInValidator(t *testing.T) {
-	v := &InferenceServiceValidator{
-		SecurityPolicy: inferpack.SecurityPolicy{
+	v := &InferenceDeploymentValidator{
+		SecurityPolicy: compiler.SecurityPolicy{
 			AllowedFetcherImagePrefixes: []string{"ghcr.io/scclabs/"},
 			AllowedEPPImagePrefixes:     []string{"registry.k8s.io/gateway-api-inference-extension/"},
 			AllowedPrometheusHosts:      []string{"mrm-prom-server.mon.svc"},
@@ -87,9 +87,9 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "default"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{StorageURI: "s3://bucket/m", FetcherImage: "evil.io/steal:latest"},
 			Engine:      v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 		},
@@ -120,9 +120,9 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 }
 
 func TestDeleteServiceMetricsDoesNotPanic(t *testing.T) {
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ai", Name: "ephemeral"},
-		Status:     v1.InferenceServiceStatus{Phase: v1.ServicePhaseReady, ReadyReplicas: 2, DesiredReplicas: 2},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 2, DesiredReplicas: 2},
 	}
 	metrics.ObserveServiceStatus(svc)
 	metrics.DeleteServiceMetrics("ai", "ephemeral")

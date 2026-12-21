@@ -23,16 +23,16 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-// AnnotationHeartbeatProbe reads the infer.scclabs.dev/last-active-at RFC3339
+// AnnotationHeartbeatProbe reads the inference.scclabs.dev/last-active-at RFC3339
 // annotation updated by an external gateway or activator without requiring
 // Prometheus or direct /status writes.
 type AnnotationHeartbeatProbe struct{}
 
 // LastActiveTime implements spi.ActivityProbe.
-func (AnnotationHeartbeatProbe) LastActiveTime(_ context.Context, svc *v1.InferenceService) (*time.Time, error) {
+func (AnnotationHeartbeatProbe) LastActiveTime(_ context.Context, svc *v1.InferenceDeployment) (*time.Time, error) {
 	if svc == nil || len(svc.Annotations) == 0 {
 		return nil, nil
 	}

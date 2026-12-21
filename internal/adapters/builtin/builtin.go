@@ -23,9 +23,9 @@ import (
 	"fmt"
 	"strings"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
-	"github.com/scclabs/infersvc/pkg/spi"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
 // ModelSourceResolver resolves native OCI ImageVolume, direct PVC, and remote StorageURI
@@ -33,9 +33,9 @@ import (
 type ModelSourceResolver struct{}
 
 // ResolveModel implements spi.ModelSourceResolver.
-func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceService) (spi.ModelMountResult, error) {
+func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceDeployment) (spi.ModelMountResult, error) {
 	src := &svc.Spec.ModelSource
-	mount := inferpack.ModelMountSpec{
+	mount := compiler.ModelMountSpec{
 		SubPath:            src.SubPath,
 		MountPath:          src.MountPath,
 		OCIImage:           strings.TrimSpace(src.OCIImage),
@@ -48,7 +48,7 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceServ
 		}
 	}
 	if mount.MountPath == "" {
-		mount.MountPath = inferpack.DefaultModelMountPath
+		mount.MountPath = compiler.DefaultModelMountPath
 	}
 	if mount.OCIImage != "" {
 		return spi.ModelMountResult{
@@ -100,9 +100,9 @@ type DisabledFlavorResolver struct{}
 func (DisabledFlavorResolver) ResolveFlavor(
 	_ context.Context,
 	ref v1.TypedObjectRef,
-) (inferpack.InstanceTypeShape, string, error) {
+) (compiler.InstanceTypeShape, string, error) {
 	name := strings.TrimSpace(ref.Name)
-	return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
+	return compiler.InstanceTypeShape{}, "", fmt.Errorf(
 		"external flavor adapter is disabled for %s/%s %q; use ClusterInferenceFlavor or enable the adapter",
 		ref.APIGroup, ref.Kind, name)
 }

@@ -23,7 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 const (
@@ -41,7 +41,7 @@ type aggregatedPhaseKey struct {
 	namespace      string
 	capacityPolicy string
 	engine         string
-	phase          v1.ServicePhase
+	phase          v1.DeploymentPhase
 }
 
 var (
@@ -51,60 +51,61 @@ var (
 	servicePrevPhase = map[serviceMetricKey]aggregatedPhaseKey{}
 	phaseCounts      = map[aggregatedPhaseKey]float64{}
 
-	allPhases = []v1.ServicePhase{
-		v1.ServicePhaseWarmingCache,
-		v1.ServicePhaseStarting,
-		v1.ServicePhaseReady,
-		v1.ServicePhaseUpdating,
-		v1.ServicePhasePreempting,
-		v1.ServicePhaseDegraded,
-		v1.ServicePhaseStopped,
-		v1.ServicePhaseScaledToZero,
+	allPhases = []v1.DeploymentPhase{
+		v1.DeploymentPhaseWarmingCache,
+		v1.DeploymentPhaseQueued,
+		v1.DeploymentPhaseStarting,
+		v1.DeploymentPhaseReady,
+		v1.DeploymentPhaseUpdating,
+		v1.DeploymentPhasePreempting,
+		v1.DeploymentPhaseDegraded,
+		v1.DeploymentPhaseStopped,
+		v1.DeploymentPhaseScaledToZero,
 	}
 
 	// ServicesByPhase tracks low-cardinality aggregated service counts by namespace, capacity policy, engine, and phase.
-	// Safe at 100,000+ InferenceService scale without per-service Prometheus cardinality explosion.
+	// Safe at 100,000+ InferenceDeployment scale without per-service Prometheus cardinality explosion.
 	ServicesByPhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "infersvc_services_by_phase",
-			Help: "Aggregated count of InferenceServices grouped by namespace, capacity_policy, engine, and phase.",
+			Name: "inference_services_by_phase",
+			Help: "Aggregated count of InferenceDeployments grouped by namespace, capacity_policy, engine, and phase.",
 		},
 		[]string{labelNamespace, "capacity_policy", labelEngine, "phase"},
 	)
 
-	// ServicePhase tracks the current phase of each InferenceService (1 for active phase, 0 otherwise)
+	// ServicePhase tracks the current phase of each InferenceDeployment (1 for active phase, 0 otherwise)
 	// when per-service metrics are enabled.
 	ServicePhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "infersvc_service_phase",
-			Help: "Current phase of each InferenceService (1 for current phase, 0 otherwise).",
+			Name: "inference_service_phase",
+			Help: "Current phase of each InferenceDeployment (1 for current phase, 0 otherwise).",
 		},
 		[]string{labelNamespace, labelName, "capacity_policy", labelEngine, "phase"},
 	)
 
-	// ServiceReadyReplicas reports the observed ready replica count for an InferenceService.
+	// ServiceReadyReplicas reports the observed ready replica count for an InferenceDeployment.
 	ServiceReadyReplicas = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "infersvc_service_ready_replicas",
-			Help: "Number of ready serving replicas for an InferenceService.",
+			Name: "inference_service_ready_replicas",
+			Help: "Number of ready serving replicas for an InferenceDeployment.",
 		},
 		[]string{labelNamespace, labelName},
 	)
 
-	// ServiceDesiredReplicas reports the desired replica count for an InferenceService.
+	// ServiceDesiredReplicas reports the desired replica count for an InferenceDeployment.
 	ServiceDesiredReplicas = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "infersvc_service_desired_replicas",
-			Help: "Number of desired serving replicas for an InferenceService.",
+			Name: "inference_service_desired_replicas",
+			Help: "Number of desired serving replicas for an InferenceDeployment.",
 		},
 		[]string{labelNamespace, labelName},
 	)
 
-	// ColdStartDuration observes the time from InferenceService creation to Ready phase.
+	// ColdStartDuration observes the time from InferenceDeployment creation to Ready phase.
 	ColdStartDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
-			Name:    "infersvc_cold_start_duration_seconds",
-			Help:    "Duration in seconds from InferenceService creation to first Ready state.",
+			Name:    "inference_cold_start_duration_seconds",
+			Help:    "Duration in seconds from InferenceDeployment creation to first Ready state.",
 			Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1200, 1800},
 		},
 		[]string{labelNamespace, labelEngine, "topology"},
@@ -113,7 +114,7 @@ var (
 	// ReconcileErrors counts controller reconcile errors categorized by controller and reason.
 	ReconcileErrors = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
-			Name: "infersvc_reconcile_errors_total",
+			Name: "inference_reconcile_errors_total",
 			Help: "Total number of controller reconcile errors by controller and reason.",
 		},
 		[]string{"controller", "reason"},
@@ -122,7 +123,7 @@ var (
 	// HardwareFaultIsolations counts pods isolated or evicted due to host hardware faults.
 	HardwareFaultIsolations = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
-			Name: "infersvc_hardware_fault_isolations_total",
+			Name: "inference_hardware_fault_isolations_total",
 			Help: "Total number of serving pods isolated or evicted due to host hardware faults.",
 		},
 		[]string{labelNamespace, "action", "reason"},
@@ -131,7 +132,7 @@ var (
 	// PodDiagnosisEvents counts structured pod failure diagnoses detected by the controller.
 	PodDiagnosisEvents = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
-			Name: "infersvc_pod_diagnosis_total",
+			Name: "inference_pod_diagnosis_total",
 			Help: "Total number of workload pod failure diagnoses categorized by root cause.",
 		},
 		[]string{labelNamespace, "category"},
@@ -153,13 +154,13 @@ func init() {
 }
 
 // SetPerServiceMetricsEnabled controls whether high-cardinality per-service gauges
-// are emitted alongside low-cardinality aggregated infersvc_services_by_phase gauges.
+// are emitted alongside low-cardinality aggregated inference_services_by_phase gauges.
 func SetPerServiceMetricsEnabled(enabled bool) {
 	perServiceMetricsEnabled.Store(enabled)
 }
 
-// ObserveServiceStatus updates Prometheus gauges for an InferenceService.
-func ObserveServiceStatus(svc *v1.InferenceService) {
+// ObserveServiceStatus updates Prometheus gauges for an InferenceDeployment.
+func ObserveServiceStatus(svc *v1.InferenceDeployment) {
 	engine := string(svc.Spec.Engine.Type)
 	if engine == "" {
 		engine = string(v1.EngineVLLM)
@@ -185,7 +186,7 @@ func ObserveServiceStatus(svc *v1.InferenceService) {
 	ServiceDesiredReplicas.WithLabelValues(svc.Namespace, svc.Name).Set(float64(svc.Status.DesiredReplicas))
 }
 
-func updateAggregatedPhase(namespace, name, capacityPolicy, engine string, phase v1.ServicePhase) {
+func updateAggregatedPhase(namespace, name, capacityPolicy, engine string, phase v1.DeploymentPhase) {
 	sk := serviceMetricKey{namespace: namespace, name: name}
 	next := aggregatedPhaseKey{namespace: namespace, capacityPolicy: capacityPolicy, engine: engine, phase: phase}
 
@@ -213,7 +214,7 @@ func decrementAggregatedLocked(prev aggregatedPhaseKey) {
 	}
 }
 
-// DeleteServiceMetrics removes all Prometheus time series when an InferenceService
+// DeleteServiceMetrics removes all Prometheus time series when an InferenceDeployment
 // is deleted so long-running operators never leak cardinality.
 func DeleteServiceMetrics(namespace, name string) {
 	sk := serviceMetricKey{namespace: namespace, name: name}

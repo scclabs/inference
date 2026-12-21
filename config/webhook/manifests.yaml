@@ -10,19 +10,19 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /mutate-infer-scclabs-dev-v1alpha2-inferenceservice
+      path: /mutate-inference-scclabs-dev-v1alpha1-inferencedeployment
   failurePolicy: Ignore
-  name: minferenceservice.kb.io
+  name: minferencedeployment.kb.io
   rules:
   - apiGroups:
-    - infer.scclabs.dev
+    - inference.scclabs.dev
     apiVersions:
-    - v1alpha2
+    - v1alpha1
     operations:
     - CREATE
     - UPDATE
     resources:
-    - inferenceservices
+    - inferencedeployments
   sideEffects: None
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -36,19 +36,19 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha2-inferenceservice
+      path: /validate-inference-scclabs-dev-v1alpha1-inferencedeployment
   failurePolicy: Fail
-  name: vinferenceservice.kb.io
+  name: vinferencedeployment.kb.io
   rules:
   - apiGroups:
-    - infer.scclabs.dev
+    - inference.scclabs.dev
     apiVersions:
-    - v1alpha2
+    - v1alpha1
     operations:
     - CREATE
     - UPDATE
     resources:
-    - inferenceservices
+    - inferencedeployments
   sideEffects: None
 - admissionReviewVersions:
   - v1
@@ -56,17 +56,17 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-infer-scclabs-dev-v1alpha2-modelroute
+      path: /validate-inference-scclabs-dev-v1alpha1-inferenceroute
   failurePolicy: Fail
-  name: vmodelroute.kb.io
+  name: vinferenceroute.kb.io
   rules:
   - apiGroups:
-    - infer.scclabs.dev
+    - inference.scclabs.dev
     apiVersions:
-    - v1alpha2
+    - v1alpha1
     operations:
     - CREATE
     - UPDATE
     resources:
-    - modelroutes
+    - inferenceroutes
   sideEffects: None

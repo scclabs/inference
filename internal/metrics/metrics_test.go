@@ -22,29 +22,29 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 func TestAggregatedPhaseMetricsAndZeroLeakDeletion(t *testing.T) {
 	SetPerServiceMetricsEnabled(false)
 	defer SetPerServiceMetricsEnabled(true)
 
-	svc := &v1.InferenceService{
+	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "m-svc-1", Namespace: "ns-metrics"},
-		Spec: v1.InferenceServiceSpec{
+		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "img"},
 			Scheduling: v1.InferSchedulingSpec{
 				CapacityPolicy: v1.CapacityPolicyGuaranteed,
 			},
 		},
-		Status: v1.InferenceServiceStatus{Phase: v1.ServicePhaseStarting},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseStarting},
 	}
 	ObserveServiceStatus(svc)
 	if got := testutil.ToFloat64(ServicesByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Starting")); got != 1 {
 		t.Fatalf("Starting count = %v, want 1", got)
 	}
 
-	svc.Status.Phase = v1.ServicePhaseReady
+	svc.Status.Phase = v1.DeploymentPhaseReady
 	ObserveServiceStatus(svc)
 	if got := testutil.ToFloat64(ServicesByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Ready")); got != 1 {
 		t.Fatalf("Ready count = %v, want 1", got)

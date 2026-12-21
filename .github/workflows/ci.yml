@@ -126,13 +126,13 @@ jobs:
       - name: Lint and render the chart across deployment profiles
         run: |
           make helm-lint helm-template
-          helm template infersvc charts/infersvc --namespace infersvc-system \
+          helm template inference charts/inference --namespace inference-system \
             --set webhook.enabled=true \
             --set epp.defaultMode=Shared --set epp.shared.enabled=true \
             --set sharding.totalShards=4 --set sharding.useStatefulSet=true \
             --set integrations.modelhub.enabled=true --set integrations.workspace.enabled=true \
             --set metrics.secureServing=true --set pdb.enabled=true >/dev/null
-          helm template infersvc charts/infersvc --namespace infersvc-system \
+          helm template inference charts/inference --namespace inference-system \
             --set epp.defaultMode=Disabled \
             --set features.hardwareFaultHealing.enabled=false \
             --set integrations.keda.enabled=false \

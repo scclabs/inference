@@ -1,0 +1,51 @@
+# Custom engine container (e.g. TensorRT-LLM, VLA, or bespoke HTTP wrapper) with
+# Preemptible capacity policy, gang scheduling, NVMe compile cache emptyDir,
+# hardware fault healing, and TTL auto-stop.
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
+metadata:
+  name: custom-vla-serving
+  namespace: default
+spec:
+  engine:
+    type: custom
+    image: ghcr.io/example/vla-server:latest
+    command: ["python3", "-m", "vla_server"]
+    args: ["--port", "8080"]
+    workingDir: /app
+    servingPort: 8080
+    probes:
+      readiness:
+        path: /healthz
+      liveness:
+        path: /healthz
+  modelSource:
+    pvc:
+      claimName: training-checkpoints-pvc
+      subPath: vla-run-01
+      checkpointSubPath: step-1200
+  volumes:
+    - name: compile-cache
+      emptyDir: {}
+      mountPath: /tmp/inductor-cache
+  topology:
+    mode: SingleNode
+    replicas: 1
+    resourcesPerWorker:
+      gpus: 1
+      cpu: "8"
+      memory: 32Gi
+  scheduling:
+    capacityPolicy: Preemptible
+    gangScheduling:
+      enabled: true
+      provider: auto
+      minMember: 1
+  availability:
+    hardwareFaultHealing:
+      enabled: true
+      autoIsolate: true
+      autoEvict: true
+  lifecycle:
+    ttlSecondsAfterReady: 7200
+    idleStopSeconds: 1800

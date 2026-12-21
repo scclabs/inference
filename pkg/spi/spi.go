@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package spi defines the stable, minimal Go extension interfaces decoupling
-// infersvc controllers from external model registries, cluster compute flavors,
+// inference controllers from external model registries, cluster compute flavors,
 // and request activity probes.
 package spi
 
@@ -25,8 +25,8 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
@@ -39,9 +39,9 @@ const (
 	ReasonFlavorUnavailable = "FlavorUnavailable"
 )
 
-// ModelMountResult reports resolved weight storage and readiness for an InferenceService.
+// ModelMountResult reports resolved weight storage and readiness for an InferenceDeployment.
 type ModelMountResult struct {
-	Mount   inferpack.ModelMountSpec
+	Mount   compiler.ModelMountSpec
 	Ready   bool
 	Reason  string
 	Message string
@@ -60,7 +60,7 @@ type AuthorizeCrossNamespaceFunc func(
 // ModelSourceResolver resolves spec.modelRef into a mountable ModelMountSpec
 // (supporting PVC, OCI ImageVolume, remote storageUri, or external model registries).
 type ModelSourceResolver interface {
-	ResolveModel(ctx context.Context, svc *v1.InferenceService) (ModelMountResult, error)
+	ResolveModel(ctx context.Context, svc *v1.InferenceDeployment) (ModelMountResult, error)
 }
 
 // FlavorResolver reads a cluster-scoped compute flavor (such as ClusterInferenceFlavor,
@@ -70,11 +70,11 @@ type FlavorResolver interface {
 	ResolveFlavor(
 		ctx context.Context,
 		ref v1.TypedObjectRef,
-	) (shape inferpack.InstanceTypeShape, resourceVersion string, err error)
+	) (shape compiler.InstanceTypeShape, resourceVersion string, err error)
 }
 
-// ActivityProbe reports the latest observed traffic timestamp for an InferenceService,
+// ActivityProbe reports the latest observed traffic timestamp for an InferenceDeployment,
 // allowing spec.lifecycle.idleStopSeconds to stop genuinely idle services.
 type ActivityProbe interface {
-	LastActiveTime(ctx context.Context, svc *v1.InferenceService) (*time.Time, error)
+	LastActiveTime(ctx context.Context, svc *v1.InferenceDeployment) (*time.Time, error)
 }

@@ -6,34 +6,34 @@ cliVersion: 4.16.0
 domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: infersvc
-repo: github.com/scclabs/infersvc
+projectName: inference
+repo: github.com/scclabs/inference
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
   domain: scclabs.dev
-  group: infer
-  kind: InferenceService
-  path: github.com/scclabs/infersvc/api/v1alpha2
-  version: v1alpha2
+  group: inference
+  kind: InferenceDeployment
+  path: github.com/scclabs/inference/api/v1alpha1
+  version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
   domain: scclabs.dev
-  group: infer
-  kind: ModelRoute
-  path: github.com/scclabs/infersvc/api/v1alpha2
-  version: v1alpha2
+  group: inference
+  kind: InferenceRoute
+  path: github.com/scclabs/inference/api/v1alpha1
+  version: v1alpha1
 - api:
     crdVersion: v1
     namespaced: false
   controller: false
   domain: scclabs.dev
-  group: infer
+  group: inference
   kind: ClusterInferenceFlavor
-  path: github.com/scclabs/infersvc/api/v1alpha2
-  version: v1alpha2
+  path: github.com/scclabs/inference/api/v1alpha1
+  version: v1alpha1
 version: "3"

@@ -29,8 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
@@ -47,28 +47,28 @@ var InstanceTypeGVK = schema.GroupVersionKind{
 }
 
 // FlavorResolver reads cluster-scoped workspace.scclabs.dev/v1alpha1 InstanceTypes
-// in read-only fashion without mutating user InferenceService specs.
+// in read-only fashion without mutating user InferenceDeployment specs.
 type FlavorResolver struct {
 	Reader client.Reader
 }
 
 // ResolveFlavor implements spi.FlavorResolver.
-func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (inferpack.InstanceTypeShape, string, error) {
+func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (compiler.InstanceTypeShape, string, error) {
 	name := strings.TrimSpace(ref.Name)
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(InstanceTypeGVK)
 	err := r.Reader.Get(ctx, types.NamespacedName{Name: name}, obj)
 	if meta.IsNoMatchError(err) {
-		return inferpack.InstanceTypeShape{}, "", fmt.Errorf(
+		return compiler.InstanceTypeShape{}, "", fmt.Errorf(
 			"InstanceType API (%s/%s) is not installed; install the workspace operator or clear spec.instanceTypeRef for %s",
 			InstanceTypeGVK.Group, InstanceTypeGVK.Version, name)
 	}
 	if err != nil {
-		return inferpack.InstanceTypeShape{}, "", fmt.Errorf("read InstanceType %s: %w", name, err)
+		return compiler.InstanceTypeShape{}, "", fmt.Errorf("read InstanceType %s: %w", name, err)
 	}
-	shape, err := inferpack.ParseInstanceType(obj)
+	shape, err := compiler.ParseInstanceType(obj)
 	if err != nil {
-		return inferpack.InstanceTypeShape{}, "", err
+		return compiler.InstanceTypeShape{}, "", err
 	}
 	return shape, obj.GetResourceVersion(), nil
 }

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-dst="charts/infersvc/templates/crd.yaml"
+dst="charts/inference/templates/crd.yaml"
 mkdir -p "$(dirname "$dst")"
 
 {
   echo '{{- if .Values.crds.install }}'
   first=1
-  for src in config/crd/bases/infer.scclabs.dev_*.yaml; do
+  for src in config/crd/bases/inference.scclabs.dev_*.yaml; do
     crd_name="$(sed -n 's/^  name: //p' "$src" | head -n1)"
     ver="$(sed -n 's/^    controller-gen\.kubebuilder\.io\/version: //p' "$src" | head -n1)"
     ver="${ver:-v0.22.0}"
@@ -21,7 +21,7 @@ kind: CustomResourceDefinition
 metadata:
   name: ${crd_name}
   labels:
-    {{- include "infersvc.labels" . | nindent 4 }}
+    {{- include "inference.labels" . | nindent 4 }}
   annotations:
     controller-gen.kubebuilder.io/version: ${ver}
     {{- if .Values.crds.keep }}

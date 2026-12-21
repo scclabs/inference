@@ -28,9 +28,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
-	"github.com/scclabs/infersvc/internal/metrics"
-	"github.com/scclabs/infersvc/pkg/inferpack"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/metrics"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 var defaultUnhealthyNodeConditions = []string{
@@ -111,9 +111,9 @@ func matchesUnhealthyTaint(keyLower, valLower string, rules []string) bool {
 	return false
 }
 
-func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
+func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 	ctx context.Context,
-	svc *v1.InferenceService,
+	svc *v1.InferenceDeployment,
 	pods []corev1.Pod,
 ) (isolatedCount int32, nodePreempting bool, faultSummary string, err error) {
 	if r.DisableHardwareFaultHealing {
@@ -166,9 +166,9 @@ func (r *InferenceServiceReconciler) reconcileHardwareFaultHealing(
 // inspectHostNodesFast checks host node health in O(1) via NodeHealthIndex.
 // Returns (needsPodHealing, spotPreempting) so steady-state reconciles skip
 // listing Pods entirely when all host nodes are healthy.
-func (r *InferenceServiceReconciler) inspectHostNodesFast(
+func (r *InferenceDeploymentReconciler) inspectHostNodesFast(
 	ctx context.Context,
-	svc *v1.InferenceService,
+	svc *v1.InferenceDeployment,
 	hostNodes []string,
 ) (needsPodHealing bool, nodePreempting bool, err error) {
 	if r.DisableHardwareFaultHealing || len(hostNodes) == 0 {
@@ -201,7 +201,7 @@ func (r *InferenceServiceReconciler) inspectHostNodesFast(
 	return needsPodHealing, nodePreempting, nil
 }
 
-func hardwareHealingConfig(svc *v1.InferenceService) *v1.InferHardwareFaultHealingSpec {
+func hardwareHealingConfig(svc *v1.InferenceDeployment) *v1.InferHardwareFaultHealingSpec {
 	if svc.Spec.Availability == nil {
 		return nil
 	}
@@ -220,13 +220,13 @@ func resolveHealingOptions(cfg *v1.InferHardwareFaultHealingSpec) (autoIsolate, 
 }
 
 func isActiveWorkloadPod(pod *corev1.Pod) bool {
-	if !inferpack.IsWorkloadRole(pod.Labels[v1.LabelRole]) || pod.Spec.NodeName == "" {
+	if !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) || pod.Spec.NodeName == "" {
 		return false
 	}
 	return pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending
 }
 
-func (r *InferenceServiceReconciler) lookupNodeCached(
+func (r *InferenceDeploymentReconciler) lookupNodeCached(
 	ctx context.Context,
 	nodeName string,
 	cache map[string]*corev1.Node,
@@ -257,9 +257,9 @@ func (r *InferenceServiceReconciler) lookupNodeCached(
 	return &n, true, nil
 }
 
-func (r *InferenceServiceReconciler) healFaultyPod(
+func (r *InferenceDeploymentReconciler) healFaultyPod(
 	ctx context.Context,
-	svc *v1.InferenceService,
+	svc *v1.InferenceDeployment,
 	pod *corev1.Pod,
 	nodeName, faultReason string,
 	autoIsolate, autoEvict bool,
@@ -277,7 +277,7 @@ func (r *InferenceServiceReconciler) healFaultyPod(
 		}
 		pod.Labels = patched.Labels
 		log.Info("Isolated serving Pod on unhealthy node",
-			"inferenceservice", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
+			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
 		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", faultReason).Inc()
@@ -288,7 +288,7 @@ func (r *InferenceServiceReconciler) healFaultyPod(
 			return isolated, fmt.Errorf("evict faulty Pod %s: %w", pod.Name, err)
 		}
 		log.Info("Evicted serving Pod on unhealthy node",
-			"inferenceservice", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
+			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodEvictedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Evicted Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
 		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "evict", faultReason).Inc()

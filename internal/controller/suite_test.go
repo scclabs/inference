@@ -35,7 +35,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	v1 "github.com/scclabs/infersvc/api/v1alpha2"
+	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 var (
@@ -100,23 +100,23 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	Expect((&InferenceServiceReconciler{
+	Expect((&InferenceDeploymentReconciler{
 		Client:             mgr.GetClient(),
 		APIReader:          mgr.GetAPIReader(),
 		Scheme:             mgr.GetScheme(),
 		DefaultGatewayName: "test-gateway",
 	}).SetupWithManager(mgr)).To(Succeed())
 
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceService{}).
-		WithDefaulter(&InferenceServiceDefaulter{}).
-		WithValidator(&InferenceServiceValidator{}).
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
+		WithDefaulter(&InferenceDeploymentDefaulter{}).
+		WithValidator(&InferenceDeploymentValidator{}).
 		Complete()).To(Succeed())
 
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.ModelRoute{}).
-		WithValidator(&ModelRouteValidator{}).
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
+		WithValidator(&InferenceRouteValidator{}).
 		Complete()).To(Succeed())
 
-	Expect((&ModelRouteReconciler{
+	Expect((&InferenceRouteReconciler{
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
 		DefaultGatewayName: "test-gateway",
