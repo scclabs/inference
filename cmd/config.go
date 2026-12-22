@@ -116,6 +116,7 @@ type managerConfig struct {
 	SpotTolerationKey              string         `json:"spotTolerationKey"`
 	DefaultRDMAMode                string         `json:"defaultRDMAMode"`
 	DefaultStorageInitializerImage string         `json:"defaultStorageInitializerImage"`
+	PreStopHandlerMode             string         `json:"preStopHandlerMode"`
 	UnhealthyNodeTaints            string         `json:"unhealthyNodeTaints"`
 	AllowedEnginePrefixes          string         `json:"allowedEngineImagePrefixes"`
 	AllowedFetcherPrefixes         string         `json:"allowedFetcherImagePrefixes"`
@@ -158,6 +159,7 @@ func defaultManagerConfig() managerConfig {
 		PropagateAnnotationPrefixes: strings.Join(compiler.DefaultPropagateAnnotationPrefixes, ","),
 		SpotTolerationKey:           compiler.DefaultSpotTolerationKey,
 		DefaultRDMAMode:             v1.RDMAModeIB,
+		PreStopHandlerMode:          "sleep",
 		UnhealthyNodeTaints:         strings.Join(inferencemanager.DefaultUnhealthyNodeTaints(), ","),
 		AllowCustomPromAddr:         false,
 		AllowCustomMetricQueries:    false,
@@ -246,6 +248,8 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 	fs.StringVar(&cfg.DefaultStorageInitializerImage, "default-storage-initializer-image",
 		cfg.DefaultStorageInitializerImage,
 		"Default container image used for spec.modelSource.storageUri initialization when fetcherImage is omitted.")
+	fs.StringVar(&cfg.PreStopHandlerMode, "prestop-handler-mode", cfg.PreStopHandlerMode,
+		"PreStop handler rendering mode: sleep (Kubernetes native SleepAction) or exec (/bin/sh sleep for legacy webhooks).")
 	fs.StringVar(&cfg.UnhealthyNodeTaints, "unhealthy-node-taints", cfg.UnhealthyNodeTaints,
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
 	fs.StringVar(&cfg.AllowedEnginePrefixes, "allowed-engine-image-prefixes", cfg.AllowedEnginePrefixes,
@@ -315,6 +319,11 @@ func validateManagerConfig(cfg managerConfig, podName string) (int, error) {
 	case "", v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
 	default:
 		return 0, fmt.Errorf("invalid --default-rdma-mode %q: must be IB, Multus, or HostNetwork", cfg.DefaultRDMAMode)
+	}
+	switch cfg.PreStopHandlerMode {
+	case "", "sleep", "exec":
+	default:
+		return 0, fmt.Errorf("invalid --prestop-handler-mode %q: must be sleep or exec", cfg.PreStopHandlerMode)
 	}
 	if cfg.TotalShards < 1 {
 		return 0, fmt.Errorf("invalid --total-shards %d: must be >= 1", cfg.TotalShards)

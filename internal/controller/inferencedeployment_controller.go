@@ -109,6 +109,7 @@ type InferenceDeploymentReconciler struct {
 	SpotTolerationKey              string
 	DefaultRDMAMode                string
 	DefaultStorageInitializerImage string
+	UseExecPreStop                 bool
 	UnhealthyNodeTaints            []string
 	DetectedGangProvider           string
 
@@ -426,6 +427,7 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultStorageInitializerImage: r.DefaultStorageInitializerImage,
 		ExtraFlavorLabelKey:            flavorRes.extraFlavorLabelKey,
 		EngineProfiles:                 r.EngineProfiles,
+		UseExecPreStop:                 r.UseExecPreStop,
 	}
 
 	plan, err := compiler.Compile(svc, compiler.CompileInput{

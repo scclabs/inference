@@ -4,7 +4,7 @@
 
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
-| Kubernetes | 1.30+（默认启用 `preStopSleepSeconds=15` 原生 `Lifecycle.Sleep`；在 1.28–1.29 上需显式设 `preStopSleepSeconds: 0`；`modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume` / 1.33+） | — |
+| Kubernetes | 1.28+（1.30+ 默认原生 `Lifecycle.Sleep`；在 1.28–1.29 或含旧版 Pod Mutating Webhook 的集群可设 `features.preStopMode=exec`；`modelSource.ociImage` 需 kubelet 支持 `ImageVolume` / 1.33+） | — |
 | Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `InferenceRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
 | Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceDeployment` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
@@ -71,6 +71,7 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 | `sharding.totalShards` / `useStatefulSet` / `enableShardLabelFilter` | `--shard-id=-1` / `--total-shards` / `--enable-shard-label-filter` | `1` / `true` / `false` | 大于 1 时自动部署 `StatefulSet` 按 `POD_NAME` 序号全链路分片，Leader Election ID 自动隔离为 `inference.scclabs.dev-shard-<id>` |
 | `watchNamespaces` | `--watch-namespaces` | `[]` | 非空时创建每命名空间 `Role` + `RoleBinding`，`ClusterRole` 仅保留集群级只读权限 |
 | `integrations.{gang,lws,gateway,keda}.enabled` | `--enable-{gang,lws,gateway,keda}-integration` | `true` | 同时控制 Helm RBAC 与 Manager 运行时集成开关 |
+| `features.preStopMode` | `--prestop-handler-mode` | `sleep` | `sleep`（原生 `Lifecycle.Sleep`，支持 Distroless）或 `exec`（`/bin/sh -c "sleep N"`，兼容 K8s 1.28–1.29 或会裁剪 `SleepAction` 的旧版 Pod Webhook 如 HAMi） |
 | `features.hardwareFaultHealing.enabled` | `--enable-hardware-fault-healing` | `true` | 控制 Node 健康 Watch 与 Pod 摘流/驱逐权限 |
 | `features.activityProbe.prometheusEnabled` | `--enable-prometheus-activity-probe` | `false` | 启动后台批量聚合 `PrometheusActivityProbe` 驱动 `idleStopSeconds`（默认仅读心跳注解） |
 | `defaultRDMAMode` / `defaultStorageInitializerImage` | `--default-rdma-mode` / `--default-storage-initializer-image` | `IB` / `""` | 默认安全 RDMA 模式；使用 `storageUri` 时需在 CR 中指定 `fetcherImage` 或配置此默认镜像 |

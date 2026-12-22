@@ -77,6 +77,9 @@ integrations:
 
 # Optional runtime feature flags controlling both runtime watches and minimal RBAC.
 features:
+  # PreStop lifecycle handler mode: "sleep" (Kubernetes native SleepAction, recommended on K8s 1.30+)
+  # or "exec" (/bin/sh -c "sleep N", compatibility mode for K8s 1.28-1.29 or legacy Pod mutating webhooks).
+  preStopMode: "sleep"
   hardwareFaultHealing:
     enabled: true
     unhealthyNodeTaints:

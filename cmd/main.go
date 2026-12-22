@@ -174,6 +174,7 @@ func main() {
 		SpotTolerationKey:              cfg.SpotTolerationKey,
 		DefaultRDMAMode:                cfg.DefaultRDMAMode,
 		DefaultStorageInitializerImage: cfg.DefaultStorageInitializerImage,
+		UseExecPreStop:                 cfg.PreStopHandlerMode == "exec",
 		UnhealthyNodeTaints:            splitCSV(cfg.UnhealthyNodeTaints),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register controllers")

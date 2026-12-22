@@ -105,6 +105,11 @@ func TestValidateManagerConfig(t *testing.T) {
 			wantErr: "default-rdma-mode",
 		},
 		{
+			name:    "invalid prestop-handler-mode",
+			mutate:  func(c *managerConfig) { c.PreStopHandlerMode = "invalid" },
+			wantErr: "prestop-handler-mode",
+		},
+		{
 			name:    "total-shards zero",
 			mutate:  func(c *managerConfig) { c.TotalShards = 0 },
 			wantErr: "total-shards",

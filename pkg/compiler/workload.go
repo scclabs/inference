@@ -142,7 +142,7 @@ func renderPDRouterDeployment(
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 		},
 	}
-	if lifecycle := buildGracefulShutdownLifecycle(svc); lifecycle != nil {
+	if lifecycle := buildGracefulShutdownLifecycle(svc, opts); lifecycle != nil {
 		container.Lifecycle = lifecycle
 	}
 

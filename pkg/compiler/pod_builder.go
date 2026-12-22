@@ -120,6 +120,10 @@ type RenderOptions struct {
 	// EngineProfiles optionally overrides the built-in EngineProfileRegistry so custom
 	// inference engines (e.g. trtllm, llamacpp, mindie) can be rendered declaratively.
 	EngineProfiles *EngineProfileRegistry
+	// UseExecPreStop falls back from Kubernetes native LifecycleHandler.Sleep to
+	// /bin/sh -c "sleep <N>" for K8s 1.28-1.29 clusters or clusters with legacy Pod
+	// mutating webhooks (e.g. older HAMi builds) that strip SleepAction from Pods.
+	UseExecPreStop bool
 }
 
 // ResolvedAccelerator holds normalized vendor-neutral accelerator requirements.
@@ -542,7 +546,7 @@ func buildWorkerPodTemplate(
 	if len(svc.Spec.Engine.Command) > 0 && (mn == "" || !hasProfile || profile.BuildMultiNodeSpec == nil) {
 		engineContainer.Command = slices.Clone(svc.Spec.Engine.Command)
 	}
-	if lifecycle := buildGracefulShutdownLifecycle(svc); lifecycle != nil {
+	if lifecycle := buildGracefulShutdownLifecycle(svc, opts); lifecycle != nil {
 		engineContainer.Lifecycle = lifecycle
 	}
 	if err := applyMultiNodeCommand(svc, rp, mn, mountPath, opts.EngineProfiles, &engineContainer); err != nil {
@@ -1161,15 +1165,26 @@ func resolveTerminationGracePeriod(svc *v1.InferenceDeployment) *int64 {
 	return &v
 }
 
-// buildGracefulShutdownLifecycle uses Kubernetes native SleepAction so Distroless
+// buildGracefulShutdownLifecycle uses Kubernetes native SleepAction by default so Distroless
 // and shell-less engine/router containers drain gracefully without requiring /bin/sh.
-func buildGracefulShutdownLifecycle(svc *v1.InferenceDeployment) *corev1.Lifecycle {
+// When opts.UseExecPreStop is enabled (for K8s 1.28-1.29 or legacy Pod mutating webhooks
+// that strip SleepAction), it renders an Exec sleep handler instead.
+func buildGracefulShutdownLifecycle(svc *v1.InferenceDeployment, opts RenderOptions) *corev1.Lifecycle {
 	sleepSec := DefaultPreStopSleepSeconds
 	if svc.Spec.Availability != nil && svc.Spec.Availability.PreStopSleepSeconds != nil {
 		sleepSec = *svc.Spec.Availability.PreStopSleepSeconds
 	}
 	if sleepSec <= 0 {
 		return nil
+	}
+	if opts.UseExecPreStop {
+		return &corev1.Lifecycle{
+			PreStop: &corev1.LifecycleHandler{
+				Exec: &corev1.ExecAction{
+					Command: []string{defaultShellBin, "-c", fmt.Sprintf("sleep %d", sleepSec)},
+				},
+			},
+		}
 	}
 	return &corev1.Lifecycle{
 		PreStop: &corev1.LifecycleHandler{

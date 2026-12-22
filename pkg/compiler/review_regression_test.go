@@ -393,4 +393,12 @@ func TestReviewP1_DisaggregatedLWSServicesKEDACronAndHTTPRouteChunking(t *testin
 	if eval := EvaluateLifecycle(lcSvc, now); eval.ShouldStop {
 		t.Fatalf("huge TTL overflowed and prematurely stopped deployment: %+v", eval)
 	}
+
+	// 6. UseExecPreStop renders Exec sleep handler for K8s 1.28-1.29 / legacy Pod webhooks (e.g. HAMi).
+	execLC := buildGracefulShutdownLifecycle(baseService(), RenderOptions{UseExecPreStop: true})
+	if execLC == nil || execLC.PreStop == nil || execLC.PreStop.Exec == nil ||
+		strings.Join(execLC.PreStop.Exec.Command, " ") != "/bin/sh -c sleep 15" ||
+		execLC.PreStop.Sleep != nil {
+		t.Fatalf("UseExecPreStop rendered unexpected lifecycle: %+v", execLC)
+	}
 }
