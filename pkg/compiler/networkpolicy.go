@@ -101,10 +101,34 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 		})
 	}
 
-	ingressRules := []networkingv1.NetworkPolicyIngressRule{{
-		From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
-		Ports: internalPorts,
-	}}
+	// Rule 0: Intra-deployment peers (same InferenceDeployment) are permitted on serving,
+	// distributed (Ray 6379 / SGLang 20000), and extraPorts — never exposing Ray/SGLang or
+	// extraPorts to unrelated pods in the same namespace.
+	intraPeer := networkingv1.NetworkPolicyPeer{
+		PodSelector: &metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				v1.LabelDeployment: svc.Name,
+			},
+		},
+	}
+	ingressRules := []networkingv1.NetworkPolicyIngressRule{
+		{
+			From:  []networkingv1.NetworkPolicyPeer{intraPeer},
+			Ports: internalPorts,
+		},
+		// Rule 1: Same-namespace clients (e.g., local EPP, callers) may only reach servingPort.
+		{
+			From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &servingPort}},
+		},
+	}
+	// MultiNode / Disaggregated sibling pods require ephemeral intra-deployment TCP ports
+	// (Ray object-manager/workers, c10d MASTER_PORT 29500, NCCL/ZMQ, NIXL/Mooncake KV transfer).
+	if hasMultiNode || svc.Spec.Topology.Mode == v1.TopologyDisaggregated {
+		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+			From: []networkingv1.NetworkPolicyPeer{intraPeer},
+		})
+	}
 
 	allowedNS := collectAllowedIngressNamespaces(svc, cfg)
 	if len(allowedNS) > 0 {

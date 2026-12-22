@@ -131,10 +131,9 @@ spec:
                     - IB
                     type: string
                   resourceName:
-                    default: rdma/hca
                     description: |-
-                      ResourceName selects the extended network device resource (default "rdma/hca",
-                      or e.g. "vpc.amazonaws.com/efa").
+                      ResourceName selects the extended network device resource (defaults to "rdma/hca"
+                      when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
                     type: string
                 type: object
               nodeSelector:

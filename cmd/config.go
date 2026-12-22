@@ -17,9 +17,11 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,57 +32,102 @@ import (
 	inferencemanager "github.com/scclabs/inference/pkg/manager"
 )
 
+// configDuration decodes both Go duration strings (e.g. "5m") and integer nanoseconds
+// in YAML/JSON config files while also implementing flag.Value for CLI flags.
+type configDuration time.Duration
+
+func (d *configDuration) UnmarshalJSON(b []byte) error {
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	if b[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(b, &raw); err != nil {
+			return err
+		}
+		parsed, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", raw, err)
+		}
+		*d = configDuration(parsed)
+		return nil
+	}
+	var ns int64
+	if err := json.Unmarshal(b, &ns); err != nil {
+		return fmt.Errorf("duration must be a Go duration string or nanosecond integer: %w", err)
+	}
+	*d = configDuration(ns)
+	return nil
+}
+
+func (d *configDuration) String() string {
+	return time.Duration(*d).String()
+}
+
+func (d *configDuration) Set(s string) error {
+	parsed, err := time.ParseDuration(strings.TrimSpace(s))
+	if err != nil {
+		return err
+	}
+	*d = configDuration(parsed)
+	return nil
+}
+
+func (d configDuration) Duration() time.Duration {
+	return time.Duration(d)
+}
+
 type managerConfig struct {
-	MetricsAddr                    string        `json:"metricsBindAddress"`
-	SecureMetrics                  bool          `json:"metricsSecure"`
-	EnablePerDeploymentMetrics     bool          `json:"enablePerDeploymentMetrics"`
-	ProbeAddr                      string        `json:"healthProbeBindAddress"`
-	EnableLeaderElection           bool          `json:"leaderElect"`
-	LeaderElectionNamespace        string        `json:"leaderElectionNamespace"`
-	EnableHTTP2                    bool          `json:"enableHTTP2"`
-	EnableWebhooks                 bool          `json:"enableWebhooks"`
-	WebhookHost                    string        `json:"webhookHost"`
-	WebhookPort                    int           `json:"webhookPort"`
-	WebhookCertDir                 string        `json:"webhookCertDir"`
-	KubeAPIQPS                     float64       `json:"kubeAPIQPS"`
-	KubeAPIBurst                   int           `json:"kubeAPIBurst"`
-	MaxConcurrentReconciles        int           `json:"maxConcurrentReconciles"`
-	PrometheusAddress              string        `json:"prometheusAddress"`
-	DefaultEPPMode                 string        `json:"defaultEPPMode"`
-	DefaultGatewayName             string        `json:"defaultGatewayName"`
-	DefaultGatewayNamespace        string        `json:"defaultGatewayNamespace"`
-	DefaultGatewaySectionName      string        `json:"defaultGatewaySectionName"`
-	DefaultModelHeader             string        `json:"defaultModelHeader"`
-	ShardID                        int           `json:"shardID"`
-	TotalShards                    int           `json:"totalShards"`
-	EnableShardLabelFilter         bool          `json:"enableShardLabelFilter"`
-	WatchNamespaces                string        `json:"watchNamespaces"`
-	EnableGangIntegration          bool          `json:"enableGangIntegration"`
-	EnableLWSIntegration           bool          `json:"enableLWSIntegration"`
-	EnableGatewayIntegration       bool          `json:"enableGatewayIntegration"`
-	EnableKEDAIntegration          bool          `json:"enableKEDAIntegration"`
-	EnableHardwareFaultHealing     bool          `json:"enableHardwareFaultHealing"`
-	EnablePrometheusActivityProbe  bool          `json:"enablePrometheusActivityProbe"`
-	ActivityProbePromQL            string        `json:"activityProbePromQL"`
-	ActivityProbeWindow            time.Duration `json:"activityProbeWindow"`
-	PropagateLabelPrefixes         string        `json:"propagateLabelPrefixes"`
-	PropagateAnnotationPrefixes    string        `json:"propagateAnnotationPrefixes"`
-	TenantLabelKey                 string        `json:"tenantLabelKey"`
-	SpotTolerationKey              string        `json:"spotTolerationKey"`
-	DefaultRDMAMode                string        `json:"defaultRDMAMode"`
-	DefaultStorageInitializerImage string        `json:"defaultStorageInitializerImage"`
-	UnhealthyNodeTaints            string        `json:"unhealthyNodeTaints"`
-	AllowedEnginePrefixes          string        `json:"allowedEngineImagePrefixes"`
-	AllowedFetcherPrefixes         string        `json:"allowedFetcherImagePrefixes"`
-	AllowedEPPPrefixes             string        `json:"allowedEPPImagePrefixes"`
-	AllowedSidecarPrefixes         string        `json:"allowedSidecarImagePrefixes"`
-	AllowedPromHosts               string        `json:"allowedPrometheusHosts"`
-	AllowedCSIDrivers              string        `json:"allowedCSIDrivers"`
-	EnforceCSIDriverAllowlist      bool          `json:"enforceCSIDriverAllowlist"`
-	AllowCustomPromAddr            bool          `json:"allowCustomPrometheusAddress"`
-	AllowCustomMetricQueries       bool          `json:"allowCustomMetricQueries"`
-	AllowTenantHostNetwork         bool          `json:"allowTenantHostNetwork"`
-	RequireSecretMountLabel        bool          `json:"requireSecretMountLabel"`
+	MetricsAddr                    string         `json:"metricsBindAddress"`
+	SecureMetrics                  bool           `json:"metricsSecure"`
+	EnablePerDeploymentMetrics     bool           `json:"enablePerDeploymentMetrics"`
+	ProbeAddr                      string         `json:"healthProbeBindAddress"`
+	EnableLeaderElection           bool           `json:"leaderElect"`
+	LeaderElectionNamespace        string         `json:"leaderElectionNamespace"`
+	EnableHTTP2                    bool           `json:"enableHTTP2"`
+	EnableWebhooks                 bool           `json:"enableWebhooks"`
+	WebhookHost                    string         `json:"webhookHost"`
+	WebhookPort                    int            `json:"webhookPort"`
+	WebhookCertDir                 string         `json:"webhookCertDir"`
+	KubeAPIQPS                     float64        `json:"kubeAPIQPS"`
+	KubeAPIBurst                   int            `json:"kubeAPIBurst"`
+	MaxConcurrentReconciles        int            `json:"maxConcurrentReconciles"`
+	PrometheusAddress              string         `json:"prometheusAddress"`
+	DefaultEPPMode                 string         `json:"defaultEPPMode"`
+	DefaultGatewayName             string         `json:"defaultGatewayName"`
+	DefaultGatewayNamespace        string         `json:"defaultGatewayNamespace"`
+	DefaultGatewaySectionName      string         `json:"defaultGatewaySectionName"`
+	DefaultModelHeader             string         `json:"defaultModelHeader"`
+	ShardID                        int            `json:"shardID"`
+	TotalShards                    int            `json:"totalShards"`
+	EnableShardLabelFilter         bool           `json:"enableShardLabelFilter"`
+	WatchNamespaces                string         `json:"watchNamespaces"`
+	EnableGangIntegration          bool           `json:"enableGangIntegration"`
+	EnableLWSIntegration           bool           `json:"enableLWSIntegration"`
+	EnableGatewayIntegration       bool           `json:"enableGatewayIntegration"`
+	EnableKEDAIntegration          bool           `json:"enableKEDAIntegration"`
+	EnableHardwareFaultHealing     bool           `json:"enableHardwareFaultHealing"`
+	EnablePrometheusActivityProbe  bool           `json:"enablePrometheusActivityProbe"`
+	ActivityProbePromQL            string         `json:"activityProbePromQL"`
+	ActivityProbeWindow            configDuration `json:"activityProbeWindow"`
+	PropagateLabelPrefixes         string         `json:"propagateLabelPrefixes"`
+	PropagateAnnotationPrefixes    string         `json:"propagateAnnotationPrefixes"`
+	TenantLabelKey                 string         `json:"tenantLabelKey"`
+	SpotTolerationKey              string         `json:"spotTolerationKey"`
+	DefaultRDMAMode                string         `json:"defaultRDMAMode"`
+	DefaultStorageInitializerImage string         `json:"defaultStorageInitializerImage"`
+	UnhealthyNodeTaints            string         `json:"unhealthyNodeTaints"`
+	AllowedEnginePrefixes          string         `json:"allowedEngineImagePrefixes"`
+	AllowedFetcherPrefixes         string         `json:"allowedFetcherImagePrefixes"`
+	AllowedEPPPrefixes             string         `json:"allowedEPPImagePrefixes"`
+	AllowedSidecarPrefixes         string         `json:"allowedSidecarImagePrefixes"`
+	AllowedPromHosts               string         `json:"allowedPrometheusHosts"`
+	AllowedCSIDrivers              string         `json:"allowedCSIDrivers"`
+	EnforceCSIDriverAllowlist      bool           `json:"enforceCSIDriverAllowlist"`
+	AllowCustomPromAddr            bool           `json:"allowCustomPrometheusAddress"`
+	AllowCustomMetricQueries       bool           `json:"allowCustomMetricQueries"`
+	AllowTenantHostNetwork         bool           `json:"allowTenantHostNetwork"`
+	RequireSecretMountLabel        bool           `json:"requireSecretMountLabel"`
 }
 
 func defaultManagerConfig() managerConfig {
@@ -106,7 +153,7 @@ func defaultManagerConfig() managerConfig {
 		EnableGatewayIntegration:    true,
 		EnableKEDAIntegration:       true,
 		EnableHardwareFaultHealing:  true,
-		ActivityProbeWindow:         5 * time.Minute,
+		ActivityProbeWindow:         configDuration(5 * time.Minute),
 		PropagateLabelPrefixes:      strings.Join(compiler.DefaultPropagateLabelPrefixes, ","),
 		PropagateAnnotationPrefixes: strings.Join(compiler.DefaultPropagateAnnotationPrefixes, ","),
 		SpotTolerationKey:           compiler.DefaultSpotTolerationKey,
@@ -184,7 +231,7 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Query Prometheus in background batches to detect active traffic for spec.lifecycle.idleStopSeconds.")
 	fs.StringVar(&cfg.ActivityProbePromQL, "activity-probe-promql", cfg.ActivityProbePromQL,
 		"Optional batch PromQL template ({{window}}) returning active namespace/service series.")
-	fs.DurationVar(&cfg.ActivityProbeWindow, "activity-probe-window", cfg.ActivityProbeWindow,
+	fs.Var(&cfg.ActivityProbeWindow, "activity-probe-window",
 		"Lookback window used by PrometheusActivityProbe.")
 	fs.StringVar(&cfg.PropagateLabelPrefixes, "propagate-label-prefixes", cfg.PropagateLabelPrefixes,
 		"Comma-separated label prefixes propagated from InferenceDeployment metadata to workload Pods.")
@@ -225,7 +272,7 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Require Secrets mounted by InferenceDeployment to carry inference.scclabs.dev/allow-mount=true.")
 }
 
-func loadConfigFileWithFlagOverrides(path string, fs *flag.FlagSet, cliArgs []string) (managerConfig, error) {
+func loadConfigFileWithFlagOverrides(path string, fs *flag.FlagSet) (managerConfig, error) {
 	cfg := defaultManagerConfig()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -235,18 +282,82 @@ func loadConfigFileWithFlagOverrides(path string, fs *flag.FlagSet, cliArgs []st
 		return cfg, fmt.Errorf("parse config file %q: %w", path, err)
 	}
 
-	// Re-parse CLI flags onto file-loaded config so explicit flags always override file settings.
+	// Apply only explicitly set CLI flags onto the file-loaded config without re-invoking
+	// non-config flags (such as --zap-*) that were already parsed on fs.
 	var unusedPath string
 	overrideFS := flag.NewFlagSet("override", flag.ContinueOnError)
 	bindFlags(overrideFS, &cfg, &unusedPath)
-	// Preserve any non-config flags (such as --zap-*) registered on the original FlagSet.
-	fs.VisitAll(func(f *flag.Flag) {
+	var setErr error
+	fs.Visit(func(f *flag.Flag) {
+		if setErr != nil || f.Name == "config" {
+			return
+		}
 		if overrideFS.Lookup(f.Name) == nil {
-			overrideFS.Var(f.Value, f.Name, f.Usage)
+			return
+		}
+		if err := overrideFS.Set(f.Name, f.Value.String()); err != nil {
+			setErr = fmt.Errorf("apply CLI override --%s=%q: %w", f.Name, f.Value.String(), err)
 		}
 	})
-	if err := overrideFS.Parse(cliArgs); err != nil {
-		return cfg, err
+	if setErr != nil {
+		return cfg, setErr
 	}
 	return cfg, nil
+}
+
+func validateManagerConfig(cfg managerConfig, podName string) (int, error) {
+	switch v1.EPPMode(cfg.DefaultEPPMode) {
+	case "", v1.EPPModeDedicated, v1.EPPModeDisabled:
+	default:
+		return 0, fmt.Errorf("invalid --default-epp-mode %q: must be Dedicated or Disabled", cfg.DefaultEPPMode)
+	}
+	switch cfg.DefaultRDMAMode {
+	case "", v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
+	default:
+		return 0, fmt.Errorf("invalid --default-rdma-mode %q: must be IB, Multus, or HostNetwork", cfg.DefaultRDMAMode)
+	}
+	if cfg.TotalShards < 1 {
+		return 0, fmt.Errorf("invalid --total-shards %d: must be >= 1", cfg.TotalShards)
+	}
+	if cfg.KubeAPIQPS <= 0 {
+		return 0, fmt.Errorf("invalid --kube-api-qps %v: must be > 0", cfg.KubeAPIQPS)
+	}
+	if cfg.KubeAPIBurst <= 0 {
+		return 0, fmt.Errorf("invalid --kube-api-burst %d: must be > 0", cfg.KubeAPIBurst)
+	}
+	if cfg.MaxConcurrentReconciles < 1 {
+		return 0, fmt.Errorf("invalid --max-concurrent-reconciles %d: must be >= 1", cfg.MaxConcurrentReconciles)
+	}
+	if cfg.EnableWebhooks && (cfg.WebhookPort < 1 || cfg.WebhookPort > 65535) {
+		return 0, fmt.Errorf("invalid --webhook-port %d: must be between 1 and 65535", cfg.WebhookPort)
+	}
+	if cfg.ActivityProbeWindow.Duration() < 0 {
+		return 0, fmt.Errorf("invalid --activity-probe-window %s: must be >= 0", cfg.ActivityProbeWindow.Duration())
+	}
+
+	resolvedShardID := 0
+	if cfg.TotalShards > 1 {
+		if cfg.ShardID < 0 {
+			idx := strings.LastIndex(podName, "-")
+			if idx < 0 || idx == len(podName)-1 {
+				return 0, fmt.Errorf(
+					"--shard-id=-1 with --total-shards=%d requires StatefulSet POD_NAME ending with -<ordinal>, got %q",
+					cfg.TotalShards, podName,
+				)
+			}
+			ord, err := strconv.Atoi(podName[idx+1:])
+			if err != nil || ord < 0 {
+				return 0, fmt.Errorf("--shard-id=-1 failed to parse ordinal from POD_NAME %q", podName)
+			}
+			resolvedShardID = ord
+		} else {
+			resolvedShardID = cfg.ShardID
+		}
+		if resolvedShardID < 0 || resolvedShardID >= cfg.TotalShards {
+			return 0, fmt.Errorf("resolved shardID %d is out of range [0, %d)", resolvedShardID, cfg.TotalShards)
+		}
+	} else if cfg.ShardID > 0 {
+		return 0, fmt.Errorf("invalid --shard-id %d for --total-shards=1: must be 0 or -1", cfg.ShardID)
+	}
+	return resolvedShardID, nil
 }

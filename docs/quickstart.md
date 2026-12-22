@@ -55,7 +55,7 @@ spec:
 
 ```bash
 kubectl apply -f qwen3-8b.yaml
-kubectl get cif,ideploy qwen3-8b -w
+kubectl get cif gpu-l20-1x && kubectl get ideploy qwen3-8b -w
 ```
 
 ## 3. 调用模型与多池灰度发布

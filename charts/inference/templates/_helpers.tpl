@@ -39,6 +39,22 @@ control-plane: controller-manager
 {{- end }}
 {{- end }}
 
+{{- define "inference.webhookServiceName" -}}
+{{- printf "%s-webhook-service" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.headlessServiceName" -}}
+{{- printf "%s-headless" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.dedicatedEPPEnabled" -}}
+{{- if and (eq .Values.epp.defaultMode "Dedicated") (eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true") }}true{{- else }}false{{- end }}
+{{- end }}
+
 {{/* Safely read .Values.integrations.<name>.enabled with an explicit default ("true" or "false"). */}}
 {{- define "inference.integrationEnabled" -}}
 {{- $integrations := .root.Values.integrations | default dict -}}
@@ -66,7 +82,7 @@ control-plane: controller-manager
   resources: ["deployments"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 - apiGroups: [""]
-  resources: ["services"{{ if eq .Values.epp.defaultMode "Dedicated" }}, "serviceaccounts"{{ end }}]
+  resources: ["services"{{ if eq (include "inference.dedicatedEPPEnabled" .) "true" }}, "serviceaccounts"{{ end }}]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 - apiGroups: [""]
   resources: ["events"]
@@ -80,7 +96,7 @@ control-plane: controller-manager
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-{{- if eq .Values.epp.defaultMode "Dedicated" }}
+{{- if eq (include "inference.dedicatedEPPEnabled" .) "true" }}
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]

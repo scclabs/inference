@@ -91,8 +91,8 @@ func (p *PrometheusActivityProbe) Start(ctx context.Context) error {
 	runOnce := func() {
 		if err := p.SyncOnce(ctx); err != nil {
 			metrics.ActivityProbeErrors.Inc()
-			log.Info("Prometheus activity batch sync failed", "error", err.Error(), "nextRetry", backoff.String())
 			backoff = min(backoff*2, maxPromBackoffInterval)
+			log.Info("Prometheus activity batch sync failed", "error", err.Error(), "nextRetry", backoff.String())
 			return
 		}
 		backoff = interval
@@ -142,7 +142,10 @@ func (p *PrometheusActivityProbe) SyncOnce(ctx context.Context) error {
 
 	next := make(map[types.NamespacedName]time.Time)
 	if prev := p.snapshot.Load(); prev != nil {
-		cutoff := now.Add(-window)
+		// Retain last observed activity beyond Window (at least 2h) so deployments with
+		// idleStopSeconds > Window do not lose recent traffic timestamps between reconciles.
+		retention := max(window, 2*time.Hour)
+		cutoff := now.Add(-retention)
 		for k, ts := range *prev {
 			if ts.After(cutoff) {
 				next[k] = ts
@@ -219,14 +222,22 @@ func (p *PrometheusActivityProbe) httpClient() *http.Client {
 					return nil, err
 				}
 				for _, ipAddr := range ips {
-					if compiler.IsForbiddenSSRFIP(ipAddr.IP) {
+					if compiler.IsForbiddenMetadataOrLoopbackIP(ipAddr.IP) {
 						return nil, fmt.Errorf("resolved IP %s for host %q is forbidden by SSRF policy", ipAddr.IP, host)
 					}
 				}
 				if len(ips) == 0 {
 					return nil, fmt.Errorf("no IP addresses resolved for host %q", host)
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+				var lastErr error
+				for _, ipAddr := range ips {
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+					if dialErr == nil {
+						return conn, nil
+					}
+					lastErr = dialErr
+				}
+				return nil, lastErr
 			},
 		}
 		p.sharedHTTP = &http.Client{

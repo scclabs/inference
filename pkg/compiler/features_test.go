@@ -219,14 +219,20 @@ func TestF9NetworkPolicy(t *testing.T) {
 	if np == nil || np.Name != svc.Name+"-netpol" {
 		t.Fatalf("unexpected NetworkPolicy: %+v", np)
 	}
-	if len(np.Spec.Ingress) != 2 {
-		t.Fatalf("ingress rules = %d, want 2", len(np.Spec.Ingress))
+	if len(np.Spec.Ingress) != 4 {
+		t.Fatalf("ingress rules = %d, want 4 (intra-deploy ports, same-ns serving, intra-deploy dist, allowed-ns)", len(np.Spec.Ingress))
+	}
+	if np.Spec.Ingress[0].From[0].PodSelector.MatchLabels[v1.LabelDeployment] != svc.Name {
+		t.Errorf("rule 0 must scope Ray/SGLang ports to intra-deployment pods, got %+v", np.Spec.Ingress[0].From)
 	}
 	if len(np.Spec.Ingress[0].Ports) < 3 {
 		t.Errorf("expected serving + ray + sglang ports for MultiNode, got %+v", np.Spec.Ingress[0].Ports)
 	}
-	if len(np.Spec.Ingress[1].From) != 2 {
-		t.Errorf("expected 2 external namespace peers, got %+v", np.Spec.Ingress[1].From)
+	if len(np.Spec.Ingress[1].Ports) != 1 || np.Spec.Ingress[1].Ports[0].Port.IntVal != 8000 {
+		t.Errorf("same-namespace rule must expose only servingPort 8000, got %+v", np.Spec.Ingress[1].Ports)
+	}
+	if len(np.Spec.Ingress[3].From) != 2 {
+		t.Errorf("expected 2 external namespace peers, got %+v", np.Spec.Ingress[3].From)
 	}
 }
 

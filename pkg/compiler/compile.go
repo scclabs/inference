@@ -18,6 +18,7 @@ package compiler
 
 import (
 	"encoding/hex"
+	"fmt"
 	"hash/fnv"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -129,6 +130,9 @@ var (
 // Compile deterministically renders all Kubernetes objects desired for svc
 // without performing any I/O or mutating svc.
 func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error) {
+	if svc == nil {
+		return nil, fmt.Errorf("InferenceDeployment must not be nil")
+	}
 	rolePlans := in.PrecomputedRolePlans
 	if len(rolePlans) == 0 {
 		rolePlans = BuildRolePlansWithFlavors(svc, in.Flavors, in.EffectiveStopped)
@@ -157,6 +161,15 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 	if in.EnableGang {
 		if !in.EffectiveStopped && IsGangSchedulingEnabled(svc) && in.RenderOptions.GangProvider != "" {
 			plan.PodGroup = renderPodGroupFromPlans(svc, rolePlans, in.RenderOptions.GangProvider, in.EffectiveStopped)
+			if plan.PodGroup != nil {
+				if plan.PodGroup.GroupVersionKind() == VolcanoPodGroupGVK {
+					plan.PruneUnstructured = append(plan.PruneUnstructured,
+						UnstructuredTarget{GVK: SchedulerPluginsPodGroupGVK, Name: PodGroupName(svc.Name)})
+				} else {
+					plan.PruneUnstructured = append(plan.PruneUnstructured,
+						UnstructuredTarget{GVK: VolcanoPodGroupGVK, Name: PodGroupName(svc.Name)})
+				}
+			}
 		} else {
 			plan.PruneUnstructured = append(plan.PruneUnstructured,
 				UnstructuredTarget{GVK: VolcanoPodGroupGVK, Name: PodGroupName(svc.Name)},
@@ -180,7 +193,7 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		plan.PruneServices = append(plan.PruneServices, WorkersHeadlessServiceName(svc.Name))
 	}
 
-	pdServices := renderDisaggregatedPoolServices(svc, rev, in.RenderOptions)
+	pdServices := renderDisaggregatedPoolServices(svc, rolePlans, rev, in.RenderOptions)
 	keepPD := make(map[string]struct{}, len(pdServices))
 	for _, s := range pdServices {
 		stamp(s, "Service")
@@ -194,6 +207,9 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 	}
 
 	eppMode := EffectiveEPPMode(svc, in.DefaultEPPMode)
+	if !in.EnableGateway {
+		eppMode = v1.EPPModeDisabled
+	}
 	if eppMode == v1.EPPModeDedicated {
 		for _, item := range []struct {
 			kind string
@@ -226,11 +242,6 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 			)
 		}
 		compileServiceExposure(svc, in, plan)
-	} else {
-		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
-			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
-		)
 	}
 
 	compileAutoscaling(svc, rolePlans, in, plan)
@@ -250,13 +261,18 @@ func compileAutoscaling(
 	}
 	keepScaled := map[string]struct{}{}
 	if !in.EffectiveStopped && svc.Spec.DesiredState != v1.DesiredStateStopped {
-		plan.ScaledObjects = renderScaledObjectsFromPlans(
+		plan.HTTPScaledObject = renderHTTPScaledObject(svc, rolePlans, in.EffectiveStopped)
+		scaled := renderScaledObjectsFromPlans(
 			svc, rolePlans, in.DefaultPrometheusAddress, in.RenderOptions.EngineProfiles, in.EffectiveStopped,
 		)
-		for _, so := range plan.ScaledObjects {
+		for _, so := range scaled {
+			// Avoid KEDA scaleTargetRef collision when HTTPScaledObject manages roleServing scale-to-zero.
+			if plan.HTTPScaledObject != nil && so.GetName() == scaledObjectNameForRole(svc.Name, roleServing) {
+				continue
+			}
+			plan.ScaledObjects = append(plan.ScaledObjects, so)
 			keepScaled[so.GetName()] = struct{}{}
 		}
-		plan.HTTPScaledObject = renderHTTPScaledObject(svc, rolePlans, in.EffectiveStopped)
 	}
 	for _, candidate := range []string{
 		scaledObjectNameForRole(svc.Name, roleServing),
@@ -290,7 +306,7 @@ func compileAvailabilityAndNetwork(
 		stamp(pdb, "PodDisruptionBudget")
 		keepPDB[pdb.Name] = struct{}{}
 	}
-	for _, role := range []string{roleServing, rolePrefill, roleDecode} {
+	for _, role := range []string{roleServing, rolePrefill, roleDecode, rolePDRouter} {
 		name := PDBName(svc.Name, role)
 		if _, ok := keepPDB[name]; !ok {
 			plan.PrunePDBs = append(plan.PrunePDBs, name)

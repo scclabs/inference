@@ -136,10 +136,9 @@ spec:
                     - IB
                     type: string
                   resourceName:
-                    default: rdma/hca
                     description: |-
-                      ResourceName selects the extended network device resource (default "rdma/hca",
-                      or e.g. "vpc.amazonaws.com/efa").
+                      ResourceName selects the extended network device resource (defaults to "rdma/hca"
+                      when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
                     type: string
                 type: object
               nodeSelector:
@@ -390,9 +389,9 @@ spec:
                     type: object
                     x-kubernetes-validations:
                     - message: minAvailable and maxUnavailable are mutually exclusive
-                      rule: '!self.enabled || !(has(self.minAvailable) && size(self.minAvailable)
-                        > 0 && has(self.maxUnavailable) && size(self.maxUnavailable)
-                        > 0)'
+                      rule: '!(has(self.enabled) && self.enabled) || !(has(self.minAvailable)
+                        && size(self.minAvailable) > 0 && has(self.maxUnavailable)
+                        && size(self.maxUnavailable) > 0)'
                   preStopSleepSeconds:
                     description: PreStopSleepSeconds injects a preStop sleep hook
                       before SIGTERM (default 15 when >0).
@@ -5910,10 +5909,9 @@ spec:
                                 - IB
                                 type: string
                               resourceName:
-                                default: rdma/hca
                                 description: |-
-                                  ResourceName selects the extended network device resource (default "rdma/hca",
-                                  or e.g. "vpc.amazonaws.com/efa").
+                                  ResourceName selects the extended network device resource (defaults to "rdma/hca"
+                                  when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
                                 type: string
                             type: object
                           shmRatio:
@@ -6397,10 +6395,9 @@ spec:
                                 - IB
                                 type: string
                               resourceName:
-                                default: rdma/hca
                                 description: |-
-                                  ResourceName selects the extended network device resource (default "rdma/hca",
-                                  or e.g. "vpc.amazonaws.com/efa").
+                                  ResourceName selects the extended network device resource (defaults to "rdma/hca"
+                                  when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
                                 type: string
                             type: object
                           shmRatio:
@@ -6502,10 +6499,9 @@ spec:
                             - IB
                             type: string
                           resourceName:
-                            default: rdma/hca
                             description: |-
-                              ResourceName selects the extended network device resource (default "rdma/hca",
-                              or e.g. "vpc.amazonaws.com/efa").
+                              ResourceName selects the extended network device resource (defaults to "rdma/hca"
+                              when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
                             type: string
                         type: object
                       shmRatio:

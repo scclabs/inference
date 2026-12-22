@@ -560,6 +560,7 @@ func TestEcosystemSPIContracts(t *testing.T) {
 		IncludeWorkloads: true,
 		DefaultEPPMode:   v1.EPPModeDedicated,
 		EnableLWS:        true,
+		EnableGateway:    true,
 	})
 	if err != nil || len(netPlan.NetworkPolicies) != 2 {
 		t.Fatalf("expected 2 NetworkPolicies (worker + epp), err=%v count=%d", err, len(netPlan.NetworkPolicies))

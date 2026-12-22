@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +32,11 @@ import (
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/pkg/compiler"
+)
+
+const (
+	kindInferenceDeployment = "InferenceDeployment"
+	kindInferenceRoute      = "InferenceRoute"
 )
 
 // +kubebuilder:webhook:path=/mutate-inference-scclabs-dev-v1alpha1-inferencedeployment,mutating=true,failurePolicy=ignore,sideEffects=None,groups=inference.scclabs.dev,resources=inferencedeployments,verbs=create;update,versions=v1alpha1,name=minferencedeployment.kb.io,admissionReviewVersions=v1
@@ -94,9 +100,12 @@ func (d *InferenceRouteDefaulter) Default(_ context.Context, route *v1.Inference
 // InferenceDeploymentValidator rejects invalid InferenceDeployment specs at admission time
 // and enforces the same SecurityPolicy applied in InferenceDeploymentReconciler.
 type InferenceDeploymentValidator struct {
-	Reader         client.Reader
-	SecurityPolicy compiler.SecurityPolicy
-	EngineProfiles *compiler.EngineProfileRegistry
+	Reader                         client.Reader
+	SecurityPolicy                 compiler.SecurityPolicy
+	EngineProfiles                 *compiler.EngineProfileRegistry
+	DefaultStorageInitializerImage string
+	TotalShards                    int
+	RequireShardLabel              bool
 }
 
 var _ admission.Validator[*v1.InferenceDeployment] = &InferenceDeploymentValidator{}
@@ -114,10 +123,31 @@ func (v *InferenceDeploymentValidator) ValidateDelete(_ context.Context, _ *v1.I
 }
 
 func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.InferenceDeployment) (admission.Warnings, error) {
+	if v.RequireShardLabel && v.TotalShards > 1 {
+		if err := validateShardLabel(svc.Namespace, svc.Name, svc.Labels, v.TotalShards); err != nil {
+			return nil, apierrors.NewInvalid(
+				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
+				svc.Name,
+				field.ErrorList{field.Invalid(field.NewPath("metadata", "labels", v1.LabelShard), svc.Labels[v1.LabelShard], err.Error())},
+			)
+		}
+	}
+	if strings.TrimSpace(svc.Spec.ModelSource.StorageURI) != "" &&
+		strings.TrimSpace(svc.Spec.ModelSource.FetcherImage) == "" &&
+		strings.TrimSpace(v.DefaultStorageInitializerImage) == "" {
+		return nil, apierrors.NewInvalid(
+			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
+			svc.Name,
+			field.ErrorList{field.Required(
+				field.NewPath("spec", "modelSource", "fetcherImage"),
+				"spec.modelSource.storageUri requires spec.modelSource.fetcherImage or manager --default-storage-initializer-image",
+			)},
+		)
+	}
 	policy := v.SecurityPolicy
 	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, policy, v.EngineProfiles); err != nil {
 		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceDeployment"},
+			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
 			svc.Name,
 			field.ErrorList{field.Invalid(field.NewPath("spec"), svc.Name, err.Error())},
 		)
@@ -125,7 +155,7 @@ func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.Inf
 	if policy.RequireSecretMountLabel && v.Reader != nil {
 		if err := validateReferencedSecretLabels(ctx, v.Reader, svc); err != nil {
 			return nil, apierrors.NewInvalid(
-				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceDeployment"},
+				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
 				svc.Name,
 				field.ErrorList{field.Forbidden(field.NewPath("spec"), err.Error())},
 			)
@@ -173,7 +203,10 @@ func validateReferencedSecretLabels(ctx context.Context, reader client.Reader, s
 }
 
 // InferenceRouteValidator rejects malformed InferenceRoute specs at admission time.
-type InferenceRouteValidator struct{}
+type InferenceRouteValidator struct {
+	TotalShards       int
+	RequireShardLabel bool
+}
 
 var _ admission.Validator[*v1.InferenceRoute] = &InferenceRouteValidator{}
 
@@ -190,12 +223,32 @@ func (v *InferenceRouteValidator) ValidateDelete(_ context.Context, _ *v1.Infere
 }
 
 func (v *InferenceRouteValidator) validate(route *v1.InferenceRoute) error {
+	if v.RequireShardLabel && v.TotalShards > 1 {
+		if err := validateShardLabel(route.Namespace, route.Name, route.Labels, v.TotalShards); err != nil {
+			return apierrors.NewInvalid(
+				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceRoute},
+				route.Name,
+				field.ErrorList{field.Invalid(field.NewPath("metadata", "labels", v1.LabelShard), route.Labels[v1.LabelShard], err.Error())},
+			)
+		}
+	}
 	if err := compiler.ValidateInferenceRoute(route); err != nil {
 		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: "InferenceRoute"},
+			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceRoute},
 			route.Name,
 			field.ErrorList{field.Invalid(field.NewPath("spec"), route.Name, err.Error())},
 		)
+	}
+	return nil
+}
+
+func validateShardLabel(namespace, name string, lbls map[string]string, totalShards int) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("explicit metadata.name is required (metadata.generateName is unsupported when shard label filtering is enabled)")
+	}
+	want := strconv.Itoa(ShardFor(namespace, name, totalShards))
+	if got := lbls[v1.LabelShard]; got != want {
+		return fmt.Errorf("label %s must equal %q for shard-filtered cluster (got %q)", v1.LabelShard, want, got)
 	}
 	return nil
 }

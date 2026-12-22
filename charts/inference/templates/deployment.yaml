@@ -9,7 +9,7 @@ metadata:
     {{- include "inference.labels" . | nindent 4 }}
     control-plane: controller-manager
 spec:
-  serviceName: {{ include "inference.fullname" . }}-headless
+  serviceName: {{ include "inference.headlessServiceName" . }}
   replicas: {{ .Values.sharding.totalShards }}
   podManagementPolicy: Parallel
   selector:
@@ -251,7 +251,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "inference.fullname" . }}-headless
+  name: {{ include "inference.headlessServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "inference.labels" . | nindent 4 }}

@@ -97,6 +97,19 @@ type Options struct {
 // RegisterControllers attaches all inference controllers (and optional admission webhooks)
 // to mgr using opts.
 func RegisterControllers(mgr ctrl.Manager, opts Options) error {
+	switch opts.DefaultEPPMode {
+	case "", v1.EPPModeDedicated, v1.EPPModeDisabled:
+	default:
+		return fmt.Errorf("invalid DefaultEPPMode %q: must be Dedicated or Disabled", opts.DefaultEPPMode)
+	}
+	switch opts.DefaultRDMAMode {
+	case "", v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
+	default:
+		return fmt.Errorf("invalid DefaultRDMAMode %q: must be IB, Multus, or HostNetwork", opts.DefaultRDMAMode)
+	}
+	if opts.TotalShards > 1 && (opts.ShardID < 0 || opts.ShardID >= opts.TotalShards) {
+		return fmt.Errorf("invalid ShardID %d for TotalShards %d", opts.ShardID, opts.TotalShards)
+	}
 	recorder := mgr.GetEventRecorder("inference")
 
 	activityProbe := opts.ActivityProbe
@@ -174,15 +187,19 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 	}
 
 	if opts.EnableWebhooks {
+		requireShardLabel := opts.EnableShardLabelFilter && opts.TotalShards > 1
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
 			WithDefaulter(&controller.InferenceDeploymentDefaulter{
 				TotalShards:     opts.TotalShards,
 				StampShardLabel: opts.EnableShardLabelFilter,
 			}).
 			WithValidator(&controller.InferenceDeploymentValidator{
-				Reader:         mgr.GetAPIReader(),
-				SecurityPolicy: opts.SecurityPolicy,
-				EngineProfiles: opts.EngineProfiles,
+				Reader:                         mgr.GetAPIReader(),
+				SecurityPolicy:                 opts.SecurityPolicy,
+				EngineProfiles:                 opts.EngineProfiles,
+				DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
+				TotalShards:                    opts.TotalShards,
+				RequireShardLabel:              requireShardLabel,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
@@ -192,7 +209,10 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 				TotalShards:     opts.TotalShards,
 				StampShardLabel: opts.EnableShardLabelFilter,
 			}).
-			WithValidator(&controller.InferenceRouteValidator{}).
+			WithValidator(&controller.InferenceRouteValidator{
+				TotalShards:       opts.TotalShards,
+				RequireShardLabel: requireShardLabel,
+			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferenceroute webhook: %w", err)
 		}

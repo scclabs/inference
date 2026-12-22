@@ -53,7 +53,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 	forceReapply bool,
 	effectiveStopped bool,
 ) (applyPlanResult, error) {
-	if err := r.applyPlanGang(ctx, svc, plan); err != nil {
+	if err := r.applyPlanGang(ctx, svc, plan, effectiveStopped); err != nil {
 		return applyPlanResult{}, err
 	}
 	if err := r.applyPlanWorkloadsAndServices(ctx, svc, plan, forceReapply, effectiveStopped); err != nil {
@@ -67,7 +67,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 		res.poolApplied, res.poolErr = inferencePoolApplyResult(
 			applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
 	} else {
-		res.poolApplied = true
+		res.poolApplied = !r.DisableGatewayIntegration
 	}
 	if plan.InferenceObjective != nil {
 		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
@@ -94,8 +94,9 @@ func (r *InferenceDeploymentReconciler) applyPlanGang(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	plan *compiler.CompiledPlan,
+	effectiveStopped bool,
 ) error {
-	if r.DisableGangIntegration || !compiler.IsGangSchedulingEnabled(svc) {
+	if r.DisableGangIntegration || effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped || !compiler.IsGangSchedulingEnabled(svc) {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condGangSchedulingReady)
 		return nil
 	}
@@ -147,23 +148,39 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 	stopped := effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped
 
 	for _, lws := range plan.LeaderWorkerSets {
+		var prevLWSReplicas *int64
 		if lws.Spec.Replicas == nil {
-			if err := r.ensureAutoscaledLWSReplicas(ctx, svc, lws, roleByWorkload[lws.Name], stopped); err != nil {
+			var err error
+			prevLWSReplicas, err = r.prepareAutoscaledLWSReplicas(ctx, svc, lws, roleByWorkload[lws.Name])
+			if err != nil {
 				return err
 			}
 		}
 		if _, err := applyOwnedLWS(ctx, r.Client, r.Scheme, svc, lws, forceReapply); err != nil {
 			return err
 		}
+		if lws.Spec.Replicas == nil {
+			if err := r.reconcileAutoscaledLWSReplicasPostSSA(ctx, lws, roleByWorkload[lws.Name], prevLWSReplicas, stopped); err != nil {
+				return err
+			}
+		}
 	}
 	for _, dep := range plan.Deployments {
+		var prevDepReplicas *int32
 		if dep.Spec.Replicas == nil {
-			if err := r.ensureAutoscaledDeploymentReplicas(ctx, svc, dep, roleByWorkload[dep.Name], stopped); err != nil {
+			var err error
+			prevDepReplicas, err = r.prepareAutoscaledDeploymentReplicas(ctx, svc, dep, roleByWorkload[dep.Name])
+			if err != nil {
 				return err
 			}
 		}
 		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep, forceReapply); err != nil {
 			return err
+		}
+		if dep.Spec.Replicas == nil {
+			if err := r.reconcileAutoscaledDeploymentReplicasPostSSA(ctx, dep, roleByWorkload[dep.Name], prevDepReplicas, stopped); err != nil {
+				return err
+			}
 		}
 	}
 	for _, s := range plan.Services {
@@ -181,16 +198,15 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 	return nil
 }
 
-// ensureAutoscaledDeploymentReplicas initializes replicas on first creation or resumes
-// from Stopped (0 -> minReplicas) without letting the main SSA fieldOwner take ownership
-// of spec.replicas away from KEDA.
-func (r *InferenceDeploymentReconciler) ensureAutoscaledDeploymentReplicas(
+// prepareAutoscaledDeploymentReplicas initializes replicas on first creation (via Create
+// so SSA fieldOwner never claims spec.replicas) and records the pre-SSA replica count so
+// transitioning an existing non-autoscaled Deployment to KEDA never drops replicas to 1.
+func (r *InferenceDeploymentReconciler) prepareAutoscaledDeploymentReplicas(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	dep *appsv1.Deployment,
 	rp compiler.RolePlan,
-	stopped bool,
-) error {
+) (*int32, error) {
 	var existing appsv1.Deployment
 	err := r.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &existing)
 	if apierrors.IsNotFound(err) {
@@ -198,42 +214,71 @@ func (r *InferenceDeploymentReconciler) ensureAutoscaledDeploymentReplicas(
 		replicas := rp.DesiredReplicas
 		initDep.Spec.Replicas = &replicas
 		if err := controllerutil.SetControllerReference(svc, initDep, r.Scheme); err != nil {
-			return err
+			return nil, err
 		}
 		if err := r.Create(ctx, initDep); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create autoscaled Deployment %s: %w", dep.Name, err)
+			return nil, fmt.Errorf("create autoscaled Deployment %s: %w", dep.Name, err)
 		}
-		return nil
+		return &replicas, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if existing.Spec.Replicas != nil {
+		v := *existing.Spec.Replicas
+		return &v, nil
+	}
+	return nil, nil
+}
+
+// reconcileAutoscaledDeploymentReplicasPostSSA runs AFTER SSA using MergePatch (never
+// reclaiming SSA field ownership of spec.replicas) to stop, resume from 0, or restore
+// replicas if SSA pruned a previous non-autoscaled ownership back to default 1.
+func (r *InferenceDeploymentReconciler) reconcileAutoscaledDeploymentReplicasPostSSA(
+	ctx context.Context,
+	dep *appsv1.Deployment,
+	rp compiler.RolePlan,
+	prevReplicas *int32,
+	stopped bool,
+) error {
+	var cur appsv1.Deployment
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &cur); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	curVal := int32(1)
+	if cur.Spec.Replicas != nil {
+		curVal = *cur.Spec.Replicas
 	}
 	if stopped {
-		if existing.Spec.Replicas == nil || *existing.Spec.Replicas != 0 {
-			if err := r.Patch(ctx, &existing, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"replicas":0}}`))); err != nil {
+		if cur.Spec.Replicas == nil || curVal != 0 {
+			if err := r.Patch(ctx, &cur, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"replicas":0}}`))); err != nil {
 				return fmt.Errorf("stop autoscaled Deployment %s replicas: %w", dep.Name, err)
 			}
 		}
 		return nil
 	}
-	// If resuming from Stopped (replicas == 0) while minReplicas > 0, nudge replicas back
-	// via MergePatch so fieldOwner never acquires SSA ownership of spec.replicas.
-	if rp.MinReplicas > 0 && existing.Spec.Replicas != nil && *existing.Spec.Replicas == 0 {
-		patch := fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, rp.DesiredReplicas)
-		if err := r.Patch(ctx, &existing, client.RawPatch(types.MergePatchType, patch)); err != nil {
-			return fmt.Errorf("resume autoscaled Deployment %s replicas: %w", dep.Name, err)
-		}
+	var target int32
+	switch {
+	case prevReplicas != nil && *prevReplicas > 1 && curVal == 1:
+		target = *prevReplicas
+	case rp.MinReplicas > 0 && curVal == 0:
+		target = max(rp.DesiredReplicas, rp.MinReplicas)
+	default:
+		return nil
+	}
+	patch := fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, target)
+	if err := r.Patch(ctx, &cur, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return fmt.Errorf("restore autoscaled Deployment %s replicas: %w", dep.Name, err)
 	}
 	return nil
 }
 
-func (r *InferenceDeploymentReconciler) ensureAutoscaledLWSReplicas(
+func (r *InferenceDeploymentReconciler) prepareAutoscaledLWSReplicas(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	lws *compiler.LeaderWorkerSet,
 	rp compiler.RolePlan,
-	stopped bool,
-) error {
+) (*int64, error) {
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
 	err := r.Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name}, existing)
@@ -242,37 +287,70 @@ func (r *InferenceDeploymentReconciler) ensureAutoscaledLWSReplicas(
 		replicas := rp.DesiredReplicas
 		initLWS.Spec.Replicas = &replicas
 		if err := controllerutil.SetControllerReference(svc, &initLWS, r.Scheme); err != nil {
-			return err
+			return nil, err
 		}
 		u, uErr := initLWS.ToUnstructured()
 		if uErr != nil {
-			return uErr
+			return nil, uErr
 		}
 		if err := r.Create(ctx, u); err != nil && !apierrors.IsAlreadyExists(err) && !isCRDNotInstalled(err) {
-			return fmt.Errorf("create autoscaled LeaderWorkerSet %s: %w", lws.Name, err)
+			return nil, fmt.Errorf("create autoscaled LeaderWorkerSet %s: %w", lws.Name, err)
 		}
-		return nil
+		v := int64(replicas)
+		return &v, nil
 	}
 	if err != nil {
 		if isCRDNotInstalled(err) {
-			return nil
+			return nil, nil
 		}
+		return nil, err
+	}
+	if curRep, found, _ := unstructured.NestedInt64(existing.Object, "spec", "replicas"); found {
+		return &curRep, nil
+	}
+	return nil, nil
+}
+
+func (r *InferenceDeploymentReconciler) reconcileAutoscaledLWSReplicasPostSSA(
+	ctx context.Context,
+	lws *compiler.LeaderWorkerSet,
+	rp compiler.RolePlan,
+	prevReplicas *int64,
+	stopped bool,
+) error {
+	cur := &unstructured.Unstructured{}
+	cur.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name}, cur)
+	if apierrors.IsNotFound(err) || isCRDNotInstalled(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	curRep, found, _ := unstructured.NestedInt64(existing.Object, "spec", "replicas")
+	curRep, found, _ := unstructured.NestedInt64(cur.Object, "spec", "replicas")
+	if !found {
+		curRep = 1
+	}
 	if stopped {
 		if !found || curRep != 0 {
-			if err := r.Patch(ctx, existing, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"replicas":0}}`))); err != nil && !isCRDNotInstalled(err) {
+			if err := r.Patch(ctx, cur, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"replicas":0}}`))); err != nil && !isCRDNotInstalled(err) {
 				return fmt.Errorf("stop autoscaled LeaderWorkerSet %s replicas: %w", lws.Name, err)
 			}
 		}
 		return nil
 	}
-	if rp.MinReplicas > 0 && found && curRep == 0 {
-		patch := fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, rp.DesiredReplicas)
-		if err := r.Patch(ctx, existing, client.RawPatch(types.MergePatchType, patch)); err != nil && !isCRDNotInstalled(err) {
-			return fmt.Errorf("resume autoscaled LeaderWorkerSet %s replicas: %w", lws.Name, err)
-		}
+	var target int64
+	switch {
+	case prevReplicas != nil && *prevReplicas > 1 && curRep == 1:
+		target = *prevReplicas
+	case rp.MinReplicas > 0 && curRep == 0:
+		target = int64(max(rp.DesiredReplicas, rp.MinReplicas))
+	default:
+		return nil
+	}
+	patch := fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, target)
+	if err := r.Patch(ctx, cur, client.RawPatch(types.MergePatchType, patch)); err != nil && !isCRDNotInstalled(err) {
+		return fmt.Errorf("restore autoscaled LeaderWorkerSet %s replicas: %w", lws.Name, err)
 	}
 	return nil
 }
@@ -324,14 +402,15 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 			kedaAbsent = true
 		}
 	}
+	httpKEDAAbsent := false
 	if plan.HTTPScaledObject != nil {
-		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.HTTPScaledObject); err != nil {
+		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.HTTPScaledObject)
+		if err != nil {
 			return err
 		}
-	}
-	if len(plan.ScaledObjects) == 0 {
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
-		return nil
+		if !applied {
+			httpKEDAAbsent = true
+		}
 	}
 	if kedaAbsent {
 		msg := "KEDA ScaledObject CRD (keda.sh/v1alpha1) is not installed; GPU/KV-cache autoscaling disabled (no CPU HPA fallback)"
@@ -342,9 +421,18 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDACRDAbsent", "Autoscaling", msg)
 		return nil
 	}
+	if httpKEDAAbsent {
+		msg := "KEDA HTTP Add-on HTTPScaledObject CRD (http.keda.sh/v1alpha1) is not installed; scale-to-zero activator disabled"
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condAutoscalingReady, Status: metav1.ConditionFalse,
+			Reason: "KEDAHTTPAddOnCRDAbsent", Message: msg, ObservedGeneration: svc.Generation,
+		})
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDAHTTPAddOnCRDAbsent", "Autoscaling", msg)
+		return nil
+	}
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: condAutoscalingReady, Status: metav1.ConditionTrue,
-		Reason: "ScaledObjectSynced", Message: "KEDA ScaledObject synchronized",
+		Reason: "ScaledObjectSynced", Message: "KEDA autoscaling synchronized",
 		ObservedGeneration: svc.Generation,
 	})
 	return nil
@@ -409,21 +497,41 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 
 func (r *InferenceDeploymentReconciler) pruneDedicatedEPP(ctx context.Context, svc *v1.InferenceDeployment) error {
 	eppName := compiler.EPPName(svc.Name)
-	for _, obj := range []client.Object{
-		&appsv1.Deployment{},
-		&corev1.Service{},
-		&rbacv1.RoleBinding{},
-		&rbacv1.Role{},
-		&corev1.ServiceAccount{},
-	} {
-		// Ignore Forbidden when pruning RBAC/SA in EPPMode=Disabled clusters where
-		// roles/rolebindings/serviceaccounts permissions were intentionally omitted.
-		err := r.deleteOwnedTyped(ctx, svc, obj, eppName)
+	// Deployment & Service are always cached and authorized; RBAC & ServiceAccount use
+	// direct uncached APIReader so epp.defaultMode=Disabled clusters (which intentionally
+	// omit roles/rolebindings/serviceaccounts RBAC) immediately receive 403 Forbidden
+	// without spawning lazy informers that would block waiting for cache sync.
+	for _, obj := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}} {
+		if err := r.deleteOwnedTyped(ctx, svc, obj, eppName); err != nil {
+			return err
+		}
+	}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{}} {
+		err := r.deleteOwnedTypedDirect(ctx, svc, obj, eppName)
 		if err != nil && !apierrors.IsForbidden(err) {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *InferenceDeploymentReconciler) deleteOwnedTypedDirect(
+	ctx context.Context,
+	svc *v1.InferenceDeployment,
+	obj client.Object,
+	name string,
+) error {
+	err := r.reader().Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: name}, obj)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(obj, svc) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, obj))
 }
 
 func (r *InferenceDeploymentReconciler) deleteOwnedTyped(

@@ -21,7 +21,7 @@
 
 ## 快速开始
 
-使用 Helm 安装 `inference`（要求 Kubernetes 1.28+；`PreStop.Sleep` 需 1.30+；`modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume`）：
+使用 Helm 安装 `inference`（推荐 Kubernetes 1.30+；在 1.28–1.29 上需将 `spec.availability.preStopSleepSeconds` 设为 `0`；`modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume`）：
 
 ```bash
 helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \

@@ -94,10 +94,10 @@ func renderPDRouterDeployment(
 	prefillURL := fmt.Sprintf("http://%s.%s.svc:%d", PrefillServiceName(svc.Name), svc.Namespace, port)
 	decodeURL := fmt.Sprintf("http://%s.%s.svc:%d", DecodeServiceName(svc.Name), svc.Namespace, port)
 	env := []corev1.EnvVar{
-		{Name: "INFERENCE_NAME", Value: svc.Name},
-		{Name: "INFERENCE_NAMESPACE", Value: svc.Namespace},
-		{Name: "INFERENCE_ROLE", Value: rolePDRouter},
-		{Name: "INFERENCE_SERVING_PORT", Value: strconv.Itoa(int(port))},
+		{Name: envInferenceName, Value: svc.Name},
+		{Name: envInferenceNamespace, Value: svc.Namespace},
+		{Name: envInferenceRole, Value: rolePDRouter},
+		{Name: envInferenceServingPort, Value: strconv.Itoa(int(port))},
 		{Name: "PREFILL_SERVICE_URL", Value: prefillURL},
 		{Name: "DECODE_SERVICE_URL", Value: decodeURL},
 	}

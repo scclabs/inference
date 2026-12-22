@@ -34,7 +34,7 @@ InferenceRoute ────────► InferenceRouteReconciler（1:N 权重
 ## 网关分层、EPP 与 KEDA 原生 Cron
 
 - **1:1 快捷暴露（`InferenceDeployment.spec.expose`）**：无需额外创建 `InferenceRoute`，`Compile()` 直接生成 `ideploy-route-<name>` `HTTPRoute`（按 EPP 状态自动选择 `InferencePool` 或 `Service` 后端），关闭后自动回收。
-- **1:N 多池编排（`InferenceRoute`）**：支持 `modelNames` 多逻辑模型名、影子流量镜像 `mirrors`（自动跳过 `Stopped` 目标）、自定义 `match`（默认 `X-Gateway-Model-Name`，设为 `"-"` 时按路径/域名匹配）、`routeAnnotations`、可选 `InferenceModelRewrite` 与 Spot→Guaranteed 零泄漏 `autoFailover`；全部后端不可用时明确降级为 `Degraded / NoAvailableBackends`；若检测到后端同时开启重叠 `spec.expose`，上报 `ExposureConflict=True / DuplicateSingleServiceExposure`。
+- **1:N 多池编排（`InferenceRoute`）**：支持 `modelNames` 多逻辑模型名（超过 8 个时自动拆分为多条 `HTTPRoute` Rule 以满足 Gateway API v1 限制）、影子流量镜像 `mirrors`（自动跳过 `Stopped` 目标）、自定义 `match`（默认 `X-Gateway-Model-Name`，设为 `"-"` 时按路径/域名匹配）、`routeAnnotations`、可选 `InferenceModelRewrite` 与 Spot→Guaranteed 零泄漏 `autoFailover`；全部主后端缺失时明确降级为 `Degraded / NoAvailableBackends`；若检测到后端同时开启重叠 `spec.expose`，上报 `ExposureConflict=True / DuplicateSingleServiceExposure`。
 - **纯粹 EPP 生命周期（`Dedicated` / `Disabled`）**：移除历史 `Shared` ExternalName 桥接模式；切换为 `Disabled` 时自动级联清理历史 EPP `Deployment`/`Service`/`ServiceAccount`/`Role`/`RoleBinding` 与 `InferencePool`。
 - **KEDA 原生 `cron` Trigger 与 SSA 副本无冲突**：`CronSchedules` 直接编译为 KEDA 原生 `type: cron` 触发器，且自动将跨午夜时段（如 `22→6`）拆分为两条合法 KEDA Cron 规则；KEDA 生效时主 SSA FieldOwner 永不接管 `spec.replicas` 所有权，避免覆盖 KEDA 动态弹性副本数。
 

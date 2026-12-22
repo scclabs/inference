@@ -17,6 +17,7 @@ limitations under the License.
 package compiler
 
 import (
+	"math"
 	"slices"
 	"strings"
 
@@ -71,16 +72,20 @@ type RolePlan struct {
 
 // RoleGroupSize returns the number of Pods in one MultiNode LeaderWorkerSet replica group.
 func RoleGroupSize(tp, pp, accPerPod int32) int32 {
-	tp = max(tp, 1)
-	pp = max(pp, 1)
-	groupSize := max(pp, 2)
+	tp64 := max(int64(tp), 1)
+	pp64 := max(int64(pp), 1)
+	groupSize := max(pp64, 2)
 	if accPerPod > 0 {
-		neededNodes := (tp*pp + accPerPod - 1) / accPerPod
+		acc64 := int64(accPerPod)
+		neededNodes := (tp64*pp64 + acc64 - 1) / acc64
 		if neededNodes > groupSize {
 			groupSize = neededNodes
 		}
 	}
-	return groupSize
+	if groupSize > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(groupSize)
 }
 
 // RoleLeaderWorkerSetName returns the deterministic LeaderWorkerSet name for a role.
@@ -149,9 +154,9 @@ func effectiveTopologyWithResources(spec v1.InferTopologySpec, res v1.WorkerReso
 	if spec.Mode != "" && spec.Mode != v1.TopologyAuto {
 		return spec.Mode
 	}
-	tp := max(spec.TensorParallelSize, 1)
-	pp := max(spec.PipelineParallelSize, 1)
-	accPerWorker := max(ResolveAccelerator(res).Count, 1)
+	tp := max(int64(spec.TensorParallelSize), 1)
+	pp := max(int64(spec.PipelineParallelSize), 1)
+	accPerWorker := max(int64(ResolveAccelerator(res).Count), 1)
 	if tp*pp > accPerWorker {
 		return v1.TopologyMultiNode
 	}
@@ -204,6 +209,12 @@ func BuildRolePlansWithFlavors(
 		minRep, maxRep := desired, desired
 		if svc.Spec.Autoscaling != nil {
 			minRep, maxRep = ResolveScalingBounds(svc.Spec.Autoscaling)
+			if desired > maxRep {
+				desired = maxRep
+			}
+			if desired < minRep {
+				desired = minRep
+			}
 		}
 		if stopped {
 			desired = 0
@@ -245,17 +256,10 @@ func BuildRolePlansWithFlavors(
 		}
 		roleRef := RoleFlavorRef(svc, role)
 		roleFlavor := lookupFlavor(roleRef)
-		hasExplicitRoleFlavor := pool.FlavorRef != nil && strings.TrimSpace(pool.FlavorRef.Name) != ""
-
-		var res v1.WorkerResources
-		if hasExplicitRoleFlavor || isEmptyWorkerResources(pool.ResourcesPerWorker) {
-			res = mergeWorkerResourcesWithFlavor(pool.ResourcesPerWorker, roleFlavor)
-		} else {
-			res = *pool.ResourcesPerWorker.DeepCopy()
-			if roleFlavor != nil && roleFlavor.NetworkDevice != nil && res.NetworkDevice == nil {
-				res.NetworkDevice = roleFlavor.NetworkDevice.DeepCopy()
-			}
-		}
+		// Always merge resolved flavor (role-level or inherited top-level) consistently with
+		// SingleNode/MultiNode so customizing shmRatio/etc. cannot drop flavor CPU/Memory/GPU
+		// while retaining LabelFlavor.
+		res := mergeWorkerResourcesWithFlavor(pool.ResourcesPerWorker, roleFlavor)
 
 		tp := max(pool.TensorParallelSize, 1)
 		pp := max(pool.PipelineParallelSize, 1)
@@ -267,6 +271,12 @@ func BuildRolePlansWithFlavors(
 		minRep, maxRep := desired, desired
 		if pool.Autoscaling != nil {
 			minRep, maxRep = ResolveScalingBounds(pool.Autoscaling)
+			if desired > maxRep {
+				desired = maxRep
+			}
+			if desired < minRep {
+				desired = minRep
+			}
 		}
 		if stopped {
 			desired = 0
@@ -293,7 +303,7 @@ func BuildRolePlansWithFlavors(
 			Env:               slices.Clone(pool.Env),
 			Autoscaling:       pool.Autoscaling,
 		}
-		if accCount > 0 && tp*pp > accCount {
+		if accCount > 0 && int64(tp)*int64(pp) > int64(accCount) {
 			rp.EffectiveTopology = v1.TopologyMultiNode
 			rp.WorkloadKind = WorkloadKindLeaderWorkerSet
 			rp.WorkloadName = RoleLeaderWorkerSetName(svc.Name, role)
@@ -331,17 +341,6 @@ func BuildRolePlansWithFlavors(
 		})
 	}
 	return plans
-}
-
-func isEmptyWorkerResources(res v1.WorkerResources) bool {
-	if res.Accelerator != nil || res.NetworkDevice != nil {
-		return false
-	}
-	gpuDefault := res.GPUs == nil || *res.GPUs == 1
-	cpuDefault := strings.TrimSpace(res.CPU) == "" || strings.TrimSpace(res.CPU) == "8"
-	memDefault := strings.TrimSpace(res.Memory) == "" || strings.TrimSpace(res.Memory) == "32Gi"
-	shmDefault := strings.TrimSpace(res.ShmRatio) == "" || strings.TrimSpace(res.ShmRatio) == "0.5"
-	return gpuDefault && cpuDefault && memDefault && shmDefault
 }
 
 // ComputeDesiredReplicasFromPlans returns desired engine replicas (LWS groups or Deployment replicas).

@@ -215,13 +215,34 @@ func renderServingService(svc *v1.InferenceDeployment, rev string, opts RenderOp
 	}
 }
 
-func renderDisaggregatedPoolServices(svc *v1.InferenceDeployment, rev string, opts RenderOptions) []*corev1.Service {
+func renderDisaggregatedPoolServices(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
+) []*corev1.Service {
 	if svc.Spec.Topology.Mode != v1.TopologyDisaggregated {
 		return nil
+	}
+	isLWSRole := func(role string) bool {
+		for _, rp := range plans {
+			if rp.Role == role {
+				return rp.WorkloadKind == WorkloadKindLeaderWorkerSet
+			}
+		}
+		return false
 	}
 	port := EffectiveServingPort(svc)
 	var out []*corev1.Service
 	if svc.Spec.Topology.PrefillPool != nil {
+		sel := map[string]string{
+			v1.LabelDeployment: svc.Name,
+			v1.LabelRole:       rolePrefill,
+			v1.LabelPDRole:     v1.LabelPDRolePrefill,
+		}
+		if isLWSRole(rolePrefill) {
+			sel[v1.LabelLWSNode] = v1.LabelLWSNodeLeader
+		}
 		out = append(out, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      PrefillServiceName(svc.Name),
@@ -229,11 +250,7 @@ func renderDisaggregatedPoolServices(svc *v1.InferenceDeployment, rev string, op
 				Labels:    workloadLabelsWithOptions(svc, rolePrefill, rev, opts),
 			},
 			Spec: corev1.ServiceSpec{
-				Selector: map[string]string{
-					v1.LabelDeployment: svc.Name,
-					v1.LabelRole:       rolePrefill,
-					v1.LabelPDRole:     v1.LabelPDRolePrefill,
-				},
+				Selector: sel,
 				Ports: []corev1.ServicePort{{
 					Name:       portNameHTTP,
 					Port:       port,
@@ -244,6 +261,14 @@ func renderDisaggregatedPoolServices(svc *v1.InferenceDeployment, rev string, op
 		})
 	}
 	if svc.Spec.Topology.DecodePool != nil {
+		sel := map[string]string{
+			v1.LabelDeployment: svc.Name,
+			v1.LabelRole:       roleDecode,
+			v1.LabelPDRole:     v1.LabelPDRoleDecode,
+		}
+		if isLWSRole(roleDecode) {
+			sel[v1.LabelLWSNode] = v1.LabelLWSNodeLeader
+		}
 		out = append(out, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      DecodeServiceName(svc.Name),
@@ -251,11 +276,7 @@ func renderDisaggregatedPoolServices(svc *v1.InferenceDeployment, rev string, op
 				Labels:    workloadLabelsWithOptions(svc, roleDecode, rev, opts),
 			},
 			Spec: corev1.ServiceSpec{
-				Selector: map[string]string{
-					v1.LabelDeployment: svc.Name,
-					v1.LabelRole:       roleDecode,
-					v1.LabelPDRole:     v1.LabelPDRoleDecode,
-				},
+				Selector: sel,
 				Ports: []corev1.ServicePort{{
 					Name:       portNameHTTP,
 					Port:       port,

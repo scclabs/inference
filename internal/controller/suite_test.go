@@ -109,7 +109,9 @@ var _ = BeforeSuite(func() {
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
 		WithDefaulter(&InferenceDeploymentDefaulter{}).
-		WithValidator(&InferenceDeploymentValidator{}).
+		WithValidator(&InferenceDeploymentValidator{
+			DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
+		}).
 		Complete()).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).

@@ -146,7 +146,7 @@ type InferProbesSpec struct {
 }
 
 // InferPDBSpec configures a PodDisruptionBudget for serving workloads.
-// +kubebuilder:validation:XValidation:rule="!self.enabled || !(has(self.minAvailable) && size(self.minAvailable) > 0 && has(self.maxUnavailable) && size(self.maxUnavailable) > 0)",message="minAvailable and maxUnavailable are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || !(has(self.minAvailable) && size(self.minAvailable) > 0 && has(self.maxUnavailable) && size(self.maxUnavailable) > 0)",message="minAvailable and maxUnavailable are mutually exclusive"
 type InferPDBSpec struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`

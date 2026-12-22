@@ -4,7 +4,7 @@
 
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
-| Kubernetes | 1.28+（`preStopSleepSeconds` 原生 `Lifecycle.Sleep` 需 1.30+；`modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume` / 1.33+） | — |
+| Kubernetes | 1.30+（默认启用 `preStopSleepSeconds=15` 原生 `Lifecycle.Sleep`；在 1.28–1.29 上需显式设 `preStopSleepSeconds: 0`；`modelSource.ociImage` 原生卷需 kubelet 支持 `ImageVolume` / 1.33+） | — |
 | Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `InferenceRoute` 与 `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
 | Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | `InferenceDeployment` 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
@@ -58,14 +58,14 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 
 ## Chart 与 Manager 核心参数
 
-[`charts/inference/values.yaml`](../charts/inference/values.yaml) 与 [`cmd/main.go`](../cmd/main.go)（亦支持 `--config <yaml-path>` 结构化配置，显式 CLI 参数优先覆盖配置文件）核心参数：
+[`charts/inference/values.yaml`](../charts/inference/values.yaml) 与 [`cmd/config.go`](../cmd/config.go)（亦支持 `--config <yaml-path>` 结构化配置，显式 CLI 参数优先覆盖配置文件）核心参数：
 
 | Chart 参数 | Manager CLI 参数 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `webhook.enabled` / `timeoutSeconds` | `--enable-webhooks` | `false` / `10` | 启用 `InferenceDeployment` 与 `InferenceRoute` 准入 Webhook（自动使用 `RollingUpdate` `maxUnavailable=0` 且默认禁用 HTTP/2） |
 | `concurrency.maxConcurrentReconciles` | `--max-concurrent-reconciles` | `8` | 单控制器最大并发调谐协程数 |
 | `kubeAPI.qps` / `kubeAPI.burst` | `--kube-api-qps` / `--kube-api-burst` | `100` / `200` | Kubernetes API Server 客户端速率限制 |
-| `epp.defaultMode` | `--default-epp-mode` | `Dedicated` | `Dedicated` 或 `Disabled`；设为 `Disabled` 自动移除 `roles`/`rolebindings`/`serviceaccounts` RBAC 并清理历史 EPP 资源 |
+| `epp.defaultMode` | `--default-epp-mode` | `Dedicated` | `Dedicated` 或 `Disabled`；设为 `Disabled`（或禁用 Gateway 集成）时自动移除 `roles`/`rolebindings`/`serviceaccounts` RBAC（并通过无缓存 `APIReader` 安全跳过无权限的旧 RBAC 清理） |
 | `gateway.default{Name,Namespace,SectionName}` | `--default-gateway-{name,namespace,section-name}` | `""` | `spec.expose` 与 `InferenceRoute` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
 | `gateway.defaultModelHeader` | `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `sharding.totalShards` / `useStatefulSet` / `enableShardLabelFilter` | `--shard-id=-1` / `--total-shards` / `--enable-shard-label-filter` | `1` / `true` / `false` | 大于 1 时自动部署 `StatefulSet` 按 `POD_NAME` 序号全链路分片，Leader Election ID 自动隔离为 `inference.scclabs.dev-shard-<id>` |

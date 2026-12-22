@@ -4,7 +4,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "inference.fullname" . }}-webhook-service
+  name: {{ include "inference.webhookServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "inference.labels" . | nindent 4 }}
@@ -35,8 +35,8 @@ metadata:
     {{- include "inference.labels" . | nindent 4 }}
 spec:
   dnsNames:
-    - {{ include "inference.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc
-    - {{ include "inference.fullname" . }}-webhook-service.{{ .Release.Namespace }}.svc.cluster.local
+    - {{ include "inference.webhookServiceName" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "inference.webhookServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
     kind: Issuer
     name: {{ include "inference.fullname" . }}-selfsigned
@@ -54,9 +54,17 @@ webhooks:
   - name: vinferencedeployment.kb.io
     admissionReviewVersions: ["v1"]
     timeoutSeconds: {{ $timeoutSeconds }}
+    {{- if .Values.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.watchNamespaces | nindent 12 }}
+    {{- end }}
     clientConfig:
       service:
-        name: {{ include "inference.fullname" . }}-webhook-service
+        name: {{ include "inference.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
         path: /validate-inference-scclabs-dev-v1alpha1-inferencedeployment
         port: 443
@@ -70,9 +78,17 @@ webhooks:
   - name: vinferenceroute.kb.io
     admissionReviewVersions: ["v1"]
     timeoutSeconds: {{ $timeoutSeconds }}
+    {{- if .Values.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.watchNamespaces | nindent 12 }}
+    {{- end }}
     clientConfig:
       service:
-        name: {{ include "inference.fullname" . }}-webhook-service
+        name: {{ include "inference.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
         path: /validate-inference-scclabs-dev-v1alpha1-inferenceroute
         port: 443
@@ -96,9 +112,17 @@ webhooks:
   - name: minferencedeployment.kb.io
     admissionReviewVersions: ["v1"]
     timeoutSeconds: {{ $timeoutSeconds }}
+    {{- if .Values.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.watchNamespaces | nindent 12 }}
+    {{- end }}
     clientConfig:
       service:
-        name: {{ include "inference.fullname" . }}-webhook-service
+        name: {{ include "inference.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
         path: /mutate-inference-scclabs-dev-v1alpha1-inferencedeployment
         port: 443
@@ -112,9 +136,17 @@ webhooks:
   - name: minferenceroute.kb.io
     admissionReviewVersions: ["v1"]
     timeoutSeconds: {{ $timeoutSeconds }}
+    {{- if .Values.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- toYaml .Values.watchNamespaces | nindent 12 }}
+    {{- end }}
     clientConfig:
       service:
-        name: {{ include "inference.fullname" . }}-webhook-service
+        name: {{ include "inference.webhookServiceName" . }}
         namespace: {{ .Release.Namespace }}
         path: /mutate-inference-scclabs-dev-v1alpha1-inferenceroute
         port: 443

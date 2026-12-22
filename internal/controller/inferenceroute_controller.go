@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -54,7 +55,11 @@ const (
 	condBackendsReady             = "BackendsReady"
 	condGatewayAccepted           = "GatewayAccepted"
 	condReasonDuplicateExposure   = "DuplicateSingleServiceExposure"
+	gatewayCondAccepted           = "Accepted"
+	gatewayCondResolvedRefs       = "ResolvedRefs"
 )
+
+var errCrossNamespaceDenied = errors.New("cross-namespace reference denied")
 
 // InferenceRouteReconciler compiles InferenceRoute resources into Gateway API HTTPRoutes
 // with automatic failover to FallbackDeploymentRef on primary Spot preemption or outage,
@@ -102,7 +107,11 @@ func (r *InferenceRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if delErr := r.deleteOwnedHTTPRoute(ctx, &route); delErr != nil {
 			return ctrl.Result{}, delErr
 		}
+		if delErr := r.deleteOwnedModelRewrite(ctx, &route); delErr != nil {
+			return ctrl.Result{}, delErr
+		}
 		route.Status.Phase = v1.InferenceRouteDegraded
+		route.Status.HTTPRouteName = ""
 		route.Status.Message = err.Error()
 		route.Status.ActiveFailover = false
 		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
@@ -120,11 +129,20 @@ func (r *InferenceRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if err := r.validateCrossNamespaceBackends(ctx, &route, eval); err != nil {
+		// Transient APIServer/transport failures must retry with backoff rather than
+		// deleting live production HTTPRoutes as policy denials.
+		if !errors.Is(err, errCrossNamespaceDenied) {
+			return ctrl.Result{}, err
+		}
 		r.Fingerprints.Invalidate(route.UID)
 		if delErr := r.deleteOwnedHTTPRoute(ctx, &route); delErr != nil {
 			return ctrl.Result{}, delErr
 		}
+		if delErr := r.deleteOwnedModelRewrite(ctx, &route); delErr != nil {
+			return ctrl.Result{}, delErr
+		}
 		route.Status.Phase = v1.InferenceRouteDegraded
+		route.Status.HTTPRouteName = ""
 		route.Status.Message = err.Error()
 		route.Status.ActiveFailover = false
 		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
@@ -179,11 +197,19 @@ func (r *InferenceRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			}
 			applied, err = serverSideApplyOwned(ctx, r.Client, r.Scheme, &route, httpRoute)
 			if err != nil {
-				r.Fingerprints.Invalidate(route.UID)
+				if drifted {
+					r.Fingerprints.MarkDrift(route.UID)
+				} else {
+					r.Fingerprints.Invalidate(route.UID)
+				}
 				return ctrl.Result{}, err
 			}
 			if err := r.reconcileModelRewrite(ctx, &route, eval); err != nil {
-				r.Fingerprints.Invalidate(route.UID)
+				if drifted {
+					r.Fingerprints.MarkDrift(route.UID)
+				} else {
+					r.Fingerprints.Invalidate(route.UID)
+				}
 				return ctrl.Result{}, err
 			}
 			if applied {
@@ -309,8 +335,10 @@ func (r *InferenceRouteReconciler) observeHTTPRouteStatus(ctx context.Context, r
 	}
 	parents, found, _ := unstructured.NestedSlice(hr.Object, "status", "parents")
 	if !found || len(parents) == 0 {
+		meta.RemoveStatusCondition(&route.Status.Conditions, condGatewayAccepted)
 		return
 	}
+	sawAcceptedTrue := false
 	for _, rawParent := range parents {
 		pm, ok := rawParent.(map[string]any)
 		if !ok {
@@ -329,7 +357,7 @@ func (r *InferenceRouteReconciler) observeHTTPRouteStatus(ctx context.Context, r
 			cstatus, _ := cm["status"].(string)
 			creason, _ := cm["reason"].(string)
 			cmsg, _ := cm["message"].(string)
-			if ctype == "Accepted" || ctype == "ResolvedRefs" {
+			if ctype == gatewayCondAccepted || ctype == gatewayCondResolvedRefs {
 				if cstatus == "False" {
 					meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
 						Type: condGatewayAccepted, Status: metav1.ConditionFalse,
@@ -338,14 +366,29 @@ func (r *InferenceRouteReconciler) observeHTTPRouteStatus(ctx context.Context, r
 					})
 					return
 				}
+				if cstatus == "Unknown" {
+					meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+						Type: condGatewayAccepted, Status: metav1.ConditionUnknown,
+						Reason: creason, Message: fmt.Sprintf("Gateway %s=Unknown: %s", ctype, cmsg),
+						ObservedGeneration: route.Generation,
+					})
+					return
+				}
+				if ctype == gatewayCondAccepted && cstatus == "True" {
+					sawAcceptedTrue = true
+				}
 			}
 		}
 	}
-	meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
-		Type: condGatewayAccepted, Status: metav1.ConditionTrue,
-		Reason: "Accepted", Message: "Gateway accepted HTTPRoute and resolved backend references",
-		ObservedGeneration: route.Generation,
-	})
+	if sawAcceptedTrue {
+		meta.SetStatusCondition(&route.Status.Conditions, metav1.Condition{
+			Type: condGatewayAccepted, Status: metav1.ConditionTrue,
+			Reason: gatewayCondAccepted, Message: "Gateway accepted HTTPRoute and resolved backend references",
+			ObservedGeneration: route.Generation,
+		})
+	} else {
+		meta.RemoveStatusCondition(&route.Status.Conditions, condGatewayAccepted)
+	}
 }
 
 type routeBackendEvaluation struct {
@@ -513,7 +556,7 @@ func isServiceHealthyForTraffic(svc *v1.InferenceDeployment) bool {
 	switch svc.Status.Phase {
 	case v1.DeploymentPhasePreempting, v1.DeploymentPhaseDegraded, v1.DeploymentPhaseStopped, v1.DeploymentPhaseQueued:
 		return false
-	case v1.DeploymentPhaseReady:
+	case v1.DeploymentPhaseReady, v1.DeploymentPhaseScaledToZero:
 		return true
 	}
 	return svc.Status.ReadyReplicas > 0
@@ -563,8 +606,8 @@ func (r *InferenceRouteReconciler) validateCrossNamespaceBackends(
 			}
 		}
 		if !allowed {
-			return fmt.Errorf("cross-namespace %s %s/%s (%s) is not authorized by target policy",
-				role, refNS, ref.Name, effectiveKind)
+			return fmt.Errorf("%w: cross-namespace %s %s/%s (%s) is not authorized by target policy",
+				errCrossNamespaceDenied, role, refNS, ref.Name, effectiveKind)
 		}
 		return nil
 	}
@@ -665,12 +708,19 @@ func (r *InferenceRouteReconciler) reconcileModelRewrite(
 	var poolName string
 	if eval.failoverActive && route.Spec.FallbackDeploymentRef != nil &&
 		route.Spec.FallbackDeploymentRef.Name != "" &&
+		defaultNamespace(route.Spec.FallbackDeploymentRef.Namespace, route.Namespace) == route.Namespace &&
 		eval.fallbackBackendKind != v1.RouteBackendService {
 		poolName = compiler.InferencePoolName(route.Spec.FallbackDeploymentRef.Name)
 	}
 	if poolName == "" {
 		for _, b := range route.Spec.Backends {
+			if b.Weight == 0 {
+				continue
+			}
 			ns := defaultNamespace(b.DeploymentRef.Namespace, route.Namespace)
+			if ns != route.Namespace {
+				continue
+			}
 			kind := b.BackendKind
 			if kind == "" {
 				kind = eval.backendKinds[ns+"/"+b.DeploymentRef.Name]
@@ -873,10 +923,23 @@ func (r *InferenceRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.RefGrantIndex = NewReferenceGrantIndex()
 	}
 
+	cleanupOnDelete := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		UpdateFunc:  func(event.UpdateEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return true },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object != nil {
+				r.Fingerprints.ClearAll(e.Object.GetUID())
+			}
+			return true
+		},
+	}
+
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceRoute{}, builder.WithPredicates(
 			specOrMetaChangedPredicate(),
 			shardPredicate(r.ShardID, r.TotalShards),
+			cleanupOnDelete,
 		)).
 		Watches(&v1.InferenceDeployment{},
 			handler.EnqueueRequestsFromMapFunc(r.routesForService),
@@ -889,9 +952,27 @@ func (r *InferenceRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			referenceGrantPredicate(r.RefGrantIndex),
 		)
 		if rgWatched {
+			// Synchronously seed ReferenceGrantIndex from the synced informer cache BEFORE
+			// calling MarkInitialized so startup/failover reconciles never read an empty
+			// index and erroneously delete live cross-namespace HTTPRoutes.
 			if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-				if mgr.GetCache().WaitForCacheSync(ctx) {
-					r.RefGrantIndex.MarkInitialized()
+				if !mgr.GetCache().WaitForCacheSync(ctx) {
+					return nil
+				}
+				for _, listGVK := range referenceGrantGVKs {
+					grants := &unstructured.UnstructuredList{}
+					grants.SetGroupVersionKind(listGVK)
+					err := mgr.GetCache().List(ctx, grants)
+					if meta.IsNoMatchError(err) {
+						continue
+					}
+					if err == nil {
+						for i := range grants.Items {
+							r.RefGrantIndex.Upsert(&grants.Items[i])
+						}
+						r.RefGrantIndex.MarkInitialized()
+					}
+					break
 				}
 				return nil
 			})); err != nil {
@@ -903,6 +984,13 @@ func (r *InferenceRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			hr.SetGroupVersionKind(compiler.HTTPRouteGVK)
 			bldr = bldr.Owns(hr, builder.WithPredicates(
 				httpRouteChangedPredicate(r.Fingerprints),
+			))
+		}
+		if _, err := mgr.GetRESTMapper().RESTMapping(compiler.InferenceModelRewriteGVK.GroupKind(), compiler.InferenceModelRewriteGVK.Version); err == nil {
+			rw := &unstructured.Unstructured{}
+			rw.SetGroupVersionKind(compiler.InferenceModelRewriteGVK)
+			bldr = bldr.Owns(rw, builder.WithPredicates(
+				markDriftOnChildEvent(specOrMetaChangedPredicate(), r.Fingerprints),
 			))
 		}
 	}

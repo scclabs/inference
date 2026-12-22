@@ -101,7 +101,7 @@ func renderScaledObject(
 		return nil
 	}
 	minRep, maxRep := ResolveScalingBounds(as)
-	triggers := buildKEDATriggers(svc, as, defaultPromAddr, reg)
+	triggers := buildKEDATriggers(svc, rp, as, defaultPromAddr, reg)
 	if len(triggers) == 0 {
 		return nil
 	}
@@ -211,6 +211,7 @@ func renderHTTPScaledObject(
 
 func buildKEDATriggers(
 	svc *v1.InferenceDeployment,
+	rp RolePlan,
 	as *v1.AutoscalingSpec,
 	defaultPromAddr string,
 	reg *EngineProfileRegistry,
@@ -244,7 +245,7 @@ func buildKEDATriggers(
 	if as.ScaleUpKVCacheThresholdPercent > 0 {
 		query := strings.TrimSpace(as.CustomMetricQueries["kvCache"])
 		if query == "" {
-			query = defaultKVCacheQuery(svc, reg)
+			query = defaultKVCacheQuery(svc, rp.Role, reg)
 		}
 		if query != "" {
 			triggers = append(triggers, map[string]any{
@@ -269,13 +270,12 @@ func buildKEDATriggers(
 }
 
 // buildKEDACronTriggers compiles an InferCronSchedule into one (same-day) or two
-// (overnight, startHourUTC > endHourUTC) valid KEDA cron triggers so KEDA never sees end < start.
+// (overnight, startHourUTC > endHourUTC or full-day shifted startHourUTC == endHourUTC > 0)
+// valid KEDA cron triggers so KEDA never sees end < start.
 func buildKEDACronTriggers(sched v1.InferCronSchedule, fallbackReplicas int32) []any {
-	desired := fallbackReplicas
+	desired := max(fallbackReplicas, 1)
 	if sched.MinReplicas != nil {
-		desired = max(*sched.MinReplicas, 0)
-	} else if sched.MaxReplicas != nil {
-		desired = max(*sched.MaxReplicas, 1)
+		desired = max(*sched.MinReplicas, 1)
 	}
 	desiredStr := strconv.Itoa(int(desired))
 	dow := formatCronDaysOfWeek(sched.DaysOfWeek)
@@ -292,11 +292,34 @@ func buildKEDACronTriggers(sched v1.InferCronSchedule, fallbackReplicas int32) [
 		}
 	}
 
+	nextDOW := func() string {
+		nextDays := make([]int32, 0, len(sched.DaysOfWeek))
+		for _, d := range sched.DaysOfWeek {
+			if d >= 0 && d <= 6 {
+				nextDays = append(nextDays, (d+1)%7)
+			}
+		}
+		return formatCronDaysOfWeek(nextDays)
+	}
+
 	if sched.StartHourUTC == sched.EndHourUTC {
-		return []any{makeTrigger(
-			fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
-			fmt.Sprintf("59 %d * * %s", (sched.StartHourUTC+23)%24, dow),
-		)}
+		if sched.StartHourUTC == 0 {
+			return []any{makeTrigger(
+				fmt.Sprintf("0 0 * * %s", dow),
+				fmt.Sprintf("59 23 * * %s", dow),
+			)}
+		}
+		nd := nextDOW()
+		return []any{
+			makeTrigger(
+				fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
+				fmt.Sprintf("59 23 * * %s", dow),
+			),
+			makeTrigger(
+				fmt.Sprintf("0 0 * * %s", nd),
+				fmt.Sprintf("59 %d * * %s", sched.StartHourUTC-1, nd),
+			),
+		}
 	}
 	if sched.StartHourUTC < sched.EndHourUTC {
 		return []any{makeTrigger(
@@ -305,21 +328,15 @@ func buildKEDACronTriggers(sched v1.InferCronSchedule, fallbackReplicas int32) [
 		)}
 	}
 	// Overnight window: split into [startHourUTC:00 .. 23:59] on dow and [00:00 .. endHourUTC:00] on next-day dow.
-	nextDays := make([]int32, 0, len(sched.DaysOfWeek))
-	for _, d := range sched.DaysOfWeek {
-		if d >= 0 && d <= 6 {
-			nextDays = append(nextDays, (d+1)%7)
-		}
-	}
-	nextDOW := formatCronDaysOfWeek(nextDays)
+	nd := nextDOW()
 	out := []any{makeTrigger(
 		fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
 		fmt.Sprintf("59 23 * * %s", dow),
 	)}
 	if sched.EndHourUTC > 0 {
 		out = append(out, makeTrigger(
-			fmt.Sprintf("0 0 * * %s", nextDOW),
-			fmt.Sprintf("0 %d * * %s", sched.EndHourUTC, nextDOW),
+			fmt.Sprintf("0 0 * * %s", nd),
+			fmt.Sprintf("0 %d * * %s", sched.EndHourUTC, nd),
 		))
 	}
 	return out
@@ -346,9 +363,16 @@ func formatCronDaysOfWeek(days []int32) string {
 	return strings.Join(parts, ",")
 }
 
-func defaultKVCacheQuery(svc *v1.InferenceDeployment, reg *EngineProfileRegistry) string {
+func defaultKVCacheQuery(svc *v1.InferenceDeployment, role string, reg *EngineProfileRegistry) string {
+	svcName := svc.Name
+	switch role {
+	case rolePrefill:
+		svcName = PrefillServiceName(svc.Name)
+	case roleDecode:
+		svcName = DecodeServiceName(svc.Name)
+	}
 	if profile, ok := resolveEngineProfile(svc, reg); ok && profile.DefaultKVCachePromQL != nil {
-		return profile.DefaultKVCachePromQL(svc.Name, svc.Namespace)
+		return profile.DefaultKVCachePromQL(svcName, svc.Namespace)
 	}
 	return ""
 }

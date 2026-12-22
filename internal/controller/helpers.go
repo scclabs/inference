@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"sync"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -37,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -292,25 +290,29 @@ func isFieldSelectorUnsupported(err error) bool {
 		strings.Contains(msg, "no index with name")
 }
 
-type indexKey struct {
-	cache cache.Cache
-	field string
-}
-
-var registeredIndexes sync.Map
-
 func ensureFieldIndex(mgr ctrl.Manager, obj client.Object, field string, extract client.IndexerFunc) error {
-	key := indexKey{cache: mgr.GetCache(), field: field}
-	if _, loaded := registeredIndexes.Load(key); loaded {
-		return nil
-	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), obj, field, extract); err != nil {
 		if !strings.Contains(err.Error(), "already exists") {
 			return err
 		}
 	}
-	registeredIndexes.Store(key, struct{}{})
 	return nil
+}
+
+func markOwnerDrift(obj client.Object, fp *FingerprintCache) {
+	if fp == nil || obj == nil {
+		return
+	}
+	if ref := metav1.GetControllerOf(obj); ref != nil {
+		fp.MarkDrift(ref.UID)
+	}
+}
+
+func childSpecOrMetaDrifted(oldObj, newObj client.Object) bool {
+	return newObj.GetGeneration() != oldObj.GetGeneration() ||
+		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+		!maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
+		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
 }
 
 func specOrMetaChangedPredicate() predicate.Predicate {
@@ -326,7 +328,7 @@ func serviceChangedPredicate() predicate.Predicate {
 		CreateFunc: func(event.CreateEvent) bool { return true },
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
 				return true
 			}
 			oldSvc, ok1 := e.ObjectOld.(*corev1.Service)
@@ -334,47 +336,65 @@ func serviceChangedPredicate() predicate.Predicate {
 			if !ok1 || !ok2 {
 				return true
 			}
-			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
-				!maps.Equal(oldSvc.Labels, newSvc.Labels) ||
-				!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
-				!equality.Semantic.DeepEqual(oldSvc.OwnerReferences, newSvc.OwnerReferences)
+			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
-func deploymentChangedPredicate() predicate.Predicate {
+// deploymentChangedPredicate wakes the owning InferenceDeployment on both spec/meta drift
+// (marking drift in FingerprintCache so external edits self-heal via SSA) and status
+// readiness transitions (WITHOUT marking drift, eliminating unnecessary SSA write storms).
+func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
 				return true
 			}
 			oldDep, ok1 := e.ObjectOld.(*appsv1.Deployment)
 			newDep, ok2 := e.ObjectNew.(*appsv1.Deployment)
 			if !ok1 || !ok2 {
-				return true
+				return false
 			}
 			return oldDep.Status.ReadyReplicas != newDep.Status.ReadyReplicas ||
-				oldDep.Status.UpdatedReplicas != newDep.Status.UpdatedReplicas
+				oldDep.Status.UpdatedReplicas != newDep.Status.UpdatedReplicas ||
+				oldDep.Status.AvailableReplicas != newDep.Status.AvailableReplicas ||
+				oldDep.Status.Replicas != newDep.Status.Replicas ||
+				oldDep.Status.ObservedGeneration != newDep.Status.ObservedGeneration
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
-func lwsChangedPredicate() predicate.Predicate {
+// lwsChangedPredicate separates LeaderWorkerSet spec/meta drift from readiness status changes.
+func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
 				return true
 			}
 			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
 			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
 			if !ok1 || !ok2 {
-				return true
+				return false
 			}
 			oldReady, _, _ := unstructured.NestedInt64(oldU.Object, "status", "readyReplicas")
 			newReady, _, _ := unstructured.NestedInt64(newU.Object, "status", "readyReplicas")
@@ -386,18 +406,26 @@ func lwsChangedPredicate() predicate.Predicate {
 	}
 }
 
-func podGroupChangedPredicate() predicate.Predicate {
+// podGroupChangedPredicate separates PodGroup spec/meta drift from queue phase status changes.
+func podGroupChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
 				return true
 			}
 			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
 			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
 			if !ok1 || !ok2 {
-				return true
+				return false
 			}
 			oldPhase, _, _ := unstructured.NestedString(oldU.Object, "status", "phase")
 			newPhase, _, _ := unstructured.NestedString(newU.Object, "status", "phase")

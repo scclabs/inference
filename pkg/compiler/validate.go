@@ -24,9 +24,15 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
+
+var allowedMultusAnnotations = map[string]struct{}{
+	"k8s.v1.cni.cncf.io/networks":        {},
+	"k8s.v1.cni.cncf.io/default-network": {},
+}
 
 var allowedSidecarTargetRoles = []string{
 	roleServing,
@@ -55,7 +61,7 @@ func ValidateInferenceDeployment(svc *v1.InferenceDeployment) error {
 	if err := validateEngineSpec(&svc.Spec.Engine); err != nil {
 		return err
 	}
-	if err := validateExtraPorts(svc.Spec.ExtraPorts); err != nil {
+	if err := validateExtraPorts(svc); err != nil {
 		return err
 	}
 	if err := validateModelAndVolumes(&svc.Spec.ModelSource, svc.Spec.Volumes); err != nil {
@@ -94,10 +100,8 @@ func validateFlavorRefs(svc *v1.InferenceDeployment) error {
 
 func validateTopologySpec(svc *v1.InferenceDeployment) error {
 	topo := svc.Spec.Topology
-	if topo.ResourcesPerWorker.ShmRatio != "" {
-		if err := validateShmRatio(topo.ResourcesPerWorker.ShmRatio); err != nil {
-			return fmt.Errorf("spec.topology.resourcesPerWorker.shmRatio: %w", err)
-		}
+	if err := validateWorkerResources("spec.topology.resourcesPerWorker", topo.ResourcesPerWorker); err != nil {
+		return err
 	}
 	if topo.Mode == v1.TopologyDisaggregated {
 		if topo.PrefillPool == nil && topo.DecodePool == nil {
@@ -109,17 +113,101 @@ func validateTopologySpec(svc *v1.InferenceDeployment) error {
 			)
 		}
 	}
-	if topo.PrefillPool != nil && topo.PrefillPool.ResourcesPerWorker.ShmRatio != "" {
-		if err := validateShmRatio(topo.PrefillPool.ResourcesPerWorker.ShmRatio); err != nil {
-			return fmt.Errorf("spec.topology.prefillPool.resourcesPerWorker.shmRatio: %w", err)
+	if topo.PrefillPool != nil {
+		err := validateWorkerResources(
+			"spec.topology.prefillPool.resourcesPerWorker", topo.PrefillPool.ResourcesPerWorker,
+		)
+		if err != nil {
+			return err
 		}
 	}
-	if topo.DecodePool != nil && topo.DecodePool.ResourcesPerWorker.ShmRatio != "" {
-		if err := validateShmRatio(topo.DecodePool.ResourcesPerWorker.ShmRatio); err != nil {
-			return fmt.Errorf("spec.topology.decodePool.resourcesPerWorker.shmRatio: %w", err)
+	if topo.DecodePool != nil {
+		err := validateWorkerResources(
+			"spec.topology.decodePool.resourcesPerWorker", topo.DecodePool.ResourcesPerWorker,
+		)
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateWorkerResources(fieldPath string, res v1.WorkerResources) error {
+	if strings.TrimSpace(res.CPU) != "" {
+		if q, err := resource.ParseQuantity(strings.TrimSpace(res.CPU)); err != nil || q.Sign() <= 0 {
+			return fmt.Errorf("%s.cpu %q must be a positive Kubernetes quantity", fieldPath, res.CPU)
+		}
+	}
+	if strings.TrimSpace(res.Memory) != "" {
+		if q, err := resource.ParseQuantity(strings.TrimSpace(res.Memory)); err != nil || q.Sign() <= 0 {
+			return fmt.Errorf("%s.memory %q must be a positive Kubernetes quantity", fieldPath, res.Memory)
+		}
+	}
+	if res.ShmRatio != "" {
+		if err := validateShmRatio(res.ShmRatio); err != nil {
+			return fmt.Errorf("%s.shmRatio: %w", fieldPath, err)
+		}
+	}
+	var accName string
+	if res.Accelerator != nil {
+		accName = strings.TrimSpace(res.Accelerator.ResourceName)
+		if accName != "" && isCoreComputeResourceName(accName) {
+			return fmt.Errorf("%s.accelerator.resourceName %q cannot be a core compute resource", fieldPath, accName)
+		}
+	}
+	if nd := res.NetworkDevice; nd != nil {
+		ndName := strings.TrimSpace(nd.ResourceName)
+		if ndName != "" {
+			if isCoreComputeResourceName(ndName) || isAcceleratorResourceName(ndName, accName) {
+				return fmt.Errorf("%s.networkDevice.resourceName %q cannot target compute or accelerator resources",
+					fieldPath, nd.ResourceName)
+			}
+		}
+		for k := range nd.Annotations {
+			if _, ok := allowedMultusAnnotations[k]; !ok {
+				return fmt.Errorf("%s.networkDevice.annotations[%q] is not an allowed Multus annotation", fieldPath, k)
+			}
+		}
+	}
+	return nil
+}
+
+func isCoreComputeResourceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case string(corev1.ResourceCPU), string(corev1.ResourceMemory),
+		string(corev1.ResourceEphemeralStorage), string(corev1.ResourcePods),
+		string(corev1.ResourceStorage):
+		return true
+	}
+	return strings.HasPrefix(lower, "hugepages-")
+}
+
+func isAcceleratorResourceName(name, explicitAccName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	if explicitAccName != "" && strings.EqualFold(lower, explicitAccName) {
+		return true
+	}
+	for _, prefix := range []string{
+		"nvidia.com/", "amd.com/", "habana.ai/", "huawei.com/", "intel.com/gpu",
+		"google.com/tpu", "aws.amazon.com/neuron", "cambricon.com/", "iluvatar.ai/", "metax-tech.com/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(lower, "/gpu") || strings.HasSuffix(lower, "/npu") || strings.HasSuffix(lower, "/tpu")
+}
+
+func isRestrictedAuxResourceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if isAcceleratorResourceName(lower, "") {
+		return true
+	}
+	return strings.HasPrefix(lower, "rdma/") || strings.HasPrefix(lower, "vpc.amazonaws.com/efa")
 }
 
 func validateShmRatio(raw string) error {
@@ -130,10 +218,12 @@ func validateShmRatio(raw string) error {
 	return nil
 }
 
-func validateExtraPorts(ports []v1.InferPort) error {
+func validateExtraPorts(svc *v1.InferenceDeployment) error {
 	seenNames := map[string]struct{}{portNameHTTP: {}}
-	seenPorts := map[string]struct{}{}
-	for i, p := range ports {
+	seenPorts := map[string]struct{}{
+		fmt.Sprintf("%s:%d", corev1.ProtocolTCP, EffectiveServingPort(svc)): {},
+	}
+	for i, p := range svc.Spec.ExtraPorts {
 		name := strings.TrimSpace(p.Name)
 		if name == "" || strings.ContainsAny(name, "\x00\r\n \t") {
 			return fmt.Errorf("spec.extraPorts[%d].name %q is invalid", i, p.Name)
@@ -162,13 +252,15 @@ func validateExtraPorts(ports []v1.InferPort) error {
 }
 
 func validateAuxiliaryContainers(svc *v1.InferenceDeployment) error {
-	seenInit := map[string]struct{}{"model-fetcher": {}}
+	seenContainers := map[string]struct{}{
+		containerNameEngine: {},
+		"model-fetcher":     {},
+	}
 	for i, c := range svc.Spec.InitContainers {
-		if err := validateAuxContainer(fmt.Sprintf("spec.initContainers[%d]", i), c, seenInit); err != nil {
+		if err := validateAuxContainer(fmt.Sprintf("spec.initContainers[%d]", i), c, seenContainers); err != nil {
 			return err
 		}
 	}
-	seenSidecar := map[string]struct{}{containerNameEngine: {}}
 	for i, sc := range svc.Spec.Sidecars {
 		for j, role := range sc.TargetRoles {
 			r := strings.TrimSpace(role)
@@ -177,7 +269,8 @@ func validateAuxiliaryContainers(svc *v1.InferenceDeployment) error {
 					i, j, role, allowedSidecarTargetRoles)
 			}
 		}
-		if err := validateAuxContainer(fmt.Sprintf("spec.sidecars[%d].container", i), sc.Container, seenSidecar); err != nil {
+		pathPrefix := fmt.Sprintf("spec.sidecars[%d].container", i)
+		if err := validateAuxContainer(pathPrefix, sc.Container, seenContainers); err != nil {
 			return err
 		}
 	}
@@ -199,6 +292,24 @@ func validateAuxContainer(pathPrefix string, c corev1.Container, seen map[string
 	if err := validateAuxContainerSecurityContext(pathPrefix, c.SecurityContext); err != nil {
 		return err
 	}
+	for i, p := range c.Ports {
+		if p.HostPort != 0 || strings.TrimSpace(p.HostIP) != "" {
+			return fmt.Errorf("%s.ports[%d] cannot set hostPort or hostIP", pathPrefix, i)
+		}
+	}
+	if len(c.VolumeDevices) > 0 {
+		return fmt.Errorf("%s.volumeDevices is forbidden", pathPrefix)
+	}
+	for rName := range c.Resources.Requests {
+		if isRestrictedAuxResourceName(string(rName)) {
+			return fmt.Errorf("%s.resources.requests[%q] cannot request accelerator or fabric devices", pathPrefix, rName)
+		}
+	}
+	for rName := range c.Resources.Limits {
+		if isRestrictedAuxResourceName(string(rName)) {
+			return fmt.Errorf("%s.resources.limits[%q] cannot request accelerator or fabric devices", pathPrefix, rName)
+		}
+	}
 	for i, cmd := range c.Command {
 		if strings.ContainsAny(cmd, "\x00\r\n") || strings.Contains(cmd, "$(") {
 			return fmt.Errorf("%s.command[%d] contains forbidden control characters or $(...) substitution", pathPrefix, i)
@@ -209,10 +320,24 @@ func validateAuxContainer(pathPrefix string, c corev1.Container, seen map[string
 			return fmt.Errorf("%s.args[%d] contains forbidden control characters or $(...) substitution", pathPrefix, i)
 		}
 	}
+	seenPaths := make(map[string]struct{}, len(c.VolumeMounts))
 	for i, vm := range c.VolumeMounts {
+		if vm.Name == DefaultCredentialsVolumeName {
+			return fmt.Errorf("%s.volumeMounts[%d] cannot mount reserved credentials volume %q",
+				pathPrefix, i, DefaultCredentialsVolumeName)
+		}
+		if vm.Name == DefaultModelVolumeName && !vm.ReadOnly {
+			return fmt.Errorf("%s.volumeMounts[%d] mounting %q must be readOnly",
+				pathPrefix, i, DefaultModelVolumeName)
+		}
 		if err := validateContainerMountPath(vm.MountPath); err != nil {
 			return fmt.Errorf("%s.volumeMounts[%d].mountPath: %w", pathPrefix, i, err)
 		}
+		cleaned := path.Clean(vm.MountPath)
+		if _, dup := seenPaths[cleaned]; dup {
+			return fmt.Errorf("%s.volumeMounts[%d].mountPath %q is duplicated", pathPrefix, i, vm.MountPath)
+		}
+		seenPaths[cleaned] = struct{}{}
 		if vm.SubPath != "" {
 			if err := validateVolumeSubPath(vm.SubPath); err != nil {
 				return fmt.Errorf("%s.volumeMounts[%d].subPath: %w", pathPrefix, i, err)
@@ -238,11 +363,23 @@ func validateAuxContainerSecurityContext(pathPrefix string, sc *corev1.SecurityC
 	if sc.SeccompProfile != nil && sc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
 		return fmt.Errorf("%s.securityContext.seccompProfile.type=Unconfined is forbidden", pathPrefix)
 	}
+	if sc.AppArmorProfile != nil && sc.AppArmorProfile.Type != corev1.AppArmorProfileTypeRuntimeDefault {
+		return fmt.Errorf("%s.securityContext.appArmorProfile.type=%q is forbidden", pathPrefix, sc.AppArmorProfile.Type)
+	}
+	if sc.WindowsOptions != nil {
+		return fmt.Errorf("%s.securityContext.windowsOptions is forbidden", pathPrefix)
+	}
 	if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
 		return fmt.Errorf("%s.securityContext.procMount=Unmasked is forbidden", pathPrefix)
 	}
+	if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
+		return fmt.Errorf("%s.securityContext.runAsNonRoot=false is forbidden", pathPrefix)
+	}
 	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
 		return fmt.Errorf("%s.securityContext.runAsUser=0 (root) is forbidden", pathPrefix)
+	}
+	if sc.RunAsGroup != nil && *sc.RunAsGroup == 0 {
+		return fmt.Errorf("%s.securityContext.runAsGroup=0 (root) is forbidden", pathPrefix)
 	}
 	if sc.SELinuxOptions != nil {
 		return fmt.Errorf("%s.securityContext.seLinuxOptions is forbidden", pathPrefix)
@@ -354,8 +491,16 @@ func validateModelAndVolumes(src *v1.ModelSource, volumes []v1.InferVolume) erro
 		}
 	}
 	seenVolumes := make(map[string]struct{}, len(volumes))
+	seenMountPaths := make(map[string]struct{}, len(volumes)+1)
+	if src.OCIImage != "" || src.PVC != nil || src.ExternalRef != nil || strings.TrimSpace(src.StorageURI) != "" {
+		mp := src.MountPath
+		if mp == "" {
+			mp = DefaultModelMountPath
+		}
+		seenMountPaths[path.Clean(mp)] = struct{}{}
+	}
 	for i, vol := range volumes {
-		if err := validateInferVolume(i, vol, seenVolumes); err != nil {
+		if err := validateInferVolume(i, vol, seenVolumes, seenMountPaths); err != nil {
 			return err
 		}
 	}
@@ -430,6 +575,24 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 	if as == nil {
 		return nil
 	}
+	if as.MinReplicas != nil && *as.MinReplicas < 0 {
+		return fmt.Errorf("%s.minReplicas must be >= 0", fieldPath)
+	}
+	if as.MaxReplicas < 0 {
+		return fmt.Errorf("%s.maxReplicas must be >= 0", fieldPath)
+	}
+	if as.MinReplicas != nil && as.MaxReplicas > 0 && *as.MinReplicas > as.MaxReplicas {
+		return fmt.Errorf("%s.minReplicas (%d) cannot exceed maxReplicas (%d)", fieldPath, *as.MinReplicas, as.MaxReplicas)
+	}
+	if as.ScaleUpQueueDepthThreshold < 0 {
+		return fmt.Errorf("%s.scaleUpQueueDepthThreshold must be >= 0", fieldPath)
+	}
+	if as.ScaleUpKVCacheThresholdPercent < 0 || as.ScaleUpKVCacheThresholdPercent > 100 {
+		return fmt.Errorf("%s.scaleUpKVCacheThresholdPercent must be in [0, 100]", fieldPath)
+	}
+	if as.StabilizationWindowSeconds < 0 {
+		return fmt.Errorf("%s.stabilizationWindowSeconds must be >= 0", fieldPath)
+	}
 	if strings.TrimSpace(as.PrometheusAddress) != "" {
 		if err := ValidatePrometheusAddress(as.PrometheusAddress); err != nil {
 			return fmt.Errorf("%s.prometheusAddress: %w", fieldPath, err)
@@ -442,6 +605,15 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 		if sched.EndHourUTC < 0 || sched.EndHourUTC > 23 {
 			return fmt.Errorf("%s.cronSchedules[%d].endHourUTC must be in [0, 23]", fieldPath, i)
 		}
+		if sched.MinReplicas != nil && *sched.MinReplicas < 1 {
+			return fmt.Errorf("%s.cronSchedules[%d].minReplicas must be >= 1", fieldPath, i)
+		}
+		if sched.MaxReplicas != nil && *sched.MaxReplicas < 1 {
+			return fmt.Errorf("%s.cronSchedules[%d].maxReplicas must be >= 1", fieldPath, i)
+		}
+		if sched.MinReplicas != nil && sched.MaxReplicas != nil && *sched.MinReplicas > *sched.MaxReplicas {
+			return fmt.Errorf("%s.cronSchedules[%d].minReplicas cannot exceed maxReplicas", fieldPath, i)
+		}
 		for j, dow := range sched.DaysOfWeek {
 			if dow < 0 || dow > 6 {
 				return fmt.Errorf("%s.cronSchedules[%d].daysOfWeek[%d] must be in [0, 6]", fieldPath, i, j)
@@ -451,7 +623,7 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 	return nil
 }
 
-func validateInferVolume(i int, vol v1.InferVolume, seen map[string]struct{}) error {
+func validateInferVolume(i int, vol v1.InferVolume, seen, seenPaths map[string]struct{}) error {
 	name := strings.TrimSpace(vol.Name)
 	if name == "" {
 		return fmt.Errorf("spec.volumes[%d].name must not be empty", i)
@@ -466,6 +638,11 @@ func validateInferVolume(i int, vol v1.InferVolume, seen map[string]struct{}) er
 	if err := validateContainerMountPath(vol.MountPath); err != nil {
 		return fmt.Errorf("spec.volumes[%d].mountPath: %w", i, err)
 	}
+	cleanedPath := path.Clean(vol.MountPath)
+	if _, dup := seenPaths[cleanedPath]; dup {
+		return fmt.Errorf("spec.volumes[%d].mountPath %q collides with an existing mountPath", i, vol.MountPath)
+	}
+	seenPaths[cleanedPath] = struct{}{}
 	if vol.SubPath != "" {
 		if err := validateVolumeSubPath(vol.SubPath); err != nil {
 			return fmt.Errorf("spec.volumes[%d].subPath: %w", i, err)
@@ -502,7 +679,7 @@ func validateInferVolume(i int, vol v1.InferVolume, seen map[string]struct{}) er
 func validateStorageURI(uri string) error {
 	trimmed := strings.TrimSpace(uri)
 	if trimmed == "" {
-		return nil
+		return fmt.Errorf("must not be whitespace-only")
 	}
 	if strings.ContainsAny(trimmed, "\x00\r\n \t'\"`$;|&<>") {
 		return fmt.Errorf("contains forbidden characters")
@@ -566,13 +743,14 @@ var forbiddenMountPrefixes = []string{
 	"/usr",
 	"/lib",
 	"/lib64",
+	"/run",
 	"/var/run/secrets",
 	DefaultCredentialsMountPath,
 }
 
 func validateContainerMountPath(mountPath string) error {
-	if strings.ContainsAny(mountPath, "\x00\r\n") {
-		return fmt.Errorf("must not contain control characters")
+	if strings.ContainsAny(mountPath, "\x00\r\n") || strings.Contains(mountPath, "$(") {
+		return fmt.Errorf("must not contain control characters or $(...) substitution")
 	}
 	if !strings.HasPrefix(mountPath, "/") {
 		return fmt.Errorf("must be an absolute path, got %q", mountPath)

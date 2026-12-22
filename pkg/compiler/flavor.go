@@ -103,16 +103,18 @@ func mergeWorkerResourcesWithFlavor(base v1.WorkerResources, flavor *FlavorSpec)
 			out.NetworkDevice = flavor.NetworkDevice.DeepCopy()
 		} else {
 			nd := out.NetworkDevice.DeepCopy()
-			if nd.ResourceName == "" && flavor.NetworkDevice.ResourceName != "" {
+			// Cluster flavor defines authoritative fabric resource, count, mode, and CNI annotations
+			// so tenant specs cannot inflate fabric quotas or hijack flavor-curated Multus networks.
+			if flavor.NetworkDevice.ResourceName != "" {
 				nd.ResourceName = flavor.NetworkDevice.ResourceName
 			}
-			if nd.Count == 0 && flavor.NetworkDevice.Count > 0 {
+			if flavor.NetworkDevice.Count > 0 {
 				nd.Count = flavor.NetworkDevice.Count
 			}
-			if nd.Mode == "" && flavor.NetworkDevice.Mode != "" {
+			if flavor.NetworkDevice.Mode != "" {
 				nd.Mode = flavor.NetworkDevice.Mode
 			}
-			nd.Annotations = mergeStringMaps(flavor.NetworkDevice.Annotations, nd.Annotations)
+			nd.Annotations = mergeStringMaps(nd.Annotations, flavor.NetworkDevice.Annotations)
 			nd.EnvOverrides = mergeStringMaps(flavor.NetworkDevice.EnvOverrides, nd.EnvOverrides)
 			out.NetworkDevice = nd
 		}

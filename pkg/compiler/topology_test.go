@@ -453,6 +453,11 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 		if labels["kueue.x-k8s.io/priority-class"] != svc.Labels["kueue.x-k8s.io/priority-class"] {
 			t.Errorf("role %s: propagated kueue label was dropped: %#v", role, labels)
 		}
+		if role == roleEPP {
+			if labels[v1.LabelFlavor] != "" || labels[v1.LabelQueueName] != "" {
+				t.Errorf("role epp must not inherit GPU flavor or Kueue queue labels: %#v", labels)
+			}
+		}
 	}
 
 	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]

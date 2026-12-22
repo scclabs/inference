@@ -214,6 +214,14 @@ func (f *FingerprintCache) MarkDrift(uid types.UID) {
 		s.slots[idx].inUse = false
 		s.freeList = append(s.freeList, idx)
 	}
+	if len(s.drifted) >= s.capacity {
+		for k := range s.drifted {
+			delete(s.drifted, k)
+			if len(s.drifted) < s.capacity {
+				break
+			}
+		}
+	}
 	s.drifted[uid] = struct{}{}
 	s.mu.Unlock()
 }

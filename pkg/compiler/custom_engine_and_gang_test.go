@@ -200,7 +200,7 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 		t.Errorf("pd-router must carry LabelServing=true: %+v", router.Spec.Template.Labels)
 	}
 
-	pdSvcs := renderDisaggregatedPoolServices(svc, RevisionHash(svc), RenderOptions{})
+	pdSvcs := renderDisaggregatedPoolServices(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
 	if len(pdSvcs) != 2 || pdSvcs[0].Name != PrefillServiceName(svc.Name) || pdSvcs[1].Name != DecodeServiceName(svc.Name) {
 		t.Fatalf("unexpected disaggregated pool services: %+v", pdSvcs)
 	}

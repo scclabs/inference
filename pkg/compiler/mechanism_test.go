@@ -236,17 +236,20 @@ func TestNetworkPolicyExtraIngressRulesIsolateExtraPorts(t *testing.T) {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
 	np := testRenderNetworkPolicy(svc)
-	if np == nil || len(np.Spec.Ingress) != 3 {
-		t.Fatalf("expected 3 ingress rules (same-ns, allowedNS, extraPeer), got %+v", np)
+	if np == nil || len(np.Spec.Ingress) != 4 {
+		t.Fatalf("expected 4 ingress rules (intra-deploy, same-ns serving, allowedNS, extraPeer), got %+v", np)
 	}
 
-	// Ordinary allowedIngressNamespaces strictly exposes only servingPort (8000).
+	// Same-namespace unrelated pods and ordinary allowedIngressNamespaces strictly expose only servingPort (8000).
 	if len(np.Spec.Ingress[1].Ports) != 1 || np.Spec.Ingress[1].Ports[0].Port.IntVal != 8000 {
-		t.Errorf("allowedIngressNamespaces ports = %+v, want only 8000", np.Spec.Ingress[1].Ports)
+		t.Errorf("same-namespace ports = %+v, want only 8000", np.Spec.Ingress[1].Ports)
+	}
+	if len(np.Spec.Ingress[2].Ports) != 1 || np.Spec.Ingress[2].Ports[0].Port.IntVal != 8000 {
+		t.Errorf("allowedIngressNamespaces ports = %+v, want only 8000", np.Spec.Ingress[2].Ports)
 	}
 
 	// ExtraIngressRule exposes servingPort + extraPorts only to rl-trainer + podSelector app=verl.
-	peerRule := np.Spec.Ingress[2]
+	peerRule := np.Spec.Ingress[3]
 	if len(peerRule.From) != 1 ||
 		peerRule.From[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "rl-trainer" ||
 		peerRule.From[0].PodSelector.MatchLabels["app"] != "verl" {

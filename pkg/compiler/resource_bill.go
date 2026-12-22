@@ -18,6 +18,7 @@ package compiler
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -88,15 +89,17 @@ func CalculateResourceBill(
 	var totalMilliCPU int64
 	var totalMemBytes int64
 
+	var desiredTotalPods64 int64
+	var desiredEnginePods64 int64
 	for _, rp := range plans {
-		rb := buildRoleResourceBill(rp)
+		rb := buildRoleResourceBillForService(dep, rp)
 		out.Roles = append(out.Roles, rb)
 
 		desiredPods := int64(rp.DesiredReplicas) * int64(rp.PodsPerReplica)
 		maxPods := int64(rp.MaxReplicas) * int64(rp.PodsPerReplica)
-		out.DesiredTotalPods += int32(desiredPods)
+		desiredTotalPods64 += desiredPods
 		if rp.IsEngineWorker {
-			out.DesiredPods += int32(desiredPods)
+			desiredEnginePods64 += desiredPods
 		}
 		totalMilliCPU += rb.CPUPerPod.MilliValue() * desiredPods
 		totalMemBytes += rb.MemoryPerPod.Value() * desiredPods
@@ -113,10 +116,67 @@ func CalculateResourceBill(
 			out.DesiredNetworkDevices[rb.NetworkDeviceName] += int64(rb.NetworkDevicesPerPod) * desiredPods
 		}
 	}
+	out.DesiredTotalPods = clampInt32(desiredTotalPods64)
+	out.DesiredPods = clampInt32(desiredEnginePods64)
 
 	out.DesiredCPU = *resource.NewMilliQuantity(totalMilliCPU, resource.DecimalSI)
 	out.DesiredMemory = *resource.NewQuantity(totalMemBytes, resource.BinarySI)
 	return out, nil
+}
+
+func clampInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < 0 {
+		return 0
+	}
+	return int32(v)
+}
+
+func buildRoleResourceBillForService(svc *v1.InferenceDeployment, rp RolePlan) RoleResourceBill {
+	rb := buildRoleResourceBill(rp)
+	if svc == nil || !rp.IsEngineWorker {
+		return rb
+	}
+	// Account for auxiliary sidecar/initContainer CPU and Memory requests using
+	// Kubernetes effective Pod sizing: max(engine + sum(sidecars), max(initContainers)).
+	effectiveCPU := rb.CPUPerPod.MilliValue()
+	effectiveMem := rb.MemoryPerPod.Value()
+	for _, sc := range svc.Spec.Sidecars {
+		if !sidecarMatchesRole(sc.TargetRoles, rp.Role, "") {
+			continue
+		}
+		cCPU, cMem := containerComputeRequest(sc.Container.Resources)
+		effectiveCPU += cCPU
+		effectiveMem += cMem
+	}
+	for _, ic := range svc.Spec.InitContainers {
+		cCPU, cMem := containerComputeRequest(ic.Resources)
+		if cCPU > effectiveCPU {
+			effectiveCPU = cCPU
+		}
+		if cMem > effectiveMem {
+			effectiveMem = cMem
+		}
+	}
+	rb.CPUPerPod = *resource.NewMilliQuantity(effectiveCPU, resource.DecimalSI)
+	rb.MemoryPerPod = *resource.NewQuantity(effectiveMem, resource.BinarySI)
+	return rb
+}
+
+func containerComputeRequest(res corev1.ResourceRequirements) (milliCPU, memBytes int64) {
+	if q, ok := res.Requests[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+		milliCPU = q.MilliValue()
+	} else if q, ok := res.Limits[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+		milliCPU = q.MilliValue()
+	}
+	if q, ok := res.Requests[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+		memBytes = q.Value()
+	} else if q, ok := res.Limits[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+		memBytes = q.Value()
+	}
+	return milliCPU, memBytes
 }
 
 func buildRoleResourceBill(rp RolePlan) RoleResourceBill {

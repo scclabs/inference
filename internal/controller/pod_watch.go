@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -86,6 +87,18 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 			Transform: stripCacheMetadata,
 		},
 		&networkingv1.NetworkPolicy{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&corev1.ServiceAccount{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&rbacv1.Role{}: {
+			Label:     managedSelector,
+			Transform: stripCacheMetadata,
+		},
+		&rbacv1.RoleBinding{}: {
 			Label:     managedSelector,
 			Transform: stripCacheMetadata,
 		},
@@ -367,6 +380,7 @@ func podHealthChanged(oldObject, newObject client.Object) bool {
 	}
 	if oldPod.Status.Phase != newPod.Status.Phase ||
 		oldPod.Spec.NodeName != newPod.Spec.NodeName ||
+		oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
 		oldPod.Labels[v1.LabelIsolate] != newPod.Labels[v1.LabelIsolate] ||
 		oldPod.Labels[v1.LabelServing] != newPod.Labels[v1.LabelServing] {
 		return true

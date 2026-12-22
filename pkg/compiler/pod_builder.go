@@ -707,7 +707,7 @@ func buildWorkerVolumesAndInits(
 			},
 		})
 		mounts = append(mounts, corev1.VolumeMount{
-			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: effectiveSubPath, ReadOnly: true,
+			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: mount.SubPath, ReadOnly: true,
 		})
 	case mount.PVCName != "":
 		volumes = append(volumes, corev1.Volume{
@@ -721,7 +721,7 @@ func buildWorkerVolumesAndInits(
 		mounts = append(mounts, corev1.VolumeMount{
 			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: effectiveSubPath, ReadOnly: true,
 		})
-	case svc.Spec.ModelSource.StorageURI != "":
+	case strings.TrimSpace(svc.Spec.ModelSource.StorageURI) != "":
 		fetcher, err := buildModelFetcherInitContainer(svc, mountPath, opts)
 		if err != nil {
 			return nil, nil, nil, err
@@ -835,6 +835,15 @@ func buildExtraVolume(ev v1.InferVolume) (corev1.Volume, corev1.VolumeMount) {
 	return vol, vm
 }
 
+const (
+	envInferenceName              = "INFERENCE_NAME"
+	envInferenceNamespace         = "INFERENCE_NAMESPACE"
+	envInferenceRole              = "INFERENCE_ROLE"
+	envInferenceModelPath         = "INFERENCE_MODEL_PATH"
+	envInferenceServingPort       = "INFERENCE_SERVING_PORT"
+	envInferenceKVTransferBackend = "INFERENCE_KV_TRANSFER_BACKEND"
+)
+
 func buildEngineEnvWithOptions(
 	svc *v1.InferenceDeployment,
 	rp RolePlan,
@@ -858,7 +867,7 @@ func buildEngineEnvWithOptions(
 		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && saltEnvVar != "" && ev.Name == saltEnvVar {
 			return
 		}
-		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == "INFERENCE_KV_TRANSFER_BACKEND" {
+		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == envInferenceKVTransferBackend {
 			return
 		}
 		userNames[ev.Name] = struct{}{}
@@ -875,11 +884,22 @@ func buildEngineEnvWithOptions(
 	}
 
 	defaults := []corev1.EnvVar{
-		{Name: "INFERENCE_NAME", Value: svc.Name},
-		{Name: "INFERENCE_NAMESPACE", Value: svc.Namespace},
-		{Name: "INFERENCE_ROLE", Value: rp.Role},
-		{Name: "INFERENCE_MODEL_PATH", Value: mountPath},
-		{Name: "INFERENCE_SERVING_PORT", Value: strconv.Itoa(int(servingPort))},
+		{Name: envInferenceName, Value: svc.Name},
+		{Name: envInferenceNamespace, Value: svc.Namespace},
+		{Name: envInferenceRole, Value: rp.Role},
+		{Name: envInferenceModelPath, Value: mountPath},
+		{Name: envInferenceServingPort, Value: strconv.Itoa(int(servingPort))},
+	}
+	defaultNames := map[string]struct{}{
+		envInferenceName:              {},
+		envInferenceNamespace:         {},
+		envInferenceRole:              {},
+		envInferenceModelPath:         {},
+		envInferenceServingPort:       {},
+		envInferenceKVTransferBackend: {},
+	}
+	if saltEnvVar != "" {
+		defaultNames[saltEnvVar] = struct{}{}
 	}
 	if netDev.Enabled {
 		if len(netDev.EnvOverrides) > 0 {
@@ -889,6 +909,9 @@ func buildEngineEnvWithOptions(
 			}
 			slices.Sort(keys)
 			for _, k := range keys {
+				if _, reserved := defaultNames[k]; reserved {
+					continue
+				}
 				defaults = append(defaults, corev1.EnvVar{Name: k, Value: netDev.EnvOverrides[k]})
 			}
 		} else if netDev.ResourceName == rdmaResourceKey {
@@ -909,7 +932,7 @@ func buildEngineEnvWithOptions(
 	}
 	if svc.Spec.Topology.KVTransferBackend != "" {
 		env = append(env, corev1.EnvVar{
-			Name:  "INFERENCE_KV_TRANSFER_BACKEND",
+			Name:  envInferenceKVTransferBackend,
 			Value: svc.Spec.Topology.KVTransferBackend,
 		})
 	}
@@ -966,17 +989,34 @@ func hardenAuxiliaryContainer(
 	defaultProcMount := corev1.DefaultProcMount
 	c.SecurityContext.AllowPrivilegeEscalation = new(false)
 	c.SecurityContext.Privileged = new(false)
+	c.SecurityContext.RunAsNonRoot = new(true)
 	c.SecurityContext.ProcMount = &defaultProcMount
 	c.SecurityContext.SELinuxOptions = nil
+	c.SecurityContext.WindowsOptions = nil
+	c.SecurityContext.AppArmorProfile = nil
 	c.SecurityContext.SeccompProfile = &corev1.SeccompProfile{
 		Type: corev1.SeccompProfileTypeRuntimeDefault,
 	}
 	if c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser == 0 {
 		c.SecurityContext.RunAsUser = nil
 	}
+	if c.SecurityContext.RunAsGroup != nil && *c.SecurityContext.RunAsGroup == 0 {
+		c.SecurityContext.RunAsGroup = nil
+	}
 	c.SecurityContext.Capabilities = &corev1.Capabilities{
 		Drop: []corev1.Capability{capDropAll},
 	}
+	filteredMounts := c.VolumeMounts[:0]
+	for _, vm := range c.VolumeMounts {
+		if vm.Name == DefaultCredentialsVolumeName {
+			continue
+		}
+		if vm.Name == DefaultModelVolumeName {
+			vm.ReadOnly = true
+		}
+		filteredMounts = append(filteredMounts, vm)
+	}
+	c.VolumeMounts = filteredMounts
 	if shareVolumes && len(sharedMounts) > 0 {
 		existingPaths := make(map[string]struct{}, len(c.VolumeMounts))
 		for _, vm := range c.VolumeMounts {
@@ -1014,8 +1054,12 @@ func workloadLabelsWithOptions(svc *v1.InferenceDeployment, role, rev string, op
 	if len(prefixes) == 0 {
 		prefixes = DefaultPropagateLabelPrefixes
 	}
+	engineRole := isEngineWorkerRole(role)
 	out := make(map[string]string, 8+len(svc.Labels))
 	for k, v := range svc.Labels {
+		if !engineRole && k == v1.LabelQueueName {
+			continue
+		}
 		for _, p := range prefixes {
 			if p != "" && strings.HasPrefix(k, p) {
 				out[k] = v
@@ -1023,15 +1067,17 @@ func workloadLabelsWithOptions(svc *v1.InferenceDeployment, role, rev string, op
 			}
 		}
 	}
-	flavorName := RoleFlavorName(svc, role)
-	if flavorName != "" {
-		out[v1.LabelFlavor] = flavorName
-		if key := strings.TrimSpace(opts.ExtraFlavorLabelKey); key != "" {
-			out[key] = flavorName
+	if engineRole {
+		flavorName := RoleFlavorName(svc, role)
+		if flavorName != "" {
+			out[v1.LabelFlavor] = flavorName
+			if key := strings.TrimSpace(opts.ExtraFlavorLabelKey); key != "" {
+				out[key] = flavorName
+			}
 		}
-	}
-	if svc.Spec.QueueName != "" {
-		out[v1.LabelQueueName] = svc.Spec.QueueName
+		if svc.Spec.QueueName != "" {
+			out[v1.LabelQueueName] = svc.Spec.QueueName
+		}
 	}
 	out[v1.LabelManagedBy] = v1.ManagedBy
 	out[v1.LabelAppName] = svc.Name
@@ -1183,6 +1229,7 @@ func buildModelFetcherInitContainer(
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false),
 			ReadOnlyRootFilesystem:   new(true),
+			RunAsNonRoot:             new(true),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 		},
 	}, nil

@@ -264,6 +264,7 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 		}
 		patched.Labels[v1.LabelIsolate] = labelTrue
 		delete(patched.Labels, v1.LabelServing)
+		delete(patched.Labels, v1.LabelPDRole)
 		if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("isolate faulty Pod %s: %w", pod.Name, err)
 		}

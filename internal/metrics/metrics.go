@@ -208,13 +208,23 @@ func NormalizeHardwareFaultReason(raw string) string {
 	}
 }
 
+// NormalizeEngineLabel bounds the Prometheus engine label to known built-in engine
+// types (mapping arbitrary tenant strings to "other") to prevent metric cardinality explosion.
+func NormalizeEngineLabel(et v1.EngineType) string {
+	switch et {
+	case "", v1.EngineVLLM:
+		return string(v1.EngineVLLM)
+	case v1.EngineVLLMMP, v1.EngineSGLang, v1.EngineTriton, v1.EngineCustom:
+		return string(et)
+	default:
+		return "other"
+	}
+}
+
 // ObserveDeploymentStatus updates Prometheus gauges for an InferenceDeployment without
 // leaking stale label tuples on capacity_policy or engine mutations.
 func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
-	engine := string(svc.Spec.Engine.Type)
-	if engine == "" {
-		engine = string(v1.EngineVLLM)
-	}
+	engine := NormalizeEngineLabel(svc.Spec.Engine.Type)
 	capacityPolicy := string(svc.Spec.Scheduling.CapacityPolicy)
 	if capacityPolicy == "" {
 		capacityPolicy = string(v1.CapacityPolicyGuaranteed)

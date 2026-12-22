@@ -38,14 +38,17 @@ import (
 )
 
 type workloadReadiness struct {
-	readyReplicas   int32
-	allRolesReady   bool
-	rollingOut      bool
-	pdRouterEnabled bool
-	pdRouterReady   bool
-	queuePending    bool
-	queueMessage    string
-	roles           []v1.RoleStatus
+	readyReplicas         int32
+	desiredPods           int32
+	hasAutoscaledRole     bool
+	hasPositiveEngineRole bool
+	allRolesReady         bool
+	rollingOut            bool
+	pdRouterEnabled       bool
+	pdRouterReady         bool
+	queuePending          bool
+	queueMessage          string
+	roles                 []v1.RoleStatus
 }
 
 func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
@@ -57,14 +60,13 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 		allRolesReady: len(plans) > 0,
 		roles:         make([]v1.RoleStatus, 0, len(plans)),
 	}
-	hasPositiveEngineRole := false
 	for _, rp := range plans {
 		if !rp.IsEngineWorker {
 			r.observePDRouterReadiness(ctx, svc, rp, &out)
 			continue
 		}
-		if rp.DesiredReplicas > 0 {
-			hasPositiveEngineRole = true
+		if rp.Autoscaling != nil {
+			out.hasAutoscaledRole = true
 		}
 		if rp.WorkloadKind == compiler.WorkloadKindLeaderWorkerSet {
 			if err := r.observeLWSRoleReadiness(ctx, svc.Namespace, rp, &out); err != nil {
@@ -74,7 +76,7 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 		}
 		r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, &out)
 	}
-	if !hasPositiveEngineRole {
+	if !out.hasPositiveEngineRole {
 		out.allRolesReady = false
 	}
 	if !out.pdRouterEnabled {
@@ -136,6 +138,7 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	rp compiler.RolePlan,
 	out *workloadReadiness,
 ) error {
+	desiredGroups := rp.DesiredReplicas
 	var readyGroups, updatedGroups int32
 	if !r.DisableLWSIntegration {
 		cur := &unstructured.Unstructured{}
@@ -145,6 +148,11 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 			return err
 		}
 		if err == nil {
+			if rp.Autoscaling != nil {
+				if liveRep, found, _ := unstructured.NestedInt64(cur.Object, "spec", "replicas"); found && liveRep >= 0 {
+					desiredGroups = int32(liveRep)
+				}
+			}
 			rg, _, nErr := unstructured.NestedInt64(cur.Object, "status", "readyReplicas")
 			if nErr != nil {
 				return nErr
@@ -153,18 +161,22 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 			readyGroups, updatedGroups = int32(rg), int32(ug)
 		}
 	}
+	if desiredGroups > 0 {
+		out.hasPositiveEngineRole = true
+	}
+	out.desiredPods += desiredGroups * rp.PodsPerReplica
 	out.readyReplicas += readyGroups * rp.PodsPerReplica
-	if rp.DesiredReplicas > 0 && readyGroups < rp.DesiredReplicas {
+	if desiredGroups > 0 && readyGroups < desiredGroups {
 		out.allRolesReady = false
 	}
-	if rp.DesiredReplicas > 0 && readyGroups > 0 && updatedGroups > 0 && updatedGroups < rp.DesiredReplicas {
+	if desiredGroups > 0 && readyGroups > 0 && updatedGroups > 0 && updatedGroups < desiredGroups {
 		out.rollingOut = true
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
 		WorkloadKind:    rp.WorkloadKind,
 		Flavor:          rp.FlavorName,
-		DesiredReplicas: rp.DesiredReplicas,
+		DesiredReplicas: desiredGroups,
 		ReadyReplicas:   readyGroups,
 		UpdatedReplicas: updatedGroups,
 	})
@@ -177,8 +189,12 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 	rp compiler.RolePlan,
 	out *workloadReadiness,
 ) {
+	desired := rp.DesiredReplicas
 	var depReady, depUpdated int32
 	if cur, ok := r.readOwnedDeployment(ctx, namespace, rp.WorkloadName); ok {
+		if rp.Autoscaling != nil && cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 0 {
+			desired = *cur.Spec.Replicas
+		}
 		depReady = cur.Status.ReadyReplicas
 		depUpdated = cur.Status.UpdatedReplicas
 		out.readyReplicas += depReady
@@ -186,14 +202,18 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 			out.rollingOut = true
 		}
 	}
-	if rp.DesiredReplicas > 0 && depReady < rp.DesiredReplicas {
+	if desired > 0 {
+		out.hasPositiveEngineRole = true
+	}
+	out.desiredPods += desired
+	if desired > 0 && depReady < desired {
 		out.allRolesReady = false
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
 		WorkloadKind:    rp.WorkloadKind,
 		Flavor:          rp.FlavorName,
-		DesiredReplicas: rp.DesiredReplicas,
+		DesiredReplicas: desired,
 		ReadyReplicas:   depReady,
 		UpdatedReplicas: depUpdated,
 	})
@@ -225,8 +245,19 @@ func isDeploymentRollingOut(dep *appsv1.Deployment) bool {
 	if dep == nil || dep.Spec.Replicas == nil || *dep.Spec.Replicas <= 0 {
 		return false
 	}
+	if dep.Status.ReadyReplicas == 0 {
+		return false
+	}
 	desired := *dep.Spec.Replicas
-	return dep.Status.ReadyReplicas > 0 && dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired
+	if dep.Generation > 0 && dep.Status.ObservedGeneration > 0 && dep.Status.ObservedGeneration < dep.Generation {
+		return true
+	}
+	if dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired {
+		return true
+	}
+	// Detect replicas=1 or final surge rollouts where UpdatedReplicas == desired while
+	// both old and new ReplicaSets coexist (Replicas > UpdatedReplicas).
+	return dep.Status.UpdatedReplicas > 0 && dep.Status.Replicas > dep.Status.UpdatedReplicas
 }
 
 func (r *InferenceDeploymentReconciler) recordRuntimeConditions(
@@ -326,6 +357,10 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	case autoStopped:
 		svc.Status.Phase = v1.DeploymentPhaseStopped
 		svc.Status.Message = autoStopMsg
+		// Clear ReadySince and LastActiveTime on auto-stop so waking the deployment later
+		// does not immediately re-trigger TTL/idle auto-stop before new Pods become ready.
+		svc.Status.ReadySince = nil
+		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condLifecycleAutoStopped, Status: metav1.ConditionTrue,
@@ -336,6 +371,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseStopped
 		svc.Status.Message = "Stopped by user"
 		svc.Status.ReadySince = nil
+		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
 	case !cacheReady && (cacheReason == spi.ReasonModelSourceUnavailable ||
 		cacheReason == spi.ReasonCrossNamespaceDenied ||
@@ -354,7 +390,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		if origPhase != v1.DeploymentPhasePreempting {
 			recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "SpotPreemptionDetected", "Preemption", svc.Status.Message)
 		}
-	case desiredPods == 0 && w.readyReplicas == 0 && svc.Spec.Autoscaling != nil:
+	case desiredPods == 0 && w.readyReplicas == 0 && (w.hasAutoscaledRole || svc.Spec.Autoscaling != nil):
 		svc.Status.Phase = v1.DeploymentPhaseScaledToZero
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
 		// Clear ReadySince when scaled to zero so waking up does not immediately trigger TTL auto-stop.

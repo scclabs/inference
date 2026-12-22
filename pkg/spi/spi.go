@@ -98,6 +98,8 @@ type ActivityProbe interface {
 	LastActiveTime(ctx context.Context, dep *v1.InferenceDeployment) (*time.Time, error)
 }
 
+const kindClusterInferenceFlavor = "ClusterInferenceFlavor"
+
 // DispatchFlavorResolver routes ResolveFlavor calls by explicit (APIGroup, Kind) so
 // multiple external flavor adapters can coexist without silently misrouting unknown types.
 type DispatchFlavorResolver struct {
@@ -105,11 +107,7 @@ type DispatchFlavorResolver struct {
 	Handlers map[schema.GroupKind]FlavorResolver
 }
 
-// ResolveFlavor implements FlavorResolver.
-func (d *DispatchFlavorResolver) ResolveFlavor(
-	ctx context.Context,
-	ref v1.TypedObjectRef,
-) (compiler.FlavorSpec, string, error) {
+func resolveFlavorGroupKind(ref v1.TypedObjectRef) schema.GroupKind {
 	gk := schema.GroupKind{
 		Group: strings.TrimSpace(ref.APIGroup),
 		Kind:  strings.TrimSpace(ref.Kind),
@@ -118,12 +116,21 @@ func (d *DispatchFlavorResolver) ResolveFlavor(
 		gk.Group = v1.GroupVersion.Group
 	}
 	if gk.Kind == "" {
-		gk.Kind = "ClusterInferenceFlavor"
+		gk.Kind = kindClusterInferenceFlavor
 	}
+	return gk
+}
+
+// ResolveFlavor implements FlavorResolver.
+func (d *DispatchFlavorResolver) ResolveFlavor(
+	ctx context.Context,
+	ref v1.TypedObjectRef,
+) (compiler.FlavorSpec, string, error) {
+	gk := resolveFlavorGroupKind(ref)
 	if h, ok := d.Handlers[gk]; ok && h != nil {
 		return h.ResolveFlavor(ctx, ref)
 	}
-	if gk.Group == v1.GroupVersion.Group && gk.Kind == "ClusterInferenceFlavor" && d.Default != nil {
+	if gk.Group == v1.GroupVersion.Group && gk.Kind == kindClusterInferenceFlavor && d.Default != nil {
 		return d.Default.ResolveFlavor(ctx, ref)
 	}
 	return compiler.FlavorSpec{}, "", fmt.Errorf(
@@ -152,6 +159,23 @@ func (d *DispatchFlavorResolver) WatchGVKs() []schema.GroupVersionKind {
 		addFrom(h)
 	}
 	return out
+}
+
+// ExtraFlavorLabelKey implements FlavorLabelProvider by delegating to the matching handler.
+func (d *DispatchFlavorResolver) ExtraFlavorLabelKey(ref v1.TypedObjectRef) string {
+	gk := resolveFlavorGroupKind(ref)
+	if h, ok := d.Handlers[gk]; ok && h != nil {
+		if lp, ok := h.(FlavorLabelProvider); ok {
+			return lp.ExtraFlavorLabelKey(ref)
+		}
+		return ""
+	}
+	if gk.Group == v1.GroupVersion.Group && gk.Kind == kindClusterInferenceFlavor && d.Default != nil {
+		if lp, ok := d.Default.(FlavorLabelProvider); ok {
+			return lp.ExtraFlavorLabelKey(ref)
+		}
+	}
+	return ""
 }
 
 // DispatchModelResolver routes externalRef resolution by explicit (APIGroup, Kind)

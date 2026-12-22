@@ -98,9 +98,6 @@ func EffectiveGangMinMemberFromPlans(svc *v1.InferenceDeployment, plans []RolePl
 		}
 		total += max(rp.DesiredReplicas, 1) * max(rp.PodsPerReplica, 1)
 	}
-	if svc.Spec.Topology.Mode == v1.TopologyDisaggregated {
-		return max(total, 2)
-	}
 	return max(total, 1)
 }
 
@@ -137,11 +134,11 @@ func EffectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []Rol
 	if explicitMin > 0 && len(enginePlans) == 1 {
 		rp := enginePlans[0]
 		members := int64(explicitMin)
-		accumulateRoleResources(out, rp, members, &totalMilliCPU, &totalMemBytes)
+		accumulateRoleResources(svc, out, rp, members, &totalMilliCPU, &totalMemBytes)
 	} else {
 		for _, rp := range enginePlans {
 			members := int64(max(rp.DesiredReplicas, 1)) * int64(max(rp.PodsPerReplica, 1))
-			accumulateRoleResources(out, rp, members, &totalMilliCPU, &totalMemBytes)
+			accumulateRoleResources(svc, out, rp, members, &totalMilliCPU, &totalMemBytes)
 		}
 	}
 	out[corev1.ResourceCPU] = *resource.NewMilliQuantity(totalMilliCPU, resource.DecimalSI)
@@ -150,12 +147,13 @@ func EffectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []Rol
 }
 
 func accumulateRoleResources(
+	svc *v1.InferenceDeployment,
 	out corev1.ResourceList,
 	rp RolePlan,
 	members int64,
 	totalMilliCPU, totalMemBytes *int64,
 ) {
-	rb := buildRoleResourceBill(rp)
+	rb := buildRoleResourceBillForService(svc, rp)
 	*totalMilliCPU += rb.CPUPerPod.MilliValue() * members
 	*totalMemBytes += rb.MemoryPerPod.Value() * members
 	if rb.AcceleratorsPerPod > 0 && rb.AcceleratorName != "" {

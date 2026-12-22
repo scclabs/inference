@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Verify every webhook path in config/webhook/manifests.yaml matches
+# 1. Verify webhook paths match bidirectionally between config/webhook/manifests.yaml and
 #    charts/inference/templates/webhook.yaml, and validating webhooks fail closed.
 WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
-for p in $WEBHOOK_PATHS; do
-  if ! grep -q "$p" charts/inference/templates/webhook.yaml; then
-    echo "ERROR: webhook path $p is missing from charts/inference/templates/webhook.yaml" >&2
-    exit 1
-  fi
-done
+CHART_WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" charts/inference/templates/webhook.yaml | awk '{print $2}' | sort -u)
+if [ "$WEBHOOK_PATHS" != "$CHART_WEBHOOK_PATHS" ]; then
+  echo "ERROR: webhook paths differ between config/webhook/manifests.yaml and charts/inference/templates/webhook.yaml" >&2
+  diff -u <(printf '%s\n' "$WEBHOOK_PATHS") <(printf '%s\n' "$CHART_WEBHOOK_PATHS") >&2 || true
+  exit 1
+fi
 
 if awk '
   /kind: ValidatingWebhookConfiguration/ { in_v=1; next }
@@ -38,6 +38,7 @@ if command -v helm >/dev/null 2>&1; then
     --set integrations.gateway.enabled=true \
     --set integrations.gang.enabled=true \
     --set epp.defaultMode=Dedicated \
+    --set security.requireSecretMountLabel=true \
     --set features.hardwareFaultHealing.enabled=true \
     -s templates/rbac.yaml)
   ROLE_RESOURCES=$(awk '
@@ -122,6 +123,14 @@ if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|training\.scclabs
 fi
 if grep -rn "4 个控制器\|4 个 CRD\|5 个控制器\|5 个 CRD" README.md docs/architecture.md docs/crd.md docs/deployment.md docs/development.md docs/operations.md docs/quickstart.md >/dev/null 2>&1; then
   echo "ERROR: stale 4/5-CRD reference found in user docs" >&2
+  exit 1
+fi
+
+# 5. Verify Dockerfile Go base image major.minor matches go.mod.
+GOMOD_GO_MINOR=$(awk '/^go /{split($2,a,"."); print a[1]"."a[2]; exit}' go.mod)
+DOCKER_GO_MINOR=$(sed -n 's/^ARG BASE_IMAGE=golang:\([0-9]*\.[0-9]*\).*/\1/p' Dockerfile | head -n1)
+if [ -n "$GOMOD_GO_MINOR" ] && [ -n "$DOCKER_GO_MINOR" ] && [ "$GOMOD_GO_MINOR" != "$DOCKER_GO_MINOR" ]; then
+  echo "ERROR: Dockerfile BASE_IMAGE golang:$DOCKER_GO_MINOR does not match go.mod go $GOMOD_GO_MINOR" >&2
   exit 1
 fi
 

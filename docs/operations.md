@@ -35,12 +35,12 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 | `phase=Preempting` | Pod 收到 `DisruptionTarget` 或 Spot 节点出现抢占/不可调度污点；配置 `InferenceRoute.spec.fallbackDeploymentRef` 后自动 100% 切流 |
 | `HardwareHealth=False` 且 `status.isolatedPods > 0` | 宿主机触发 GPU/RDMA 故障 Condition 或坏卡污点，算子已自动摘除故障 Pod 流量（开启 `autoEvict` 时自动重建） |
 | `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 或真实闲置 `idleStopSeconds` 停机；外部网关心跳可通过注解 `inference.scclabs.dev/last-active-at` 续期（不触发子对象重写），或开启 `--enable-prometheus-activity-probe` |
-| `InferencePoolReady=False`（`EPPDisabled` / `InferencePoolCRDAbsent`） | `eppMode=Disabled` 时明确上报 `EPPDisabled` 并清理历史 EPP 资源；未安装 GAIE CRD 时上报 `InferencePoolCRDAbsent` 且主 `Service` 仍可直连 |
+| `InferencePoolReady=True`（`EPPDisabled`）或 `InferencePoolReady=False`（`InferencePoolCRDAbsent`） | `eppMode=Disabled` 时上报 `InferencePoolReady=True (EPPDisabled)` 并直连主 `Service`；未安装 GAIE CRD 时上报 `InferencePoolReady=False (InferencePoolCRDAbsent)` |
 | `ExposeReady=False` 或 `InferenceRoute Ready=False`（`GatewayRefRequired`） | 既未在 CR 中配置 `gatewayRef.name` 也未在 Manager 配置 `--default-gateway-name` |
-| `InferenceRoute` `phase=Degraded`（`NoAvailableBackends` / `BackendsMissing`） | 所引用的所有后端部署均不存在或处于未就绪/停止/降级状态 |
+| `InferenceRoute` `phase=Degraded`（`NoAvailableBackends`）或 `BackendsReady=False`（`BackendsMissing`） | 所引用的全部主后端 `InferenceDeployment` 均不存在时进入 `Degraded / NoAvailableBackends`；部分后端缺失时上报 `BackendsReady=False / BackendsMissing` |
 | `ExposureConflict=True`（`DuplicateSingleServiceExposure`） | `InferenceRoute` 引用的后端 `InferenceDeployment` 同时开启了重叠网关与模型名的 `spec.expose`；请关闭单池 `spec.expose` 交由 `InferenceRoute` 统一接管 |
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
-| `AutoscalingReady=False`（`KEDACRDAbsent`） | 集群未安装 KEDA `ScaledObject` CRD，算子不会回退到无效的 CPU HPA |
-| `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable` / `UnsupportedFlavorKind`） | 检查 `spec.flavorRef` 对应的 `ClusterInferenceFlavor` 是否存在，或外部 `apiGroup/kind` 是否已通过 `pkg/spi` 注册自定义 `FlavorResolver` |
+| `AutoscalingReady=False`（`KEDACRDAbsent` / `KEDAHTTPAddOnCRDAbsent`） | 集群未安装 KEDA `ScaledObject` 或 HTTP Add-on `HTTPScaledObject` CRD，算子不会回退到无效的 CPU HPA |
+| `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable`） | 检查 `spec.flavorRef` 对应的 `ClusterInferenceFlavor` 是否存在，或外部 `apiGroup/kind`（错误消息含 `UnsupportedFlavorKind`）是否已通过 `pkg/spi` 注册自定义 `FlavorResolver` |
 | `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable` / `UnsupportedModelKind`） | 检查自定义 `ModelSourceResolver` 或改用内置 `modelSource.{ociImage,pvc,storageUri}` |
 | `CrossNamespaceDenied` | 在目标对象加 `inference.scclabs.dev/allow-cross-namespace: "true"` 或配置目标命名空间、且 `to[].kind` 与实际后端类型匹配的 Gateway API `ReferenceGrant` |

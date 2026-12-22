@@ -63,7 +63,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 
 	if configPath != "" {
-		loaded, err := loadConfigFileWithFlagOverrides(configPath, flag.CommandLine, os.Args[1:])
+		loaded, err := loadConfigFileWithFlagOverrides(configPath, flag.CommandLine)
 		if err != nil {
 			setupLog.Error(err, "Failed to load manager configuration", "config", configPath)
 			os.Exit(1)
@@ -71,9 +71,13 @@ func main() {
 		cfg = loaded
 	}
 
-	metrics.SetPerDeploymentMetricsEnabled(cfg.EnablePerDeploymentMetrics)
+	resolvedShardID, err := validateManagerConfig(cfg, os.Getenv("POD_NAME"))
+	if err != nil {
+		setupLog.Error(err, "Invalid manager configuration")
+		os.Exit(1)
+	}
 
-	resolvedShardID := inferencemanager.ResolveShardID(cfg.ShardID, os.Getenv("POD_NAME"))
+	metrics.SetPerDeploymentMetricsEnabled(cfg.EnablePerDeploymentMetrics)
 
 	var tlsOpts []func(*tls.Config)
 	if !cfg.EnableHTTP2 {
@@ -150,7 +154,7 @@ func main() {
 		EnableHardwareFaultHealing:    cfg.EnableHardwareFaultHealing,
 		EnablePrometheusActivityProbe: cfg.EnablePrometheusActivityProbe,
 		ActivityProbePromQL:           cfg.ActivityProbePromQL,
-		ActivityProbeWindow:           cfg.ActivityProbeWindow,
+		ActivityProbeWindow:           cfg.ActivityProbeWindow.Duration(),
 		SecurityPolicy: compiler.SecurityPolicy{
 			AllowedEngineImagePrefixes:  splitCSV(cfg.AllowedEnginePrefixes),
 			AllowedFetcherImagePrefixes: splitCSV(cfg.AllowedFetcherPrefixes),

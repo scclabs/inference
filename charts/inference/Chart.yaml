@@ -1,6 +1,6 @@
 apiVersion: v2
 name: inference
-description: Kubernetes 分布式大模型推理与训推协同编排算子，支持 llm-d 拓扑编排、Gang 调度、多机异构 PD 分离、Multi-LoRA 动态同步、RL 全拓扑直连与硬件故障自愈
+description: Kubernetes 分布式大模型推理编排算子，支持 llm-d 拓扑编排、Gang 调度、多机异构 PD 分离、KEDA 弹性与硬件故障自愈
 home: https://github.com/scclabs/inference
 sources:
   - https://github.com/scclabs/inference

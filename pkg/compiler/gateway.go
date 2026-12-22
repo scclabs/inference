@@ -222,6 +222,14 @@ func ValidateInferenceRoute(route *v1.InferenceRoute) error {
 	if route.Spec.RequestTimeoutSeconds < 0 || route.Spec.BackendRequestTimeoutSeconds < 0 {
 		return fmt.Errorf("timeout seconds must be non-negative")
 	}
+	effReqTimeout := route.Spec.RequestTimeoutSeconds
+	if effReqTimeout == 0 {
+		effReqTimeout = DefaultRequestTimeoutSeconds
+	}
+	if route.Spec.BackendRequestTimeoutSeconds > effReqTimeout {
+		return fmt.Errorf("spec.backendRequestTimeoutSeconds (%d) cannot exceed effective requestTimeoutSeconds (%d)",
+			route.Spec.BackendRequestTimeoutSeconds, effReqTimeout)
+	}
 	if sec := strings.TrimSpace(route.Spec.GatewaySectionName); sec != "" {
 		if len(sec) > 253 || strings.ContainsAny(sec, "\x00\r\n") {
 			return fmt.Errorf("spec.gatewaySectionName %q is invalid", route.Spec.GatewaySectionName)
@@ -343,6 +351,9 @@ func ResolveGatewayParentRef(
 // resolved per-backend ports, zero-leak fallback weights, and configurable header matching.
 // Returns nil when neither spec.gatewayRef.name nor opts.DefaultGatewayName is configured.
 func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
+	if route == nil {
+		return nil
+	}
 	parentRef, ok := ResolveGatewayParentRef(
 		route.Namespace,
 		route.Spec.GatewayRef,
@@ -360,7 +371,8 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 
 	backendRefs := make([]any, 0, len(route.Spec.Backends)+1)
 	for _, b := range route.Spec.Backends {
-		ns := b.DeploymentRef.Namespace
+		bName := strings.TrimSpace(b.DeploymentRef.Name)
+		ns := strings.TrimSpace(b.DeploymentRef.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
@@ -368,16 +380,17 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		if effectiveFailover {
 			weight = 0
 		}
-		port := resolveRoutePort(opts.BackendPorts, ns, b.DeploymentRef.Name, DefaultServingPort)
+		port := resolveRoutePort(opts.BackendPorts, ns, bName, DefaultServingPort)
 		kind := b.BackendKind
 		if kind == "" {
-			kind = opts.BackendKinds[ns+"/"+b.DeploymentRef.Name]
+			kind = opts.BackendKinds[ns+"/"+bName]
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.DeploymentRef.Name, ns, kind, weight, port))
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(bName, ns, kind, weight, port))
 	}
 	if hasFallback {
 		fb := route.Spec.FallbackDeploymentRef
-		ns := fb.Namespace
+		fbName := strings.TrimSpace(fb.Name)
+		ns := strings.TrimSpace(fb.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
@@ -385,7 +398,7 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		if fbKind == "" {
 			if opts.FallbackBackendKind != "" {
 				fbKind = opts.FallbackBackendKind
-			} else if k := opts.BackendKinds[ns+"/"+fb.Name]; k != "" {
+			} else if k := opts.BackendKinds[ns+"/"+fbName]; k != "" {
 				fbKind = k
 			} else {
 				fbKind = v1.RouteBackendInferencePool
@@ -397,27 +410,28 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		}
 		fbPort := opts.FallbackPort
 		if fbPort <= 0 {
-			fbPort = resolveRoutePort(opts.BackendPorts, ns, fb.Name, DefaultServingPort)
+			fbPort = resolveRoutePort(opts.BackendPorts, ns, fbName, DefaultServingPort)
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight, fbPort))
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fbName, ns, fbKind, fbWeight, fbPort))
 	}
 
 	var filters []any
 	for _, m := range route.Spec.Mirrors {
-		ns := m.DeploymentRef.Namespace
+		mName := strings.TrimSpace(m.DeploymentRef.Name)
+		ns := strings.TrimSpace(m.DeploymentRef.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
-		if opts.InactiveMirrors[ns+"/"+m.DeploymentRef.Name] {
+		if opts.InactiveMirrors[ns+"/"+mName] {
 			continue
 		}
 		kind := m.BackendKind
 		if kind == "" {
 			kind = v1.RouteBackendService
 		}
-		port := resolveRoutePort(opts.BackendPorts, ns, m.DeploymentRef.Name, DefaultServingPort)
+		port := resolveRoutePort(opts.BackendPorts, ns, mName, DefaultServingPort)
 		mirrorSpec := map[string]any{
-			"backendRef": renderHTTPRouteMirrorBackendRef(m.DeploymentRef.Name, ns, kind, port),
+			"backendRef": renderHTTPRouteMirrorBackendRef(mName, ns, kind, port),
 		}
 		if m.Percent != nil {
 			mirrorSpec["percent"] = int64(*m.Percent)
@@ -555,14 +569,6 @@ func renderHTTPRouteObject(
 	filters []any,
 	reqTimeout, backendTimeout int32,
 ) *unstructured.Unstructured {
-	rule := map[string]any{
-		"matches":     buildHTTPRouteMatches(modelNames, match, defaultModelHeader),
-		"backendRefs": backendRefs,
-	}
-	if len(filters) > 0 {
-		rule["filters"] = filters
-	}
-
 	if reqTimeout == 0 {
 		reqTimeout = DefaultRequestTimeoutSeconds
 	}
@@ -572,18 +578,39 @@ func renderHTTPRouteObject(
 	if backendTimeout > 0 {
 		timeouts["backendRequest"] = fmt.Sprintf("%ds", backendTimeout)
 	}
-	rule["timeouts"] = timeouts
+
+	// Gateway API v1 caps HTTPRouteRule.matches at 8 items; split into multiple
+	// identical rules when > 8 logical models are matched via headers.
+	const maxMatchesPerRule = 8
+	allMatches := buildHTTPRouteMatches(modelNames, match, defaultModelHeader)
+	rules := make([]any, 0, (len(allMatches)+maxMatchesPerRule-1)/maxMatchesPerRule)
+	for start := 0; start < len(allMatches); start += maxMatchesPerRule {
+		end := min(start+maxMatchesPerRule, len(allMatches))
+		rule := map[string]any{
+			"matches":     allMatches[start:end],
+			"backendRefs": backendRefs,
+			"timeouts":    timeouts,
+		}
+		if len(filters) > 0 {
+			rule["filters"] = filters
+		}
+		rules = append(rules, rule)
+	}
 
 	specMap := map[string]any{
 		"parentRefs": []any{parentRef},
-		"rules":      []any{rule},
+		"rules":      rules,
 	}
 	if len(hostnames) > 0 {
-		hosts := make([]any, len(hostnames))
-		for i, h := range hostnames {
-			hosts[i] = h
+		hosts := make([]any, 0, len(hostnames))
+		for _, h := range hostnames {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				hosts = append(hosts, trimmed)
+			}
 		}
-		specMap["hostnames"] = hosts
+		if len(hosts) > 0 {
+			specMap["hostnames"] = hosts
+		}
 	}
 
 	hr := newNamespacedUnstructured(

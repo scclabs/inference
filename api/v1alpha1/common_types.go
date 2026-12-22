@@ -237,9 +237,8 @@ type AcceleratorSpec struct {
 
 // NetworkDeviceSpec declares vendor-neutral high-speed fabric resources (IB, RoCE, EFA, etc.).
 type NetworkDeviceSpec struct {
-	// ResourceName selects the extended network device resource (default "rdma/hca",
-	// or e.g. "vpc.amazonaws.com/efa").
-	// +kubebuilder:default="rdma/hca"
+	// ResourceName selects the extended network device resource (defaults to "rdma/hca"
+	// when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
 	// +optional
 	ResourceName string `json:"resourceName,omitempty"`
 	// Count sets the number of fabric devices requested per worker Pod.
