@@ -30,33 +30,58 @@ import (
 )
 
 const (
-	sglangDistPort = int32(20000)
-	rayPortInt     = int32(6379)
+	sglangDistPort             = int32(20000)
+	rayPortInt                 = int32(6379)
+	labelNamespaceMetadataName = "kubernetes.io/metadata.name"
 )
 
-// NetworkPolicyName returns the deterministic NetworkPolicy name for svc.
+// NetworkPolicyName returns the deterministic worker NetworkPolicy name for svc.
 func NetworkPolicyName(svcName string) string {
 	return svcName + "-netpol"
 }
 
-// RenderNetworkPolicy builds a tenant-isolating NetworkPolicy for svc when
-// spec.networkPolicy.enabled is true and the service is not Stopped.
-func RenderNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolicy {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+// EPPNetworkPolicyName returns the deterministic Dedicated EPP NetworkPolicy name for svc.
+func EPPNetworkPolicyName(svcName string) string {
+	return svcName + "-epp-netpol"
+}
+
+func renderNetworkPolicies(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	eppMode v1.EPPMode,
+	effectiveStopped bool,
+) []*networkingv1.NetworkPolicy {
+	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
 	if svc.Spec.NetworkPolicy == nil || !svc.Spec.NetworkPolicy.Enabled {
 		return nil
 	}
+	out := []*networkingv1.NetworkPolicy{
+		renderWorkerNetworkPolicy(svc, plans),
+	}
+	if eppMode == v1.EPPModeDedicated {
+		out = append(out, renderEPPNetworkPolicy(svc))
+	}
+	return out
+}
+
+func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *networkingv1.NetworkPolicy {
 	cfg := svc.Spec.NetworkPolicy
 	tcp := corev1.ProtocolTCP
 	servingPort := intstr.FromInt32(EffectiveServingPort(svc))
 
-	// Rule 1: same-namespace peers (EPP, gateway, PD router, and intra-group LWS pods).
 	internalPorts := []networkingv1.NetworkPolicyPort{
 		{Protocol: &tcp, Port: &servingPort},
 	}
-	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
+	hasMultiNode := false
+	for _, rp := range plans {
+		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
+			hasMultiNode = true
+			break
+		}
+	}
+	if hasMultiNode {
 		rp := intstr.FromInt32(rayPortInt)
 		sp := intstr.FromInt32(sglangDistPort)
 		internalPorts = append(internalPorts,
@@ -81,27 +106,14 @@ func RenderNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolic
 		Ports: internalPorts,
 	}}
 
-	// Rule 2: external allowed namespaces (explicit list + monitoring namespace).
-	allowedNS := make([]string, 0, len(cfg.AllowedIngressNamespaces)+1)
-	addNS := func(ns string) {
-		ns = strings.TrimSpace(ns)
-		if ns == "" || ns == svc.Namespace || slices.Contains(allowedNS, ns) {
-			return
-		}
-		allowedNS = append(allowedNS, ns)
-	}
-	for _, ns := range cfg.AllowedIngressNamespaces {
-		addNS(ns)
-	}
-	addNS(cfg.MonitoringNamespace)
-
+	allowedNS := collectAllowedIngressNamespaces(svc, cfg)
 	if len(allowedNS) > 0 {
 		peers := make([]networkingv1.NetworkPolicyPeer, 0, len(allowedNS))
 		for _, ns := range allowedNS {
 			peers = append(peers, networkingv1.NetworkPolicyPeer{
 				NamespaceSelector: &metav1.LabelSelector{
 					MatchLabels: map[string]string{
-						"kubernetes.io/metadata.name": ns,
+						labelNamespaceMetadataName: ns,
 					},
 				},
 			})
@@ -112,13 +124,12 @@ func RenderNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolic
 		})
 	}
 
-	// Rule 3: fine-grained peer rules (e.g. cross-namespace RL trainers accessing extraPorts).
 	for _, extra := range cfg.ExtraIngressRules {
 		peer := networkingv1.NetworkPolicyPeer{}
 		if ns := strings.TrimSpace(extra.Namespace); ns != "" {
 			peer.NamespaceSelector = &metav1.LabelSelector{
 				MatchLabels: map[string]string{
-					"kubernetes.io/metadata.name": ns,
+					labelNamespaceMetadataName: ns,
 				},
 			}
 		}
@@ -164,13 +175,89 @@ func RenderNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolic
 			Labels:    WorkloadLabels(svc, roleServing),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
+			// Strictly exclude role=epp so Dedicated EPP gRPC port 9002 is never blocked
+			// by the worker NetworkPolicy; Dedicated EPP has its own dedicated policy below.
 			PodSelector: metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					v1.LabelDeployment: svc.Name,
 				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key:      v1.LabelRole,
+					Operator: metav1.LabelSelectorOpNotIn,
+					Values:   []string{roleEPP},
+				}},
 			},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			Ingress:     ingressRules,
 		},
 	}
+}
+
+func renderEPPNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolicy {
+	cfg := svc.Spec.NetworkPolicy
+	tcp := corev1.ProtocolTCP
+	grpcPort := intstr.FromInt32(DefaultEPPPort)
+	metricsPort := intstr.FromInt32(DefaultEPPMetricsPort)
+
+	grpcPeers := []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}}
+	for _, ns := range cfg.AllowedIngressNamespaces {
+		if ns = strings.TrimSpace(ns); ns != "" && ns != svc.Namespace {
+			grpcPeers = append(grpcPeers, networkingv1.NetworkPolicyPeer{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{
+						labelNamespaceMetadataName: ns,
+					},
+				},
+			})
+		}
+	}
+	rules := []networkingv1.NetworkPolicyIngressRule{{
+		From:  grpcPeers,
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &grpcPort}},
+	}}
+	if monNS := strings.TrimSpace(cfg.MonitoringNamespace); monNS != "" {
+		rules = append(rules, networkingv1.NetworkPolicyIngressRule{
+			From: []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{
+						labelNamespaceMetadataName: monNS,
+					},
+				},
+			}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &metricsPort}},
+		})
+	}
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      EPPNetworkPolicyName(svc.Name),
+			Namespace: svc.Namespace,
+			Labels:    WorkloadLabels(svc, roleEPP),
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					v1.LabelDeployment: svc.Name,
+					v1.LabelRole:       roleEPP,
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress:     rules,
+		},
+	}
+}
+
+func collectAllowedIngressNamespaces(svc *v1.InferenceDeployment, cfg *v1.InferNetworkPolicySpec) []string {
+	allowedNS := make([]string, 0, len(cfg.AllowedIngressNamespaces)+1)
+	addNS := func(ns string) {
+		ns = strings.TrimSpace(ns)
+		if ns == "" || ns == svc.Namespace || slices.Contains(allowedNS, ns) {
+			return
+		}
+		allowedNS = append(allowedNS, ns)
+	}
+	for _, ns := range cfg.AllowedIngressNamespaces {
+		addNS(ns)
+	}
+	addNS(cfg.MonitoringNamespace)
+	return allowedNS
 }

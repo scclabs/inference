@@ -19,12 +19,18 @@ package controller
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/pkg/compiler"
+)
+
+const (
+	podIndexShardCount = 64
+	podIndexShardMask  = podIndexShardCount - 1
 )
 
 type podHealthEntry struct {
@@ -39,49 +45,77 @@ type podHealthEntry struct {
 }
 
 type servicePodBucket struct {
-	pods      map[string]podHealthEntry
-	hostNodes map[string]int
+	pods               map[string]podHealthEntry
+	hostNodes          map[string]int
+	isolatedCount      int32
+	preemptingCount    int32
+	unschedulableCount int32
+	failedCount        int32
 }
 
-// PodHealthIndex maintains an O(1) in-memory projection of managed workload Pod
+type podIndexShard struct {
+	mu        sync.RWMutex
+	byService map[types.NamespacedName]*servicePodBucket
+}
+
+// PodHealthIndex maintains a 64-shard O(1) in-memory projection of managed workload Pod
 // diagnosis, isolation, preemption, and host-node placement, plus a reverse index
 // from Node name to hosted InferenceDeployments for instant hardware fault notification.
 type PodHealthIndex struct {
-	mu          sync.RWMutex
-	byService   map[types.NamespacedName]*servicePodBucket
-	podToSvc    map[types.NamespacedName]types.NamespacedName
-	nodeToSvcs  map[string]map[types.NamespacedName]int
-	initialized bool
+	shards [podIndexShardCount]podIndexShard
+
+	// podMu guards podToSvc (written only by the Pod informer event handler).
+	podMu    sync.RWMutex
+	podToSvc map[types.NamespacedName]types.NamespacedName
+
+	// nodeMu guards nodeToSvcs reverse index.
+	nodeMu     sync.RWMutex
+	nodeToSvcs map[string]map[types.NamespacedName]int
+
+	initialized atomic.Bool
 }
 
-// NewPodHealthIndex constructs an empty PodHealthIndex.
+// NewPodHealthIndex constructs an empty 64-shard PodHealthIndex.
 func NewPodHealthIndex() *PodHealthIndex {
-	return &PodHealthIndex{
-		byService:  make(map[types.NamespacedName]*servicePodBucket),
+	idx := &PodHealthIndex{
 		podToSvc:   make(map[types.NamespacedName]types.NamespacedName),
 		nodeToSvcs: make(map[string]map[types.NamespacedName]int),
 	}
+	for i := range idx.shards {
+		idx.shards[i].byService = make(map[types.NamespacedName]*servicePodBucket)
+	}
+	return idx
 }
 
-// MarkInitialized flags that the Pod informer event handler has been attached.
+func (p *PodHealthIndex) shardFor(svcKey types.NamespacedName) *podIndexShard {
+	h := fnvOffset32
+	for i := 0; i < len(svcKey.Namespace); i++ {
+		h ^= uint32(svcKey.Namespace[i])
+		h *= fnvPrime32
+	}
+	h ^= uint32('/')
+	h *= fnvPrime32
+	for i := 0; i < len(svcKey.Name); i++ {
+		h ^= uint32(svcKey.Name[i])
+		h *= fnvPrime32
+	}
+	return &p.shards[h&podIndexShardMask]
+}
+
+// MarkInitialized flags that the Pod informer cache has synced and populated the index.
 func (p *PodHealthIndex) MarkInitialized() {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	p.initialized = true
-	p.mu.Unlock()
+	p.initialized.Store(true)
 }
 
-// IsInitialized reports whether the index is actively fed by a Pod informer.
+// IsInitialized reports whether the index has completed initial cache sync.
 func (p *PodHealthIndex) IsInitialized() bool {
 	if p == nil {
 		return false
 	}
-	p.mu.RLock()
-	ok := p.initialized
-	p.mu.RUnlock()
-	return ok
+	return p.initialized.Load()
 }
 
 // Upsert records or updates a single managed Pod in O(1).
@@ -98,29 +132,43 @@ func (p *PodHealthIndex) Upsert(pod *corev1.Pod) {
 	podKey := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
 	svcKey := types.NamespacedName{Namespace: pod.Namespace, Name: svcName}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.podMu.Lock()
+	prevSvc, existed := p.podToSvc[podKey]
+	p.podToSvc[podKey] = svcKey
+	p.podMu.Unlock()
 
-	if prevSvc, existed := p.podToSvc[podKey]; existed && prevSvc != svcKey {
-		p.removePodLocked(prevSvc, pod.Name)
+	if existed && prevSvc != svcKey {
+		p.removePod(prevSvc, pod.Name)
 	}
-	bucket := p.byService[svcKey]
+
+	s := p.shardFor(svcKey)
+	s.mu.Lock()
+	bucket := s.byService[svcKey]
 	if bucket == nil {
 		bucket = &servicePodBucket{
 			pods:      make(map[string]podHealthEntry),
 			hostNodes: make(map[string]int),
 		}
-		p.byService[svcKey] = bucket
+		s.byService[svcKey] = bucket
 	}
+	var oldNode, newNode string
 	if prev, ok := bucket.pods[pod.Name]; ok {
+		adjustBucketCounters(bucket, prev, -1)
 		if prev.active && prev.nodeName != "" {
-			p.decrementNodeLocked(svcKey, bucket, prev.nodeName)
+			oldNode = prev.nodeName
+			decrementBucketNode(bucket, prev.nodeName)
 		}
 	}
 	bucket.pods[pod.Name] = entry
-	p.podToSvc[podKey] = svcKey
+	adjustBucketCounters(bucket, entry, +1)
 	if entry.active && entry.nodeName != "" {
-		p.incrementNodeLocked(svcKey, bucket, entry.nodeName)
+		newNode = entry.nodeName
+		bucket.hostNodes[entry.nodeName]++
+	}
+	s.mu.Unlock()
+
+	if oldNode != newNode {
+		p.updateNodeReverseIndex(svcKey, oldNode, newNode)
 	}
 }
 
@@ -131,10 +179,11 @@ func (p *PodHealthIndex) Delete(pod *corev1.Pod) {
 	}
 	podKey := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	p.podMu.Lock()
 	svcKey, ok := p.podToSvc[podKey]
+	delete(p.podToSvc, podKey)
+	p.podMu.Unlock()
+
 	if !ok {
 		if svcName := pod.Labels[v1.LabelDeployment]; svcName != "" {
 			svcKey = types.NamespacedName{Namespace: pod.Namespace, Name: svcName}
@@ -142,99 +191,137 @@ func (p *PodHealthIndex) Delete(pod *corev1.Pod) {
 			return
 		}
 	}
-	delete(p.podToSvc, podKey)
-	p.removePodLocked(svcKey, pod.Name)
+	p.removePod(svcKey, pod.Name)
 }
 
-func (p *PodHealthIndex) removePodLocked(svcKey types.NamespacedName, podName string) {
-	bucket := p.byService[svcKey]
+func (p *PodHealthIndex) removePod(svcKey types.NamespacedName, podName string) {
+	s := p.shardFor(svcKey)
+	s.mu.Lock()
+	bucket := s.byService[svcKey]
 	if bucket == nil {
+		s.mu.Unlock()
 		return
 	}
 	prev, ok := bucket.pods[podName]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
+	adjustBucketCounters(bucket, prev, -1)
+	var oldNode string
 	if prev.active && prev.nodeName != "" {
-		p.decrementNodeLocked(svcKey, bucket, prev.nodeName)
+		oldNode = prev.nodeName
+		decrementBucketNode(bucket, prev.nodeName)
 	}
 	delete(bucket.pods, podName)
 	if len(bucket.pods) == 0 {
-		delete(p.byService, svcKey)
+		delete(s.byService, svcKey)
+	}
+	s.mu.Unlock()
+
+	if oldNode != "" {
+		p.updateNodeReverseIndex(svcKey, oldNode, "")
 	}
 }
 
-func (p *PodHealthIndex) incrementNodeLocked(svcKey types.NamespacedName, bucket *servicePodBucket, nodeName string) {
-	bucket.hostNodes[nodeName]++
-	svcs := p.nodeToSvcs[nodeName]
-	if svcs == nil {
-		svcs = make(map[types.NamespacedName]int)
-		p.nodeToSvcs[nodeName] = svcs
+func adjustBucketCounters(bucket *servicePodBucket, e podHealthEntry, delta int32) {
+	if e.isolated {
+		bucket.isolatedCount += delta
 	}
-	svcs[svcKey]++
+	if e.preempting {
+		bucket.preemptingCount += delta
+	}
+	if e.unschedulable {
+		bucket.unschedulableCount += delta
+	}
+	if e.failureCategory != "" {
+		bucket.failedCount += delta
+	}
 }
 
-func (p *PodHealthIndex) decrementNodeLocked(svcKey types.NamespacedName, bucket *servicePodBucket, nodeName string) {
+func decrementBucketNode(bucket *servicePodBucket, nodeName string) {
 	if c := bucket.hostNodes[nodeName]; c <= 1 {
 		delete(bucket.hostNodes, nodeName)
 	} else {
 		bucket.hostNodes[nodeName] = c - 1
 	}
-	if svcs := p.nodeToSvcs[nodeName]; svcs != nil {
-		if c := svcs[svcKey]; c <= 1 {
-			delete(svcs, svcKey)
-			if len(svcs) == 0 {
-				delete(p.nodeToSvcs, nodeName)
+}
+
+func (p *PodHealthIndex) updateNodeReverseIndex(svcKey types.NamespacedName, oldNode, newNode string) {
+	p.nodeMu.Lock()
+	if oldNode != "" {
+		if svcs := p.nodeToSvcs[oldNode]; svcs != nil {
+			if c := svcs[svcKey]; c <= 1 {
+				delete(svcs, svcKey)
+				if len(svcs) == 0 {
+					delete(p.nodeToSvcs, oldNode)
+				}
+			} else {
+				svcs[svcKey] = c - 1
 			}
-		} else {
-			svcs[svcKey] = c - 1
 		}
 	}
+	if newNode != "" {
+		svcs := p.nodeToSvcs[newNode]
+		if svcs == nil {
+			svcs = make(map[types.NamespacedName]int)
+			p.nodeToSvcs[newNode] = svcs
+		}
+		svcs[svcKey]++
+	}
+	p.nodeMu.Unlock()
 }
 
 // Summary computes the PodHealthSummary and distinct active host Node names for
-// an InferenceDeployment directly from memory without touching the APIServer or
-// scanning unrelated Pods in the namespace.
+// an InferenceDeployment directly from the sharded index in O(1) on healthy steady state
+// (no pod map iteration when all pods are healthy).
 func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, []string) {
 	if p == nil {
 		return PodHealthSummary{}, nil
 	}
 	svcKey := types.NamespacedName{Namespace: namespace, Name: svcName}
+	s := p.shardFor(svcKey)
 
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	bucket := p.byService[svcKey]
+	bucket := s.byService[svcKey]
 	if bucket == nil {
 		return PodHealthSummary{}, nil
 	}
-	var summary PodHealthSummary
-	// Iterate deterministically over pod names when picking FailureCategory/UnschedulableMessage.
-	var failedPodName string
-	var unschedPodName string
-	for podName, e := range bucket.pods {
-		if e.isolated {
-			summary.IsolatedPods++
+
+	summary := PodHealthSummary{
+		IsolatedPods:  bucket.isolatedCount,
+		Preempting:    bucket.preemptingCount > 0,
+		Unschedulable: bucket.unschedulableCount > 0,
+	}
+	// Only iterate pod entries when an unschedulable or failing pod actually exists.
+	if bucket.unschedulableCount > 0 || bucket.failedCount > 0 {
+		var failedPodName string
+		var unschedPodName string
+		for podName, e := range bucket.pods {
+			if e.unschedulable && (unschedPodName == "" || podName < unschedPodName) {
+				unschedPodName = podName
+				summary.UnschedulableMessage = e.unschedulableMessage
+			}
+			if e.failureCategory != "" && (failedPodName == "" || podName < failedPodName) {
+				failedPodName = podName
+				summary.FailureCategory = e.failureCategory
+				summary.FailureMessage = e.failureMessage
+			}
 		}
-		if e.preempting {
-			summary.Preempting = true
-		}
-		if e.unschedulable && (unschedPodName == "" || podName < unschedPodName) {
-			unschedPodName = podName
-			summary.Unschedulable = true
-			summary.UnschedulableMessage = e.unschedulableMessage
-		}
-		if e.failureCategory != "" && (failedPodName == "" || podName < failedPodName) {
-			failedPodName = podName
-			summary.FailureCategory = e.failureCategory
-			summary.FailureMessage = e.failureMessage
-		}
+	}
+
+	if len(bucket.hostNodes) == 0 {
+		return summary, nil
 	}
 	nodes := make([]string, 0, len(bucket.hostNodes))
 	for n := range bucket.hostNodes {
 		nodes = append(nodes, n)
 	}
-	slices.Sort(nodes)
+	if len(nodes) > 1 {
+		slices.Sort(nodes)
+	}
 	return summary, nodes
 }
 
@@ -243,8 +330,8 @@ func (p *PodHealthIndex) ServicesOnNode(nodeName string) []types.NamespacedName 
 	if p == nil || nodeName == "" {
 		return nil
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	p.nodeMu.RLock()
+	defer p.nodeMu.RUnlock()
 
 	svcs := p.nodeToSvcs[nodeName]
 	if len(svcs) == 0 {

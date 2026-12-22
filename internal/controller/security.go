@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,15 +28,16 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
 const (
-	crossNamespaceDeniedReason = "CrossNamespaceDenied"
-	gatewayAPIGroup            = "gateway.networking.k8s.io"
-	gatewayAPIV1Beta1          = "v1beta1"
+	gatewayAPIGroup   = "gateway.networking.k8s.io"
+	gatewayAPIV1Beta1 = "v1beta1"
 )
 
 var referenceGrantGVKs = []schema.GroupVersionKind{
@@ -45,6 +48,173 @@ var referenceGrantGVKs = []schema.GroupVersionKind{
 var referenceGrantObjectGVKs = []schema.GroupVersionKind{
 	{Group: gatewayAPIGroup, Version: gatewayAPIV1Beta1, Kind: "ReferenceGrant"},
 	{Group: gatewayAPIGroup, Version: "v1", Kind: "ReferenceGrant"},
+}
+
+type refGrantFrom struct {
+	group     string
+	kind      string
+	namespace string
+}
+
+type refGrantTo struct {
+	group string
+	kind  string
+	name  string
+}
+
+type parsedRefGrant struct {
+	from []refGrantFrom
+	to   []refGrantTo
+}
+
+// ReferenceGrantIndex maintains an O(1) per-target-namespace memory index of
+// Gateway API ReferenceGrants fed by the controller watch, eliminating repeated
+// APIServer List calls on cross-namespace InferenceRoute reconciles.
+type ReferenceGrantIndex struct {
+	mu          sync.RWMutex
+	byNamespace map[string]map[string]parsedRefGrant
+	initialized atomic.Bool
+}
+
+// NewReferenceGrantIndex constructs an empty ReferenceGrantIndex.
+func NewReferenceGrantIndex() *ReferenceGrantIndex {
+	return &ReferenceGrantIndex{
+		byNamespace: make(map[string]map[string]parsedRefGrant),
+	}
+}
+
+// MarkInitialized marks the index active after informer cache sync completes.
+func (idx *ReferenceGrantIndex) MarkInitialized() {
+	if idx != nil {
+		idx.initialized.Store(true)
+	}
+}
+
+// IsInitialized reports whether the index is synced with the ReferenceGrant watch.
+func (idx *ReferenceGrantIndex) IsInitialized() bool {
+	return idx != nil && idx.initialized.Load()
+}
+
+// Upsert stores or updates a ReferenceGrant in O(1).
+func (idx *ReferenceGrantIndex) Upsert(obj client.Object) {
+	if idx == nil || obj == nil {
+		return
+	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return
+	}
+	parsed := parseReferenceGrant(u)
+	idx.mu.Lock()
+	nsMap := idx.byNamespace[u.GetNamespace()]
+	if nsMap == nil {
+		nsMap = make(map[string]parsedRefGrant)
+		idx.byNamespace[u.GetNamespace()] = nsMap
+	}
+	nsMap[u.GetName()] = parsed
+	idx.mu.Unlock()
+}
+
+// Delete removes a ReferenceGrant in O(1).
+func (idx *ReferenceGrantIndex) Delete(obj client.Object) {
+	if idx == nil || obj == nil {
+		return
+	}
+	idx.mu.Lock()
+	if nsMap := idx.byNamespace[obj.GetNamespace()]; nsMap != nil {
+		delete(nsMap, obj.GetName())
+		if len(nsMap) == 0 {
+			delete(idx.byNamespace, obj.GetNamespace())
+		}
+	}
+	idx.mu.Unlock()
+}
+
+// Allows checks in O(1) memory whether any ReferenceGrant in targetNS authorizes the reference.
+func (idx *ReferenceGrantIndex) Allows(srcNS, srcGroup, srcKind, targetGroup, targetKind, targetNS, targetName string) bool {
+	if idx == nil {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	nsMap := idx.byNamespace[targetNS]
+	for _, g := range nsMap {
+		if parsedGrantMatches(g, srcNS, srcGroup, srcKind, targetGroup, targetKind, targetName) {
+			return true
+		}
+	}
+	return false
+}
+
+func referenceGrantPredicate(idx *ReferenceGrantIndex) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			idx.Upsert(e.Object)
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			idx.Upsert(e.ObjectNew)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			idx.Delete(e.Object)
+			return true
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func parseReferenceGrant(grant *unstructured.Unstructured) parsedRefGrant {
+	var out parsedRefGrant
+	if fromList, found, _ := unstructured.NestedSlice(grant.Object, "spec", "from"); found {
+		out.from = make([]refGrantFrom, 0, len(fromList))
+		for _, raw := range fromList {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			fg, _ := m["group"].(string)
+			fk, _ := m["kind"].(string)
+			fn, _ := m["namespace"].(string)
+			out.from = append(out.from, refGrantFrom{group: fg, kind: fk, namespace: fn})
+		}
+	}
+	if toList, found, _ := unstructured.NestedSlice(grant.Object, "spec", "to"); found {
+		out.to = make([]refGrantTo, 0, len(toList))
+		for _, raw := range toList {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			tg, _ := m["group"].(string)
+			tk, _ := m["kind"].(string)
+			tn, _ := m["name"].(string)
+			out.to = append(out.to, refGrantTo{group: tg, kind: tk, name: tn})
+		}
+	}
+	return out
+}
+
+func parsedGrantMatches(
+	g parsedRefGrant,
+	srcNS, srcGroup, srcKind, targetGroup, targetKind, targetName string,
+) bool {
+	fromMatch := false
+	for _, f := range g.from {
+		if f.group == srcGroup && f.kind == srcKind && f.namespace == srcNS {
+			fromMatch = true
+			break
+		}
+	}
+	if !fromMatch {
+		return false
+	}
+	for _, t := range g.to {
+		if t.group == targetGroup && t.kind == targetKind && (t.name == "" || t.name == targetName) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultNamespace returns ns if non-empty, otherwise fallback.
@@ -64,6 +234,7 @@ func defaultNamespace(ns, fallback string) string {
 func authorizeCrossNamespace(
 	ctx context.Context,
 	reader client.Reader,
+	refIdx *ReferenceGrantIndex,
 	srcNS, srcGroup, srcKind string,
 	targetObj client.Object,
 	targetGroup, targetKind, targetNS, targetName string,
@@ -75,10 +246,7 @@ func authorizeCrossNamespace(
 	if hasCrossNamespaceOptInAnnotation(targetObj, srcNS) {
 		return true, nil
 	}
-	if reader == nil {
-		return false, nil
-	}
-	return checkReferenceGrants(ctx, reader, srcNS, srcGroup, srcKind, targetGroup, targetKind, resolvedNS, targetName)
+	return checkReferenceGrants(ctx, reader, refIdx, srcNS, srcGroup, srcKind, targetGroup, targetKind, resolvedNS, targetName)
 }
 
 func hasCrossNamespaceOptInAnnotation(obj client.Object, srcNS string) bool {
@@ -106,9 +274,16 @@ func hasCrossNamespaceOptInAnnotation(obj client.Object, srcNS string) bool {
 func checkReferenceGrants(
 	ctx context.Context,
 	reader client.Reader,
+	refIdx *ReferenceGrantIndex,
 	srcNS, srcGroup, srcKind string,
 	targetGroup, targetKind, targetNS, targetName string,
 ) (bool, error) {
+	if refIdx != nil && refIdx.IsInitialized() {
+		return refIdx.Allows(srcNS, srcGroup, srcKind, targetGroup, targetKind, targetNS, targetName), nil
+	}
+	if reader == nil {
+		return false, nil
+	}
 	for _, listGVK := range referenceGrantGVKs {
 		grants := &unstructured.UnstructuredList{}
 		grants.SetGroupVersionKind(listGVK)
@@ -120,58 +295,14 @@ func checkReferenceGrants(
 			return false, err
 		}
 		for i := range grants.Items {
-			if referenceGrantMatches(&grants.Items[i], srcNS, srcGroup, srcKind, targetGroup, targetKind, targetName) {
+			if parsedGrantMatches(parseReferenceGrant(&grants.Items[i]),
+				srcNS, srcGroup, srcKind, targetGroup, targetKind, targetName) {
 				return true, nil
 			}
 		}
 		return false, nil
 	}
 	return false, nil
-}
-
-func referenceGrantMatches(
-	grant *unstructured.Unstructured,
-	srcNS, srcGroup, srcKind string,
-	targetGroup, targetKind, targetName string,
-) bool {
-	fromList, found, _ := unstructured.NestedSlice(grant.Object, "spec", "from")
-	if !found {
-		return false
-	}
-	fromMatch := false
-	for _, raw := range fromList {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		fg, _ := m["group"].(string)
-		fk, _ := m["kind"].(string)
-		fn, _ := m["namespace"].(string)
-		if fg == srcGroup && fk == srcKind && fn == srcNS {
-			fromMatch = true
-			break
-		}
-	}
-	if !fromMatch {
-		return false
-	}
-	toList, found, _ := unstructured.NestedSlice(grant.Object, "spec", "to")
-	if !found {
-		return false
-	}
-	for _, raw := range toList {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		tg, _ := m["group"].(string)
-		tk, _ := m["kind"].(string)
-		tn, _ := m["name"].(string)
-		if tg == targetGroup && tk == targetKind && (tn == "" || tn == targetName) {
-			return true
-		}
-	}
-	return false
 }
 
 // watchFirstInstalledGVK attaches a Watches clause for the first GVK installed
@@ -181,14 +312,18 @@ func watchFirstInstalledGVK(
 	bldr *builder.Builder,
 	gvks []schema.GroupVersionKind,
 	mapFn handler.MapFunc,
-) *builder.Builder {
+	preds ...predicate.Predicate,
+) (*builder.Builder, bool) {
 	mapper := mgr.GetRESTMapper()
 	for _, gvk := range gvks {
 		if _, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); err == nil {
 			u := &unstructured.Unstructured{}
 			u.SetGroupVersionKind(gvk)
-			return bldr.Watches(u, handler.EnqueueRequestsFromMapFunc(mapFn))
+			if len(preds) > 0 {
+				return bldr.Watches(u, handler.EnqueueRequestsFromMapFunc(mapFn), builder.WithPredicates(preds...)), true
+			}
+			return bldr.Watches(u, handler.EnqueueRequestsFromMapFunc(mapFn)), true
 		}
 	}
-	return bldr
+	return bldr, false
 }

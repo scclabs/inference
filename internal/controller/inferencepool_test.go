@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/workspace"
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
@@ -124,7 +123,7 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "pool-v1",
 				Namespace: "default",
-				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
+				Labels:    map[string]string{"kueue.x-k8s.io/queue-name": "alpha"},
 			},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{
@@ -134,7 +133,7 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 				Topology: v1.InferTopologySpec{
 					Mode:               v1.TopologySingleNode,
 					Replicas:           1,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 1},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1))},
 				},
 				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 2},
 			},

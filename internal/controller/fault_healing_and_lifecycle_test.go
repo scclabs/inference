@@ -375,8 +375,6 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 		Client:                    cl,
 		APIReader:                 cl,
 		Scheme:                    s,
-		DisableModelHubAdapter:    true,
-		DisableWorkspaceAdapter:   true,
 		DisableGatewayIntegration: true,
 		DisableKEDAIntegration:    true,
 		DisableGangIntegration:    true,
@@ -494,47 +492,45 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	}
 }
 
-func TestDisabledAdaptersDegradeWithoutTouchingExternalAPIs(t *testing.T) {
+func TestUnconfiguredExternalAdaptersDegradeCleanly(t *testing.T) {
 	s := newFeaturesScheme(t)
-	svcWS := &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "no-ws", Namespace: "default"},
+	svcFlavor := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-ext-flavor", Namespace: "default"},
 		Spec: v1.InferenceDeploymentSpec{
-			FlavorRef: &v1.TypedObjectRef{APIGroup: "workspace.scclabs.dev", Kind: "InstanceType", Name: "gpu-5090-1x"},
+			FlavorRef: &v1.TypedObjectRef{APIGroup: "flavor.example.com", Kind: "ClusterGPUFlavor", Name: "gpu-5090-1x"},
 			Engine:    v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
-	svcMH := &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "no-mh", Namespace: "default"},
+	svcModel := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-ext-model", Namespace: "default"},
 		Spec: v1.InferenceDeploymentSpec{
-			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Name: "qwen-art"}},
+			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{APIGroup: "registry.example.com", Kind: "ClusterModel", Name: "qwen-art"}},
 			Engine:      v1.InferEngineSpec{Image: testEngineImage},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).
-		WithObjects(svcWS, svcMH).WithStatusSubresource(svcWS, svcMH).Build()
+		WithObjects(svcFlavor, svcModel).WithStatusSubresource(svcFlavor, svcModel).Build()
 	r := &InferenceDeploymentReconciler{
-		Client:                  cl,
-		APIReader:               cl,
-		Scheme:                  s,
-		DisableWorkspaceAdapter: true,
-		DisableModelHubAdapter:  true,
+		Client:    cl,
+		APIReader: cl,
+		Scheme:    s,
 	}
 
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-ws"}}); err != nil {
-		t.Fatalf("reconcile no-ws: %v", err)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-ext-flavor"}}); err != nil {
+		t.Fatalf("reconcile no-ext-flavor: %v", err)
 	}
-	var gotWS v1.InferenceDeployment
-	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-ws"}, &gotWS)
-	if gotWS.Status.Phase != v1.DeploymentPhaseDegraded {
-		t.Errorf("no-ws phase = %q, want Degraded", gotWS.Status.Phase)
+	var gotFlavor v1.InferenceDeployment
+	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-ext-flavor"}, &gotFlavor)
+	if gotFlavor.Status.Phase != v1.DeploymentPhaseDegraded {
+		t.Errorf("no-ext-flavor phase = %q, want Degraded", gotFlavor.Status.Phase)
 	}
 
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-mh"}}); err != nil {
-		t.Fatalf("reconcile no-mh: %v", err)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "no-ext-model"}}); err != nil {
+		t.Fatalf("reconcile no-ext-model: %v", err)
 	}
-	var gotMH v1.InferenceDeployment
-	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-mh"}, &gotMH)
-	if gotMH.Status.Phase != v1.DeploymentPhaseDegraded {
-		t.Errorf("no-mh phase = %q, want Degraded", gotMH.Status.Phase)
+	var gotModel v1.InferenceDeployment
+	_ = cl.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "no-ext-model"}, &gotModel)
+	if gotModel.Status.Phase != v1.DeploymentPhaseDegraded {
+		t.Errorf("no-ext-model phase = %q, want Degraded", gotModel.Status.Phase)
 	}
 }

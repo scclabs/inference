@@ -7,7 +7,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - namespaces
   - nodes
   verbs:
   - get
@@ -158,18 +157,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - modelhub.scclabs.dev
-  resources:
-  - clustermodelpools
-  - clustermodels
-  - modelartifacts
-  - modelcaches
-  - models
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies
@@ -218,12 +205,4 @@ rules:
   - list
   - patch
   - update
-  - watch
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
-  - instancetypes
-  verbs:
-  - get
-  - list
   - watch

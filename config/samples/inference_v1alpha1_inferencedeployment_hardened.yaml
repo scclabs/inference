@@ -13,6 +13,7 @@ spec:
     servingPort: 8080
   modelSource:
     storageUri: hf://Qwen/Qwen3-8B
+    fetcherImage: ghcr.io/example/storage-initializer:v1.0.0
   topology:
     mode: SingleNode
     replicas: 2

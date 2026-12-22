@@ -82,6 +82,19 @@ spec:
             - --enable-per-deployment-metrics={{ .Values.metrics.perDeploymentMetrics }}
             - --health-probe-bind-address=:8081
             - --leader-elect={{ or .Values.leaderElection (and (not $useStatefulSet) (or .Values.webhook.enabled (gt (int .Values.replicas) 1))) }}
+            {{- with .Values.concurrency }}
+            {{- if .maxConcurrentReconciles }}
+            - --max-concurrent-reconciles={{ .maxConcurrentReconciles }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.kubeAPI }}
+            {{- if .qps }}
+            - --kube-api-qps={{ .qps }}
+            {{- end }}
+            {{- if .burst }}
+            - --kube-api-burst={{ .burst }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.prometheusAddress }}
             - --prometheus-address={{ .Values.prometheusAddress }}
             {{- end }}
@@ -89,7 +102,6 @@ spec:
             - --enable-webhooks=true
             {{- end }}
             - --default-epp-mode={{ .Values.epp.defaultMode }}
-            - --shared-epp-service={{ .Release.Namespace }}/{{ .Values.epp.shared.serviceName }}
             {{- with .Values.gateway }}
             {{- if .defaultName }}
             - --default-gateway-name={{ .defaultName }}
@@ -114,8 +126,6 @@ spec:
             {{- if .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," .Values.watchNamespaces }}
             {{- end }}
-            - --enable-modelhub-adapter={{ include "inference.integrationEnabled" (dict "root" . "name" "modelhub" "default" "false") }}
-            - --enable-workspace-adapter={{ include "inference.integrationEnabled" (dict "root" . "name" "workspace" "default" "false") }}
             - --enable-gang-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "gang" "default" "true") }}
             - --enable-lws-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "lws" "default" "true") }}
             - --enable-gateway-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true") }}
@@ -150,6 +160,9 @@ spec:
             {{- end }}
             {{- if .Values.defaultStorageInitializerImage }}
             - --default-storage-initializer-image={{ .Values.defaultStorageInitializerImage }}
+            {{- end }}
+            {{- if .Values.security.allowedEngineImagePrefixes }}
+            - --allowed-engine-image-prefixes={{ join "," .Values.security.allowedEngineImagePrefixes }}
             {{- end }}
             {{- if .Values.security.allowedFetcherImagePrefixes }}
             - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
@@ -245,7 +258,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "inference.selectorLabels" . | nindent 4 }}
+    {{- include "inference.selectorLabels" . | nindent 6 }}
 {{- end }}
 {{- if .Values.pdb.enabled }}
 ---

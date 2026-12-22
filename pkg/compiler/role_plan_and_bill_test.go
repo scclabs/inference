@@ -70,13 +70,13 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 		},
 	}
 
-	pShape, err := ShapeFromClusterInferenceFlavor(prefillFlavor)
+	pFlavor, err := FlavorFromClusterInferenceFlavor(prefillFlavor)
 	if err != nil {
-		t.Fatalf("prefill flavor shape: %v", err)
+		t.Fatalf("prefill flavor: %v", err)
 	}
-	dShape, err := ShapeFromClusterInferenceFlavor(decodeFlavor)
+	dFlavor, err := FlavorFromClusterInferenceFlavor(decodeFlavor)
 	if err != nil {
-		t.Fatalf("decode flavor shape: %v", err)
+		t.Fatalf("decode flavor: %v", err)
 	}
 
 	userSpec := &v1.InferenceDeployment{
@@ -129,10 +129,10 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	}
 	origCopy := userSpec.DeepCopy()
 
-	// Verify CalculateResourceBill does not mutate userSpec and matches gang totals.
-	flavors := map[string]InstanceTypeShape{
-		"gpu-l20-8x":    pShape,
-		"amd-mi300x-8x": dShape,
+	// Verify CalculateResourceBill and Compile do NOT mutate userSpec and expand flavors purely in memory.
+	flavors := map[string]FlavorSpec{
+		"gpu-l20-8x":    pFlavor,
+		"amd-mi300x-8x": dFlavor,
 	}
 	bill, err := CalculateResourceBill(userSpec, flavors)
 	if err != nil {
@@ -141,9 +141,9 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	if !reflect.DeepEqual(userSpec, origCopy) {
 		t.Fatal("CalculateResourceBill mutated caller's InferenceDeployment")
 	}
-	// Desired engine Pods: 1*1 (prefill) + 2*2 (decode LWS) = 5.
-	if bill.DesiredPods != 5 {
-		t.Fatalf("DesiredPods = %d, want 5", bill.DesiredPods)
+	// Desired engine Pods: 1*1 (prefill) + 2*2 (decode LWS) = 5; DesiredTotalPods includes 2 pd-router = 7.
+	if bill.DesiredPods != 5 || bill.DesiredTotalPods != 7 {
+		t.Fatalf("DesiredPods=%d DesiredTotalPods=%d, want 5 and 7", bill.DesiredPods, bill.DesiredTotalPods)
 	}
 	if bill.DesiredAccelerators["nvidia.com/gpu"] != 8 || bill.DesiredAccelerators["amd.com/gpu"] != 32 {
 		t.Fatalf("DesiredAccelerators = %+v, want 8 nvidia + 32 amd", bill.DesiredAccelerators)
@@ -157,20 +157,10 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 		t.Fatalf("DesiredNetworkDevices = %+v, want 9 rdma/hca", bill.DesiredNetworkDevices)
 	}
 
-	// Expand in memory on working copy and Compile full plan.
-	working := userSpec.DeepCopy()
-	ApplyShapeToWorkerResources(&working.Spec.Topology.PrefillPool.ResourcesPerWorker, pShape)
-	ApplyShapeToWorkerResources(&working.Spec.Topology.DecodePool.ResourcesPerWorker, dShape)
-
-	plan, err := Compile(working, CompileInput{
-		ModelMount: ModelMountSpec{PVCName: "models-pvc", SubPath: "deepseek-v3", MountPath: "/models"},
-		RenderOptions: RenderOptions{
-			GangProvider: GangProviderVolcano,
-			RoleFlavorShapes: map[string]InstanceTypeShape{
-				"prefill": pShape,
-				"decode":  dShape,
-			},
-		},
+	plan, err := Compile(userSpec, CompileInput{
+		Flavors:          flavors,
+		ModelMount:       ModelMountSpec{PVCName: "models-pvc", SubPath: "deepseek-v3", MountPath: "/models"},
+		RenderOptions:    RenderOptions{GangProvider: GangProviderVolcano},
 		IncludeWorkloads: true,
 		EnableGang:       true,
 		EnableLWS:        true,
@@ -179,6 +169,9 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
+	}
+	if !reflect.DeepEqual(userSpec, origCopy) {
+		t.Fatal("Compile mutated caller's InferenceDeployment")
 	}
 
 	// Prefill (Deployment) + PDRouter (Deployment) = 2 Deployments; Decode = 1 LWS.
@@ -211,12 +204,10 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 		t.Errorf("prefill env = %v", prefillEnv)
 	}
 
-	// Decode LWS verification.
+	// Decode LWS verification directly on typed struct.
 	decodeLWS := plan.LeaderWorkerSets[0]
-	leaderLabels, _, _ := unstructured.NestedStringMap(decodeLWS.Object,
-		"spec", "leaderWorkerTemplate", "leaderTemplate", "metadata", "labels")
-	workerLabels, _, _ := unstructured.NestedStringMap(decodeLWS.Object,
-		"spec", "leaderWorkerTemplate", "workerTemplate", "metadata", "labels")
+	leaderLabels := decodeLWS.Spec.LeaderWorkerTemplate.LeaderTemplate.Labels
+	workerLabels := decodeLWS.Spec.LeaderWorkerTemplate.WorkerTemplate.Labels
 	if leaderLabels[v1.LabelFlavor] != "amd-mi300x-8x" ||
 		leaderLabels[v1.LabelPDRole] != v1.LabelPDRoleDecode ||
 		leaderLabels[v1.LabelEngineWorker] != v1.LabelEngineWorkerValue {
@@ -228,8 +219,7 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	if workerLabels[v1.LabelEngineWorker] != v1.LabelEngineWorkerValue {
 		t.Errorf("decode worker must carry engine-worker=true for <name>-workers headless discovery: %v", workerLabels)
 	}
-	decodeSel, _, _ := unstructured.NestedStringMap(decodeLWS.Object,
-		"spec", "leaderWorkerTemplate", "leaderTemplate", "spec", "nodeSelector")
+	decodeSel := decodeLWS.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec.NodeSelector
 	if decodeSel["pool"] != "decode-mi300x" || decodeSel["amd.com/gpu.product"] != "MI300X" {
 		t.Errorf("decode nodeSelector = %v (must not collide with prefill-l20)", decodeSel)
 	}
@@ -276,24 +266,28 @@ func TestCalculateResourceBillStoppedAndEngineDescriptors(t *testing.T) {
 		t.Fatalf("unexpected descriptors: %v", names)
 	}
 
-	// Regression: CRD OpenAPI schema defaulting populates GPUs=1, CPU="8", Memory="32Gi", ShmRatio="0.5"
-	// on Disaggregated pool resourcesPerWorker; top-level flavorRef must still propagate cleanly.
+	// Regression: top-level flavorRef propagates cleanly into Disaggregated pools purely in memory
+	// without mutating openapiDefaulted.Spec.
 	openapiDefaulted := &v1.InferenceDeployment{
 		Spec: v1.InferenceDeploymentSpec{
+			FlavorRef: &v1.TypedObjectRef{Name: "gpu-2x"},
 			Topology: v1.InferTopologySpec{
 				Mode:               v1.TopologyDisaggregated,
-				ResourcesPerWorker: v1.WorkerResources{GPUs: 1, CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
+				ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1)), CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
 				PrefillPool: &v1.InferDisaggRoleSpec{
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 1, CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1)), CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
 				},
 			},
 		},
 	}
-	ApplyInstanceTypeShape(openapiDefaulted, InstanceTypeShape{CPU: "16", Memory: "64Gi", GPUs: 2})
-	if openapiDefaulted.Spec.Topology.PrefillPool.ResourcesPerWorker.CPU != "16" ||
-		openapiDefaulted.Spec.Topology.PrefillPool.ResourcesPerWorker.GPUs != 2 {
-		t.Fatalf("expected OpenAPI-defaulted PrefillPool to inherit top-level flavor, got %+v",
-			openapiDefaulted.Spec.Topology.PrefillPool.ResourcesPerWorker)
+	plans := BuildRolePlansWithFlavors(openapiDefaulted, map[string]FlavorSpec{
+		"gpu-2x": {CPU: "16", Memory: "64Gi", Accelerator: &v1.AcceleratorSpec{Count: 2}},
+	}, false)
+	if len(plans) != 1 || plans[0].Resources.CPU != "16" || ResolveAccelerator(plans[0].Resources).Count != 2 {
+		t.Fatalf("expected OpenAPI-defaulted PrefillPool to inherit top-level flavor in memory, got %+v", plans)
+	}
+	if openapiDefaulted.Spec.Topology.PrefillPool.ResourcesPerWorker.CPU != "8" {
+		t.Fatal("BuildRolePlansWithFlavors must never mutate input InferenceDeployment spec")
 	}
 }
 

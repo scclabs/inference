@@ -52,6 +52,7 @@ type ServiceResourceBill struct {
 	EffectiveTopology     v1.TopologyMode               `json:"effectiveTopology"`
 	Roles                 []RoleResourceBill            `json:"roles"`
 	DesiredPods           int32                         `json:"desiredPods"`
+	DesiredTotalPods      int32                         `json:"desiredTotalPods"`
 	DesiredAccelerators   map[corev1.ResourceName]int64 `json:"desiredAccelerators,omitempty"`
 	MaxAccelerators       map[corev1.ResourceName]int64 `json:"maxAccelerators,omitempty"`
 	DesiredNetworkDevices map[corev1.ResourceName]int64 `json:"desiredNetworkDevices,omitempty"`
@@ -60,22 +61,25 @@ type ServiceResourceBill struct {
 }
 
 // CalculateResourceBill computes the deterministic Pod, accelerator, high-speed fabric,
-// CPU, and memory footprint of dep (expanding any referenced flavors in memory without
-// mutating dep). Upper-layer platforms call this pure function for preflight quota checks.
+// CPU, and memory footprint of dep (expanding any referenced flavors purely in memory
+// without mutating dep). Upper-layer platforms call this pure function for quota preflight.
 func CalculateResourceBill(
 	dep *v1.InferenceDeployment,
-	resolvedFlavors map[string]InstanceTypeShape,
+	resolvedFlavors map[string]FlavorSpec,
 ) (ServiceResourceBill, error) {
 	if dep == nil {
 		return ServiceResourceBill{}, fmt.Errorf("InferenceDeployment is required")
 	}
-	cloned := dep.DeepCopy()
-	if err := expandFlavorsFromMap(cloned, resolvedFlavors); err != nil {
+	if err := validateFlavorMapCoverage(dep, resolvedFlavors); err != nil {
 		return ServiceResourceBill{}, err
 	}
-	plans := BuildRolePlans(cloned)
+	plans := BuildRolePlansWithFlavors(dep, resolvedFlavors, false)
+	effTopo := EffectiveTopology(dep.Spec.Topology)
+	if len(plans) == 1 && plans[0].Role == roleServing {
+		effTopo = plans[0].EffectiveTopology
+	}
 	out := ServiceResourceBill{
-		EffectiveTopology:     EffectiveTopology(cloned.Spec.Topology),
+		EffectiveTopology:     effTopo,
 		Roles:                 make([]RoleResourceBill, 0, len(plans)),
 		DesiredAccelerators:   map[corev1.ResourceName]int64{},
 		MaxAccelerators:       map[corev1.ResourceName]int64{},
@@ -90,6 +94,7 @@ func CalculateResourceBill(
 
 		desiredPods := int64(rp.DesiredReplicas) * int64(rp.PodsPerReplica)
 		maxPods := int64(rp.MaxReplicas) * int64(rp.PodsPerReplica)
+		out.DesiredTotalPods += int32(desiredPods)
 		if rp.IsEngineWorker {
 			out.DesiredPods += int32(desiredPods)
 		}
@@ -161,41 +166,28 @@ func buildRoleResourceBill(rp RolePlan) RoleResourceBill {
 	return rb
 }
 
-func expandFlavorsFromMap(dep *v1.InferenceDeployment, flavors map[string]InstanceTypeShape) error {
-	lookup := func(fieldPath string, ref *v1.TypedObjectRef) (*InstanceTypeShape, error) {
+func validateFlavorMapCoverage(dep *v1.InferenceDeployment, flavors map[string]FlavorSpec) error {
+	check := func(fieldPath string, ref *v1.TypedObjectRef) error {
 		if ref == nil || strings.TrimSpace(ref.Name) == "" {
-			return nil, nil
+			return nil
 		}
 		name := strings.TrimSpace(ref.Name)
-		shape, ok := flavors[name]
-		if !ok {
-			return nil, fmt.Errorf("%s references unknown flavor %q", fieldPath, name)
+		if _, ok := flavors[name]; !ok {
+			return fmt.Errorf("%s references unknown flavor %q", fieldPath, name)
 		}
-		return &shape, nil
+		return nil
 	}
-	topShape, err := lookup("spec.flavorRef", dep.Spec.FlavorRef)
-	if err != nil {
+	if err := check("spec.flavorRef", dep.Spec.FlavorRef); err != nil {
 		return err
 	}
-	if topShape != nil {
-		ApplyInstanceTypeShape(dep, *topShape)
-	}
 	if p := dep.Spec.Topology.PrefillPool; p != nil {
-		pShape, err := lookup("spec.topology.prefillPool.flavorRef", p.FlavorRef)
-		if err != nil {
+		if err := check("spec.topology.prefillPool.flavorRef", p.FlavorRef); err != nil {
 			return err
-		}
-		if pShape != nil {
-			ApplyShapeToWorkerResources(&p.ResourcesPerWorker, *pShape)
 		}
 	}
 	if d := dep.Spec.Topology.DecodePool; d != nil {
-		dShape, err := lookup("spec.topology.decodePool.flavorRef", d.FlavorRef)
-		if err != nil {
+		if err := check("spec.topology.decodePool.flavorRef", d.FlavorRef); err != nil {
 			return err
-		}
-		if dShape != nil {
-			ApplyShapeToWorkerResources(&d.ResourcesPerWorker, *dShape)
 		}
 	}
 	return nil

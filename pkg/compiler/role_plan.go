@@ -19,7 +19,6 @@ package compiler
 import (
 	"slices"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -44,6 +43,8 @@ var LeaderWorkerSetGVK = schema.GroupVersionKind{
 // RolePlan is the normalized internal representation of one workload role within an
 // InferenceDeployment. SingleNode/MultiNode normalize to a single "serving" RolePlan,
 // while Disaggregated normalizes to "prefill", "decode", and optional "pd-router" RolePlans.
+// It serves as the single source of truth for workload rendering, Gang minResources,
+// KEDA targets, desired replica/pod counts, and CalculateResourceBill.
 type RolePlan struct {
 	Role              string
 	IsEngineWorker    bool
@@ -51,6 +52,7 @@ type RolePlan struct {
 	WorkloadKind      string
 	WorkloadName      string
 	FlavorName        string
+	FlavorRef         *v1.TypedObjectRef
 	MinReplicas       int32
 	DesiredReplicas   int32
 	MaxReplicas       int32
@@ -59,6 +61,8 @@ type RolePlan struct {
 	PP                int32
 	ForceRDMA         bool
 	Resources         v1.WorkerResources
+	NodeSelector      map[string]string
+	Tolerations       []corev1.Toleration
 	RouterResources   *corev1.ResourceRequirements
 	ExtraArgs         []string
 	Env               []corev1.EnvVar
@@ -77,18 +81,6 @@ func RoleGroupSize(tp, pp, accPerPod int32) int32 {
 		}
 	}
 	return groupSize
-}
-
-// IsDisaggRoleMultiNode reports whether a Disaggregated prefill/decode role requires
-// a multi-node LeaderWorkerSet because TP * PP exceeds its per-worker accelerator count.
-func IsDisaggRoleMultiNode(pool *v1.InferDisaggRoleSpec) bool {
-	if pool == nil {
-		return false
-	}
-	tp := max(pool.TensorParallelSize, 1)
-	pp := max(pool.PipelineParallelSize, 1)
-	acc := ResolveAccelerator(pool.ResourcesPerWorker).Count
-	return acc > 0 && tp*pp > acc
 }
 
 // RoleLeaderWorkerSetName returns the deterministic LeaderWorkerSet name for a role.
@@ -117,44 +109,92 @@ func RoleDeploymentName(svcName, role string) string {
 	}
 }
 
-// RoleFlavorName returns the effective flavor name for role, preferring role-level
-// flavorRef overrides over top-level spec.flavorRef.
-func RoleFlavorName(svc *v1.InferenceDeployment, role string) string {
+// RoleFlavorRef returns the effective flavor TypedObjectRef for role, preferring
+// role-level flavorRef overrides over top-level spec.flavorRef.
+func RoleFlavorRef(svc *v1.InferenceDeployment, role string) *v1.TypedObjectRef {
 	if svc == nil {
-		return ""
+		return nil
 	}
 	switch role {
 	case rolePrefill:
-		if p := svc.Spec.Topology.PrefillPool; p != nil && p.FlavorRef != nil {
-			if n := strings.TrimSpace(p.FlavorRef.Name); n != "" {
-				return n
-			}
+		if p := svc.Spec.Topology.PrefillPool; p != nil && p.FlavorRef != nil && strings.TrimSpace(p.FlavorRef.Name) != "" {
+			return p.FlavorRef
 		}
 	case roleDecode:
-		if d := svc.Spec.Topology.DecodePool; d != nil && d.FlavorRef != nil {
-			if n := strings.TrimSpace(d.FlavorRef.Name); n != "" {
-				return n
-			}
+		if d := svc.Spec.Topology.DecodePool; d != nil && d.FlavorRef != nil && strings.TrimSpace(d.FlavorRef.Name) != "" {
+			return d.FlavorRef
 		}
 	}
-	if svc.Spec.FlavorRef != nil {
-		return strings.TrimSpace(svc.Spec.FlavorRef.Name)
+	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "" {
+		return svc.Spec.FlavorRef
+	}
+	return nil
+}
+
+// RoleFlavorName returns the effective flavor name for role.
+func RoleFlavorName(svc *v1.InferenceDeployment, role string) string {
+	if ref := RoleFlavorRef(svc, role); ref != nil {
+		return strings.TrimSpace(ref.Name)
 	}
 	return ""
 }
 
-// BuildRolePlans normalizes svc's topology into an ordered slice of RolePlans.
+// EffectiveTopology resolves Auto topology to SingleNode or MultiNode using resolved
+// accelerator count when flavors are supplied.
+func EffectiveTopology(spec v1.InferTopologySpec) v1.TopologyMode {
+	return effectiveTopologyWithResources(spec, spec.ResourcesPerWorker)
+}
+
+func effectiveTopologyWithResources(spec v1.InferTopologySpec, res v1.WorkerResources) v1.TopologyMode {
+	if spec.Mode != "" && spec.Mode != v1.TopologyAuto {
+		return spec.Mode
+	}
+	tp := max(spec.TensorParallelSize, 1)
+	pp := max(spec.PipelineParallelSize, 1)
+	accPerWorker := max(ResolveAccelerator(res).Count, 1)
+	if tp*pp > accPerWorker {
+		return v1.TopologyMultiNode
+	}
+	return v1.TopologySingleNode
+}
+
+// BuildRolePlans normalizes svc's topology into an ordered slice of RolePlans
+// without external flavor expansion.
 func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
+	return BuildRolePlansWithFlavors(svc, nil, false)
+}
+
+// BuildRolePlansWithFlavors normalizes svc's topology into RolePlans while applying
+// resolved flavors purely in memory (never mutating svc). Role-level flavorRef takes
+// full precedence over top-level spec.flavorRef for both resources and node placement.
+func BuildRolePlansWithFlavors(
+	svc *v1.InferenceDeployment,
+	flavors map[string]FlavorSpec,
+	effectiveStopped bool,
+) []RolePlan {
 	if svc == nil {
 		return nil
 	}
-	topo := EffectiveTopology(svc.Spec.Topology)
-	stopped := svc.Spec.DesiredState == v1.DesiredStateStopped
+	stopped := effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped
 
-	if topo != v1.TopologyDisaggregated {
+	lookupFlavor := func(ref *v1.TypedObjectRef) *FlavorSpec {
+		if ref == nil || len(flavors) == 0 {
+			return nil
+		}
+		if f, ok := flavors[strings.TrimSpace(ref.Name)]; ok {
+			return &f
+		}
+		return nil
+	}
+
+	topRef := RoleFlavorRef(svc, roleServing)
+	topFlavor := lookupFlavor(topRef)
+
+	if svc.Spec.Topology.Mode != v1.TopologyDisaggregated {
+		res := mergeWorkerResourcesWithFlavor(svc.Spec.Topology.ResourcesPerWorker, topFlavor)
+		topo := effectiveTopologyWithResources(svc.Spec.Topology, res)
 		tp := max(svc.Spec.Topology.TensorParallelSize, 1)
 		pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
-		res := svc.Spec.Topology.ResourcesPerWorker
 		accCount := ResolveAccelerator(res).Count
 
 		desired := max(svc.Spec.Topology.Replicas, 1)
@@ -163,7 +203,7 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 		}
 		minRep, maxRep := desired, desired
 		if svc.Spec.Autoscaling != nil {
-			minRep, maxRep = ResolveScalingBounds(svc.Spec.Autoscaling, time.Time{})
+			minRep, maxRep = ResolveScalingBounds(svc.Spec.Autoscaling)
 		}
 		if stopped {
 			desired = 0
@@ -176,6 +216,7 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 			WorkloadKind:      WorkloadKindDeployment,
 			WorkloadName:      RoleDeploymentName(svc.Name, roleServing),
 			FlavorName:        RoleFlavorName(svc, roleServing),
+			FlavorRef:         topRef,
 			MinReplicas:       minRep,
 			DesiredReplicas:   desired,
 			MaxReplicas:       maxRep,
@@ -184,6 +225,8 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 			PP:                pp,
 			ForceRDMA:         topo == v1.TopologyMultiNode,
 			Resources:         res,
+			NodeSelector:      mergeRoleNodeSelector(svc.Spec.Scheduling.NodeSelector, topFlavor, res),
+			Tolerations:       mergeRoleTolerations(svc.Spec.Scheduling.Tolerations, topFlavor),
 			Autoscaling:       svc.Spec.Autoscaling,
 		}
 		if topo == v1.TopologyMultiNode {
@@ -195,14 +238,27 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 		return []RolePlan{rp}
 	}
 
-	var plans []RolePlan
+	plans := make([]RolePlan, 0, 3)
 	addDisaggPool := func(role string, pool *v1.InferDisaggRoleSpec) {
 		if pool == nil {
 			return
 		}
+		roleRef := RoleFlavorRef(svc, role)
+		roleFlavor := lookupFlavor(roleRef)
+		hasExplicitRoleFlavor := pool.FlavorRef != nil && strings.TrimSpace(pool.FlavorRef.Name) != ""
+
+		var res v1.WorkerResources
+		if hasExplicitRoleFlavor || isEmptyWorkerResources(pool.ResourcesPerWorker) {
+			res = mergeWorkerResourcesWithFlavor(pool.ResourcesPerWorker, roleFlavor)
+		} else {
+			res = *pool.ResourcesPerWorker.DeepCopy()
+			if roleFlavor != nil && roleFlavor.NetworkDevice != nil && res.NetworkDevice == nil {
+				res.NetworkDevice = roleFlavor.NetworkDevice.DeepCopy()
+			}
+		}
+
 		tp := max(pool.TensorParallelSize, 1)
 		pp := max(pool.PipelineParallelSize, 1)
-		res := pool.ResourcesPerWorker
 		accCount := ResolveAccelerator(res).Count
 		desired := max(pool.Replicas, 1)
 		if pool.Autoscaling != nil && pool.Autoscaling.MinReplicas != nil {
@@ -210,7 +266,7 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 		}
 		minRep, maxRep := desired, desired
 		if pool.Autoscaling != nil {
-			minRep, maxRep = ResolveScalingBounds(pool.Autoscaling, time.Time{})
+			minRep, maxRep = ResolveScalingBounds(pool.Autoscaling)
 		}
 		if stopped {
 			desired = 0
@@ -222,6 +278,7 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 			WorkloadKind:      WorkloadKindDeployment,
 			WorkloadName:      RoleDeploymentName(svc.Name, role),
 			FlavorName:        RoleFlavorName(svc, role),
+			FlavorRef:         roleRef,
 			MinReplicas:       minRep,
 			DesiredReplicas:   desired,
 			MaxReplicas:       maxRep,
@@ -230,11 +287,13 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 			PP:                pp,
 			ForceRDMA:         true,
 			Resources:         res,
+			NodeSelector:      mergeRoleNodeSelector(svc.Spec.Scheduling.NodeSelector, roleFlavor, res),
+			Tolerations:       mergeRoleTolerations(svc.Spec.Scheduling.Tolerations, roleFlavor),
 			ExtraArgs:         slices.Clone(pool.ExtraArgs),
 			Env:               slices.Clone(pool.Env),
 			Autoscaling:       pool.Autoscaling,
 		}
-		if IsDisaggRoleMultiNode(pool) {
+		if accCount > 0 && tp*pp > accCount {
 			rp.EffectiveTopology = v1.TopologyMultiNode
 			rp.WorkloadKind = WorkloadKindLeaderWorkerSet
 			rp.WorkloadName = RoleLeaderWorkerSetName(svc.Name, role)
@@ -272,4 +331,53 @@ func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 		})
 	}
 	return plans
+}
+
+func isEmptyWorkerResources(res v1.WorkerResources) bool {
+	if res.Accelerator != nil || res.NetworkDevice != nil {
+		return false
+	}
+	gpuDefault := res.GPUs == nil || *res.GPUs == 1
+	cpuDefault := strings.TrimSpace(res.CPU) == "" || strings.TrimSpace(res.CPU) == "8"
+	memDefault := strings.TrimSpace(res.Memory) == "" || strings.TrimSpace(res.Memory) == "32Gi"
+	shmDefault := strings.TrimSpace(res.ShmRatio) == "" || strings.TrimSpace(res.ShmRatio) == "0.5"
+	return gpuDefault && cpuDefault && memDefault && shmDefault
+}
+
+// ComputeDesiredReplicasFromPlans returns desired engine replicas (LWS groups or Deployment replicas).
+func ComputeDesiredReplicasFromPlans(plans []RolePlan) int32 {
+	var total int32
+	for _, rp := range plans {
+		if rp.IsEngineWorker {
+			total += rp.DesiredReplicas
+		}
+	}
+	return total
+}
+
+// ComputeDesiredPodsFromPlans returns desired engine worker Pod count across all roles.
+func ComputeDesiredPodsFromPlans(plans []RolePlan) int32 {
+	var total int32
+	for _, rp := range plans {
+		if rp.IsEngineWorker {
+			total += rp.DesiredReplicas * rp.PodsPerReplica
+		}
+	}
+	return total
+}
+
+// ComputeDesiredReplicas calculates desired engine replicas from svc.
+func ComputeDesiredReplicas(svc *v1.InferenceDeployment) int32 {
+	return ComputeDesiredReplicasFromPlans(BuildRolePlans(svc))
+}
+
+// ComputeDesiredPods calculates desired engine worker Pods from svc.
+func ComputeDesiredPods(svc *v1.InferenceDeployment) int32 {
+	return ComputeDesiredPodsFromPlans(BuildRolePlans(svc))
+}
+
+// LeaderWorkerGroupSize returns the Pods in one MultiNode group for top-level topology.
+func LeaderWorkerGroupSize(svc *v1.InferenceDeployment) int32 {
+	acc := ResolveAccelerator(svc.Spec.Topology.ResourcesPerWorker).Count
+	return RoleGroupSize(svc.Spec.Topology.TensorParallelSize, svc.Spec.Topology.PipelineParallelSize, acc)
 }

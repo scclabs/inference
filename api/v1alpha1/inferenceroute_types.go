@@ -64,6 +64,7 @@ type RouteMirrorBackend struct {
 
 // InferenceRouteSpec exposes one or more logical model names over a Gateway API HTTPRoute
 // backed by weighted InferenceDeployment pools and optional cross-pool autoFailover.
+// +kubebuilder:validation:XValidation:rule="self.backends.exists(b, b.weight > 0)",message="backends total weight must be greater than 0"
 type InferenceRouteSpec struct {
 	// ModelNames exposes one or more logical model names over the same backend deployment set
 	// (e.g. a shared base model and its sidecar/static LoRA adapters).

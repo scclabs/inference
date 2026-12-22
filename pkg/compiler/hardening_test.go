@@ -19,7 +19,6 @@ package compiler
 import (
 	"encoding/json"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,7 +28,7 @@ import (
 )
 
 func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
-	t.Run("SEC-01 blocks tenant HostNetwork without flavorRef", func(t *testing.T) {
+	t.Run("SEC-01 blocks explicit tenant HostNetwork even when flavorRef is attached", func(t *testing.T) {
 		svc := baseService()
 		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
 			ResourceName: "rdma/hca",
@@ -37,13 +36,32 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 			Mode:         v1.RDMAModeHostNetwork,
 		}
 		policy := SecurityPolicy{DenyTenantHostNetwork: true}
-		if err := ValidateInferenceDeploymentWithPolicy(svc, policy); err == nil {
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to reject direct tenant HostNetwork")
 		}
-		// Cluster-scoped flavorRef is admin-curated and permitted.
+		// Attaching flavorRef MUST NOT let a tenant smuggle explicit HostNetwork in spec.
 		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "h800-8x-rdma"}
-		if err := ValidateInferenceDeploymentWithPolicy(svc, policy); err != nil {
-			t.Fatalf("expected flavorRef service to pass HostNetwork policy, got: %v", err)
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
+			t.Fatal("expected DenyTenantHostNetwork to still reject explicit tenant HostNetwork when flavorRef is set")
+		}
+		// When tenant leaves networkDevice unset, cluster-curated flavor expands HostNetwork cleanly in memory.
+		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = nil
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err != nil {
+			t.Fatalf("expected clean spec with flavorRef to pass HostNetwork policy, got: %v", err)
+		}
+		plan, err := Compile(svc, CompileInput{
+			Flavors: map[string]FlavorSpec{
+				"h800-8x-rdma": {
+					NetworkDevice: &v1.NetworkDeviceSpec{
+						ResourceName: "rdma/hca", Count: 1, Mode: v1.RDMAModeHostNetwork,
+					},
+				},
+			},
+			IncludeWorkloads: true,
+			DefaultEPPMode:   v1.EPPModeDisabled,
+		})
+		if err != nil || len(plan.Deployments) != 1 || !plan.Deployments[0].Spec.Template.Spec.HostNetwork {
+			t.Fatalf("expected cluster flavor to grant HostNetwork in memory: err=%v plan=%+v", err, plan)
 		}
 	})
 
@@ -92,11 +110,11 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 			EnforceCSIDriverAllowlist: true,
 			AllowedCSIDrivers:         []string{"juicefs.csi.io"},
 		}
-		if err := ValidateInferenceDeploymentWithPolicy(svc, policy); err == nil {
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected disallowed CSI driver to be rejected")
 		}
 		svc.Spec.Volumes[0].CSI.Driver = "juicefs.csi.io"
-		if err := ValidateInferenceDeploymentWithPolicy(svc, policy); err != nil {
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err != nil {
 			t.Fatalf("allowed CSI driver rejected: %v", err)
 		}
 	})
@@ -166,7 +184,6 @@ func TestCompileDeterminismAndNoInputMutation(t *testing.T) {
 		ModelMount:               ModelMountSpec{PVCName: "models", SubPath: "qwen"},
 		DefaultEPPMode:           v1.EPPModeDisabled,
 		DefaultPrometheusAddress: DefaultPrometheusAddress,
-		Now:                      time.Unix(1700000000, 0),
 		IncludeWorkloads:         true,
 		EnableGang:               true,
 		EnableLWS:                true,

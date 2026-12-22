@@ -128,11 +128,11 @@ jobs:
           make helm-lint helm-template
           helm template inference charts/inference --namespace inference-system \
             --set webhook.enabled=true \
-            --set epp.defaultMode=Shared --set epp.shared.enabled=true \
             --set sharding.totalShards=4 --set sharding.useStatefulSet=true \
-            --set integrations.modelhub.enabled=true --set integrations.workspace.enabled=true \
+            --set sharding.enableShardLabelFilter=true \
             --set metrics.secureServing=true --set pdb.enabled=true >/dev/null
           helm template inference charts/inference --namespace inference-system \
+            --set watchNamespaces='{ns-a,ns-b}' \
             --set epp.defaultMode=Disabled \
             --set features.hardwareFaultHealing.enabled=false \
             --set integrations.keda.enabled=false \

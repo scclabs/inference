@@ -1,3 +1,5 @@
+> **归档说明**：本文档为历史里程碑执行方案（M0 ~ M4），部分历史适配细节已按 [`../implementation-plan.md`](../implementation-plan.md) 完成解耦与极简化；当前生效架构与接口请以 [`../architecture.md`](../architecture.md) 与 [`../crd.md`](../crd.md) 为准。
+
 # 训推协同、MaaS 推理底座与类 veMLP 双态架构落地执行方案
 
 本文档从**第一性原理**与**奥卡姆剃刀原则（如无必要，勿增实体）**出发，基于当前仓库（已完成 [WS-1 ~ WS-7 纯机制化演进](standalone-api-evolution.md) 且处于发版前的定型窗口期），结合**火山引擎机器学习平台（veMLP）在线服务**、**火山方舟（Ark）MaaS 底座**以及 `scclabs` 全栈兄弟项目（尤其是已定名为 **`training`** 的分布式训练底座）的对称架构，制定一套**可直接拆分为 5 个里程碑 PR（M0 ~ M4）落地执行**的工程规范。

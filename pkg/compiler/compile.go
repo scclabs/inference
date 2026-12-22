@@ -18,9 +18,7 @@ package compiler
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"hash/fnv"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,21 +34,28 @@ import (
 // CompileInput bundles all cluster-resolved context needed to deterministically
 // compile an InferenceDeployment into its complete Kubernetes resource set without I/O.
 type CompileInput struct {
-	ModelMount                ModelMountSpec
-	RenderOptions             RenderOptions
-	DefaultEPPMode            v1.EPPMode
-	SharedEPPServiceRef       *v1.ObjectRef
-	DefaultGatewayName        string
-	DefaultGatewayNamespace   string
-	DefaultGatewaySectionName string
-	DefaultModelHeader        string
-	DefaultPrometheusAddress  string
-	Now                       time.Time
-	IncludeWorkloads          bool
-	EnableGang                bool
-	EnableLWS                 bool
-	EnableGateway             bool
-	EnableKEDA                bool
+	Flavors                     map[string]FlavorSpec
+	ModelMount                  ModelMountSpec
+	RenderOptions               RenderOptions
+	DefaultEPPMode              v1.EPPMode
+	DefaultGatewayName          string
+	DefaultGatewayNamespace     string
+	DefaultGatewaySectionName   string
+	DefaultModelHeader          string
+	DefaultPrometheusAddress    string
+	PlanFingerprint             string
+	EffectiveStopped            bool
+	IncludeWorkloads            bool
+	EnableGang                  bool
+	EnableLWS                   bool
+	EnableGateway               bool
+	EnableKEDA                  bool
+	ExistingAutoscaledWorkloads map[string]bool
+	// PrecomputedRolePlans optionally reuses RolePlans already computed in the caller
+	// so Reconcile computes BuildRolePlansWithFlavors only once.
+	PrecomputedRolePlans []RolePlan
+	// PrecomputedRevision optionally reuses RevisionHash computed in the caller.
+	PrecomputedRevision string
 }
 
 // UnstructuredTarget identifies a potentially orphaned unstructured child resource.
@@ -62,18 +67,18 @@ type UnstructuredTarget struct {
 // CompiledPlan holds the complete deterministic output of Compile(svc, input),
 // separating typed resources, optional CRD unstructured resources, and prune candidates.
 type CompiledPlan struct {
-	Topology v1.TopologyMode
+	Topology  v1.TopologyMode
+	RolePlans []RolePlan
 
-	// Typed Kubernetes resources (each stamped with AnnotationSpecHash).
-	Deployments   []*appsv1.Deployment
-	Services      []*corev1.Service
-	EPPObjects    []metav1.Object // ServiceAccount, Role, RoleBinding, Deployment, Service (when Dedicated)
-	PDBs          []*policyv1.PodDisruptionBudget
-	NetworkPolicy *networkingv1.NetworkPolicy
+	// Typed Kubernetes resources (each stamped with deterministic AnnotationSpecHash).
+	Deployments      []*appsv1.Deployment
+	LeaderWorkerSets []*LeaderWorkerSet
+	Services         []*corev1.Service
+	EPPObjects       []metav1.Object // ServiceAccount, Role, RoleBinding, Deployment, Service (when Dedicated)
+	PDBs             []*policyv1.PodDisruptionBudget
+	NetworkPolicies  []*networkingv1.NetworkPolicy
 
 	// Optional CRD unstructured resources.
-	LeaderWorkerSet       *unstructured.Unstructured
-	LeaderWorkerSets      []*unstructured.Unstructured
 	PodGroup              *unstructured.Unstructured
 	InferencePool         *unstructured.Unstructured
 	InferenceObjective    *unstructured.Unstructured
@@ -84,23 +89,37 @@ type CompiledPlan struct {
 	HTTPScaledObject      *unstructured.Unstructured
 
 	// Prune targets to clean up when no longer desired.
-	PruneDeployments   []string
-	PruneServices      []string
-	PrunePDBs          []string
-	PruneNetworkPolicy string
-	PruneUnstructured  []UnstructuredTarget
+	PruneDeployments     []string
+	PruneServices        []string
+	PrunePDBs            []string
+	PruneNetworkPolicies []string
+	PruneEPP             bool
+	PruneUnstructured    []UnstructuredTarget
 }
 
-const apiVersionV1Alpha1 = "v1alpha1"
+const (
+	apiVersionV1Alpha1  = "v1alpha1"
+	kindInferencePool   = "InferencePool"
+	containerNameEngine = "engine"
+)
 
 var (
-	scaledObjectGVK     = schema.GroupVersionKind{Group: "keda.sh", Version: apiVersionV1Alpha1, Kind: "ScaledObject"}
-	httpScaledObjectGVK = schema.GroupVersionKind{
+	// ScaledObjectGVK identifies KEDA ScaledObject v1alpha1 resources.
+	ScaledObjectGVK = schema.GroupVersionKind{Group: "keda.sh", Version: apiVersionV1Alpha1, Kind: "ScaledObject"}
+	// HTTPScaledObjectGVK identifies KEDA HTTP add-on HTTPScaledObject v1alpha1 resources.
+	HTTPScaledObjectGVK = schema.GroupVersionKind{
 		Group:   "http.keda.sh",
 		Version: apiVersionV1Alpha1,
 		Kind:    "HTTPScaledObject",
 	}
-	inferenceObjectiveGVK = schema.GroupVersionKind{
+	// InferencePoolGVK identifies GAIE InferencePool v1 resources.
+	InferencePoolGVK = schema.GroupVersionKind{
+		Group:   InferencePoolGroup,
+		Version: "v1",
+		Kind:    kindInferencePool,
+	}
+	// InferenceObjectiveGVK identifies GAIE InferenceObjective v1alpha2 resources.
+	InferenceObjectiveGVK = schema.GroupVersionKind{
 		Group:   InferenceExtensionGroup,
 		Version: "v1alpha2",
 		Kind:    "InferenceObjective",
@@ -110,12 +129,34 @@ var (
 // Compile deterministically renders all Kubernetes objects desired for svc
 // without performing any I/O or mutating svc.
 func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error) {
+	rolePlans := in.PrecomputedRolePlans
+	if len(rolePlans) == 0 {
+		rolePlans = BuildRolePlansWithFlavors(svc, in.Flavors, in.EffectiveStopped)
+	}
+	rev := in.PrecomputedRevision
+	if rev == "" {
+		rev = RevisionHash(svc)
+	}
 	topo := EffectiveTopology(svc.Spec.Topology)
-	plan := &CompiledPlan{Topology: topo}
+	if len(rolePlans) == 1 && rolePlans[0].Role == roleServing {
+		topo = rolePlans[0].EffectiveTopology
+	}
+	planHash := in.PlanFingerprint
+	if planHash == "" {
+		planHash = computeFallbackPlanHash(svc, rev, in)
+	}
+	stamp := func(obj metav1.Object, kind string) {
+		StampDerivedSpecHash(obj, planHash, kind, obj.GetName())
+	}
+
+	plan := &CompiledPlan{
+		Topology:  topo,
+		RolePlans: rolePlans,
+	}
 
 	if in.EnableGang {
-		if IsGangSchedulingEnabled(svc) {
-			plan.PodGroup = RenderPodGroup(svc, in.RenderOptions.GangProvider)
+		if !in.EffectiveStopped && IsGangSchedulingEnabled(svc) && in.RenderOptions.GangProvider != "" {
+			plan.PodGroup = renderPodGroupFromPlans(svc, rolePlans, in.RenderOptions.GangProvider, in.EffectiveStopped)
 		} else {
 			plan.PruneUnstructured = append(plan.PruneUnstructured,
 				UnstructuredTarget{GVK: VolcanoPodGroupGVK, Name: PodGroupName(svc.Name)},
@@ -124,25 +165,25 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		}
 	}
 
-	if err := compileWorkloads(svc, in, plan); err != nil {
+	if err := compileWorkloads(svc, rolePlans, rev, planHash, in, plan); err != nil {
 		return nil, err
 	}
 
-	servingSvc := RenderServingService(svc)
-	StampSpecHash(servingSvc)
+	servingSvc := renderServingService(svc, rev, in.RenderOptions)
+	stamp(servingSvc, "Service")
 	plan.Services = append(plan.Services, servingSvc)
 
-	if workersSvc := RenderWorkersHeadlessService(svc); workersSvc != nil {
-		StampSpecHash(workersSvc)
+	if workersSvc := renderWorkersHeadlessService(svc, rev, in.RenderOptions); workersSvc != nil {
+		stamp(workersSvc, "Service")
 		plan.Services = append(plan.Services, workersSvc)
 	} else {
 		plan.PruneServices = append(plan.PruneServices, WorkersHeadlessServiceName(svc.Name))
 	}
 
-	pdServices := RenderDisaggregatedPoolServices(svc)
+	pdServices := renderDisaggregatedPoolServices(svc, rev, in.RenderOptions)
 	keepPD := make(map[string]struct{}, len(pdServices))
 	for _, s := range pdServices {
-		StampSpecHash(s)
+		stamp(s, "Service")
 		keepPD[s.Name] = struct{}{}
 		plan.Services = append(plan.Services, s)
 	}
@@ -152,29 +193,37 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		}
 	}
 
-	switch EffectiveEPPMode(svc, in.DefaultEPPMode) {
-	case v1.EPPModeDedicated:
-		for _, obj := range []metav1.Object{
-			RenderEPPServiceAccount(svc),
-			RenderEPPRole(svc),
-			RenderEPPRoleBinding(svc),
-			RenderEPPDeployment(svc),
-			RenderEPPService(svc),
+	eppMode := EffectiveEPPMode(svc, in.DefaultEPPMode)
+	if eppMode == v1.EPPModeDedicated {
+		for _, item := range []struct {
+			kind string
+			obj  metav1.Object
+		}{
+			{"ServiceAccount", renderEPPServiceAccount(svc, rev, in.RenderOptions)},
+			{"Role", renderEPPRole(svc, rev, in.RenderOptions)},
+			{"RoleBinding", renderEPPRoleBinding(svc, rev, in.RenderOptions)},
+			{"Deployment", renderEPPDeployment(svc, rev, in.RenderOptions, in.EffectiveStopped)},
+			{"Service", renderEPPService(svc, rev, in.RenderOptions)},
 		} {
-			StampSpecHash(obj)
-			plan.EPPObjects = append(plan.EPPObjects, obj)
+			stamp(item.obj, item.kind)
+			plan.EPPObjects = append(plan.EPPObjects, item.obj)
 		}
-	case v1.EPPModeShared:
-		if extSvc := RenderSharedEPPExternalNameService(svc, in.DefaultEPPMode, in.SharedEPPServiceRef); extSvc != nil {
-			StampSpecHash(extSvc)
-			plan.Services = append(plan.Services, extSvc)
-		}
+	} else {
+		plan.PruneEPP = true
 	}
 
 	if in.EnableGateway {
-		plan.InferencePool = RenderInferencePool(svc, in.DefaultEPPMode, in.SharedEPPServiceRef)
-		if svc.Spec.DesiredState != v1.DesiredStateStopped {
-			plan.InferenceObjective = RenderInferenceObjective(svc)
+		plan.InferencePool = renderInferencePool(svc, eppMode)
+		if plan.InferencePool == nil {
+			plan.PruneUnstructured = append(plan.PruneUnstructured,
+				UnstructuredTarget{GVK: InferencePoolGVK, Name: InferencePoolName(svc.Name)},
+			)
+		}
+		plan.InferenceObjective = renderInferenceObjective(svc, eppMode, in.EffectiveStopped)
+		if plan.InferenceObjective == nil {
+			plan.PruneUnstructured = append(plan.PruneUnstructured,
+				UnstructuredTarget{GVK: InferenceObjectiveGVK, Name: InferenceObjectiveName(svc.Name)},
+			)
 		}
 		compileServiceExposure(svc, in, plan)
 	} else {
@@ -184,34 +233,61 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		)
 	}
 
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
-		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: scaledObjectGVK, Name: svc.Name + "-keda"},
-			UnstructuredTarget{GVK: scaledObjectGVK, Name: svc.Name + "-prefill-keda"},
-			UnstructuredTarget{GVK: scaledObjectGVK, Name: svc.Name + "-decode-keda"},
-			UnstructuredTarget{GVK: httpScaledObjectGVK, Name: HTTPScaledObjectName(svc.Name)},
-			UnstructuredTarget{GVK: inferenceObjectiveGVK, Name: InferenceObjectiveName(svc.Name)},
-		)
-	} else if in.EnableKEDA {
-		if topo == v1.TopologyDisaggregated {
-			plan.ScaledObjects = append(plan.ScaledObjects,
-				RenderDisaggregatedScaledObjectsWithRegistry(
-					svc, in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles,
-				)...)
-		}
-		if so := RenderScaledObjectWithRegistry(
-			svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling,
-			in.DefaultPrometheusAddress, in.Now, in.RenderOptions.EngineProfiles,
-		); so != nil {
-			plan.ScaledObjects = append(plan.ScaledObjects, so)
-		}
-		plan.HTTPScaledObject = RenderHTTPScaledObject(svc, svc.Name, in.Now)
-	}
+	compileAutoscaling(svc, rolePlans, in, plan)
+	compileAvailabilityAndNetwork(svc, rolePlans, eppMode, stamp, in, plan)
 
-	plan.PDBs = RenderPodDisruptionBudgets(svc)
+	return plan, nil
+}
+
+func compileAutoscaling(
+	svc *v1.InferenceDeployment,
+	rolePlans []RolePlan,
+	in CompileInput,
+	plan *CompiledPlan,
+) {
+	if !in.EnableKEDA {
+		return
+	}
+	keepScaled := map[string]struct{}{}
+	if !in.EffectiveStopped && svc.Spec.DesiredState != v1.DesiredStateStopped {
+		plan.ScaledObjects = renderScaledObjectsFromPlans(
+			svc, rolePlans, in.DefaultPrometheusAddress, in.RenderOptions.EngineProfiles, in.EffectiveStopped,
+		)
+		for _, so := range plan.ScaledObjects {
+			keepScaled[so.GetName()] = struct{}{}
+		}
+		plan.HTTPScaledObject = renderHTTPScaledObject(svc, rolePlans, in.EffectiveStopped)
+	}
+	for _, candidate := range []string{
+		scaledObjectNameForRole(svc.Name, roleServing),
+		scaledObjectNameForRole(svc.Name, rolePrefill),
+		scaledObjectNameForRole(svc.Name, roleDecode),
+	} {
+		if _, ok := keepScaled[candidate]; !ok {
+			plan.PruneUnstructured = append(plan.PruneUnstructured,
+				UnstructuredTarget{GVK: ScaledObjectGVK, Name: candidate})
+		}
+	}
+	if plan.HTTPScaledObject == nil {
+		plan.PruneUnstructured = append(plan.PruneUnstructured,
+			UnstructuredTarget{GVK: HTTPScaledObjectGVK, Name: HTTPScaledObjectName(svc.Name)})
+	}
+}
+
+func compileAvailabilityAndNetwork(
+	svc *v1.InferenceDeployment,
+	rolePlans []RolePlan,
+	eppMode v1.EPPMode,
+	stamp func(metav1.Object, string),
+	in CompileInput,
+	plan *CompiledPlan,
+) {
+	if !in.EffectiveStopped {
+		plan.PDBs = RenderPodDisruptionBudgets(svc)
+	}
 	keepPDB := make(map[string]struct{}, len(plan.PDBs))
 	for _, pdb := range plan.PDBs {
-		StampSpecHash(pdb)
+		stamp(pdb, "PodDisruptionBudget")
 		keepPDB[pdb.Name] = struct{}{}
 	}
 	for _, role := range []string{roleServing, rolePrefill, roleDecode} {
@@ -221,31 +297,35 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		}
 	}
 
-	if netpol := RenderNetworkPolicy(svc); netpol != nil {
-		StampSpecHash(netpol)
-		plan.NetworkPolicy = netpol
-	} else {
-		plan.PruneNetworkPolicy = NetworkPolicyName(svc.Name)
+	plan.NetworkPolicies = renderNetworkPolicies(svc, rolePlans, eppMode, in.EffectiveStopped)
+	keepNP := make(map[string]struct{}, len(plan.NetworkPolicies))
+	for _, np := range plan.NetworkPolicies {
+		stamp(np, "NetworkPolicy")
+		keepNP[np.Name] = struct{}{}
 	}
-
-	return plan, nil
+	for _, name := range []string{NetworkPolicyName(svc.Name), EPPNetworkPolicyName(svc.Name)} {
+		if _, ok := keepNP[name]; !ok {
+			plan.PruneNetworkPolicies = append(plan.PruneNetworkPolicies, name)
+		}
+	}
 }
 
 func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *CompiledPlan) {
-	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
+		in.EffectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
 			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
 			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
 		)
 		return
 	}
-	hr := RenderServiceHTTPRoute(svc, ServiceExposeOptions{
+	hr := renderServiceHTTPRoute(svc, ServiceExposeOptions{
 		DefaultEPPMode:            in.DefaultEPPMode,
 		DefaultGatewayName:        in.DefaultGatewayName,
 		DefaultGatewayNamespace:   in.DefaultGatewayNamespace,
 		DefaultGatewaySectionName: in.DefaultGatewaySectionName,
 		DefaultModelHeader:        in.DefaultModelHeader,
-	})
+	}, in.EffectiveStopped)
 	if hr == nil {
 		plan.ExposeGatewayMissing = true
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
@@ -277,8 +357,13 @@ func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *
 	}
 }
 
-func compileWorkloads(svc *v1.InferenceDeployment, in CompileInput, plan *CompiledPlan) error {
-	rolePlans := BuildRolePlans(svc)
+func compileWorkloads(
+	svc *v1.InferenceDeployment,
+	rolePlans []RolePlan,
+	rev, planHash string,
+	in CompileInput,
+	plan *CompiledPlan,
+) error {
 	keepDeployments := map[string]struct{}{}
 	keepLWS := map[string]struct{}{}
 	for _, rp := range rolePlans {
@@ -291,20 +376,21 @@ func compileWorkloads(svc *v1.InferenceDeployment, in CompileInput, plan *Compil
 	}
 
 	if in.IncludeWorkloads {
-		deps, lwsList, err := RenderWorkloadsFromPlans(
-			svc, rolePlans, in.ModelMount, in.RenderOptions, in.EnableLWS,
+		deps, lwsList, err := renderWorkloadsFromPlans(
+			svc, rolePlans, in.ModelMount, rev, in.RenderOptions,
+			in.EnableLWS, in.EnableKEDA, in.ExistingAutoscaledWorkloads,
 		)
 		if err != nil {
 			return err
 		}
 		for _, d := range deps {
-			StampSpecHash(d)
+			StampDerivedSpecHash(d, planHash, "Deployment", d.Name)
+		}
+		for _, lws := range lwsList {
+			StampDerivedSpecHash(lws, planHash, WorkloadKindLeaderWorkerSet, lws.Name)
 		}
 		plan.Deployments = deps
 		plan.LeaderWorkerSets = lwsList
-		if len(lwsList) > 0 {
-			plan.LeaderWorkerSet = lwsList[0]
-		}
 	}
 
 	for _, candidate := range []string{
@@ -332,30 +418,52 @@ func compileWorkloads(svc *v1.InferenceDeployment, in CompileInput, plan *Compil
 	return nil
 }
 
-// StampSpecHash computes a fast deterministic 64-bit FNV-1a hash of obj (excluding
-// AnnotationSpecHash itself) and writes it to obj's annotations so controllers can
-// skip redundant reflection and APIServer apply requests in steady state.
-func StampSpecHash(obj metav1.Object) string {
+// StampDerivedSpecHash writes a zero-reflection deterministic 64-bit FNV-1a spec hash
+// derived from the compiled plan fingerprint and child identity, eliminating per-object
+// JSON reflection encoding on the compilation hot path.
+func StampDerivedSpecHash(obj metav1.Object, planFingerprint, kind, name string) string {
 	if obj == nil {
 		return ""
 	}
-	ann := obj.GetAnnotations()
-	if ann != nil {
-		delete(ann, v1.AnnotationSpecHash)
-		if len(ann) == 0 {
-			obj.SetAnnotations(nil)
-		}
-	}
 	h := fnv.New64a()
-	_ = json.NewEncoder(h).Encode(obj)
+	_, _ = h.Write([]byte(planFingerprint))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte{'|'})
+	_, _ = h.Write([]byte(name))
 	var sum [8]byte
 	hash := hex.EncodeToString(h.Sum(sum[:0]))
 
-	ann = obj.GetAnnotations()
+	ann := obj.GetAnnotations()
 	if ann == nil {
-		ann = map[string]string{}
+		ann = map[string]string{v1.AnnotationSpecHash: hash}
+	} else {
+		ann[v1.AnnotationSpecHash] = hash
 	}
-	ann[v1.AnnotationSpecHash] = hash
 	obj.SetAnnotations(ann)
 	return hash
+}
+
+func computeFallbackPlanHash(svc *v1.InferenceDeployment, rev string, in CompileInput) string {
+	h := fnv.New128a()
+	writeStr := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{'|'})
+	}
+	writeStr(svc.Namespace)
+	writeStr(svc.Name)
+	writeStr(rev)
+	writeStr(string(svc.Spec.DesiredState))
+	writeStr(in.ModelMount.PVCName)
+	writeStr(in.ModelMount.SubPath)
+	writeStr(in.ModelMount.OCIImage)
+	writeStr(string(EffectiveEPPMode(svc, in.DefaultEPPMode)))
+	writeStr(in.RenderOptions.GangProvider)
+	writeStr(in.DefaultGatewayName)
+	writeStr(in.DefaultPrometheusAddress)
+	if in.EffectiveStopped {
+		writeStr("stopped")
+	}
+	var sum [16]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }

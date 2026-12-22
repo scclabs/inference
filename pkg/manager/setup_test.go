@@ -62,12 +62,12 @@ type stubFlavorResolver struct {
 	calls atomic.Int32
 }
 
-func (s *stubFlavorResolver) ResolveFlavor(_ context.Context, _ v1.TypedObjectRef) (compiler.InstanceTypeShape, string, error) {
+func (s *stubFlavorResolver) ResolveFlavor(_ context.Context, _ v1.TypedObjectRef) (compiler.FlavorSpec, string, error) {
 	s.calls.Add(1)
-	return compiler.InstanceTypeShape{
-		CPU:    "12",
-		Memory: "48Gi",
-		GPUs:   2,
+	return compiler.FlavorSpec{
+		CPU:         "12",
+		Memory:      "48Gi",
+		Accelerator: &v1.AcceleratorSpec{Count: 2},
 	}, "rv-1", nil
 }
 

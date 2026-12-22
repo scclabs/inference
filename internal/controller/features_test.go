@@ -67,7 +67,7 @@ var _ = Describe("Recommended features envtest", func() {
 					ExtraIngressRules: []v1.InferNetworkPeerRule{{
 						Namespace: "training-jobs",
 						PodSelector: &metav1.LabelSelector{
-							MatchLabels: map[string]string{"training.scclabs.dev/task": "grpo-run-1"},
+							MatchLabels: map[string]string{"trainer.example.com/task": "grpo-run-1"},
 						},
 						AllowExtraPorts: true,
 					}},
@@ -89,6 +89,8 @@ var _ = Describe("Recommended features envtest", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving")}, &pdb)).To(Succeed())
 			var np networkingv1.NetworkPolicy
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np)).To(Succeed())
+			var eppNP networkingv1.NetworkPolicy
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.EPPNetworkPolicyName(name)}, &eppNP)).To(Succeed())
 			var dep appsv1.Deployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, &dep)).To(Succeed())
 			g.Expect(dep.Spec.Template.Spec.InitContainers).To(HaveLen(1))
@@ -109,6 +111,8 @@ var _ = Describe("Recommended features envtest", func() {
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving")}, &pdb))).To(BeTrue())
 			var np networkingv1.NetworkPolicy
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np))).To(BeTrue())
+			var eppNP networkingv1.NetworkPolicy
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.EPPNetworkPolicyName(name)}, &eppNP))).To(BeTrue())
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
@@ -152,7 +156,7 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 	if svc.Spec.DesiredState != v1.DesiredStateRunning ||
 		svc.Spec.Engine.Type != v1.EngineVLLM ||
 		svc.Spec.Scheduling.CapacityPolicy != v1.CapacityPolicyGuaranteed ||
-		svc.Spec.Topology.ResourcesPerWorker.GPUs != 0 {
+		svc.Spec.Topology.ResourcesPerWorker.GPUs != nil {
 		t.Errorf("unexpected defaulted svc: %+v", svc.Spec)
 	}
 

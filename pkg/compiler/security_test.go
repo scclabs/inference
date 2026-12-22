@@ -36,10 +36,7 @@ func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
 			"--baz`whoami`",
 			"--qux='test'",
 		}
-		lws, err := RenderLeaderWorkerSet(svc, multiNodeMount(), RenderOptions{})
-		if err != nil {
-			t.Fatalf("RenderLeaderWorkerSet unexpected err: %v", err)
-		}
+		lws := testCompileLWS(t, svc, multiNodeMount())
 		script := containerArgs(t, lwsContainers(t, lws, "leaderTemplate")[0])[0]
 		for _, wantQuoted := range []string{
 			`'--foo; cat /etc/shadow'`,
@@ -61,8 +58,8 @@ func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
 		for _, bad := range []string{"$(SECRET_TOKEN)", "foo\nrm -rf /", "bar\x00baz"} {
 			svc := multiNodeVLLMService()
 			svc.Spec.Engine.ExtraArgs = []string{bad}
-			if _, err := RenderLeaderWorkerSet(svc, multiNodeMount(), RenderOptions{}); err == nil {
-				t.Errorf("expected RenderLeaderWorkerSet to reject unsafe extraArg %q", bad)
+			if _, _, err := renderWorkloadsFromPlans(svc, BuildRolePlans(svc), multiNodeMount(), RevisionHash(svc), RenderOptions{}, true, false, nil); err == nil {
+				t.Errorf("expected renderWorkloadsFromPlans to reject unsafe extraArg %q", bad)
 			}
 			if err := ValidateInferenceDeployment(svc); err == nil {
 				t.Errorf("expected ValidateInferenceDeployment to reject unsafe extraArg %q", bad)
@@ -76,12 +73,6 @@ func TestValidateInferenceDeploymentRejectsPathTraversalAndBadUtilization(t *tes
 		name   string
 		mutate func(*v1.InferenceDeployment)
 	}{
-		{
-			name: "modelSource.externalRef.version reserved current",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "current"}
-			},
-		},
 		{
 			name: "modelSource.externalRef.version path traversal",
 			mutate: func(s *v1.InferenceDeployment) {
@@ -192,7 +183,7 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 	}
 	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
 
-	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
+	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 	podSpec := dep.Spec.Template.Spec
 	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
 		t.Fatalf("worker pod must disable automountServiceAccountToken, got %v", podSpec.AutomountServiceAccountToken)
@@ -235,7 +226,7 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 	}
 
 	// EPP deployment must be non-root, read-only rootfs, drop ALL capabilities.
-	eppDep := RenderEPPDeployment(svc)
+	eppDep := testRenderEPPDeployment(svc)
 	eppPod := eppDep.Spec.Template.Spec
 	if eppPod.SecurityContext == nil || eppPod.SecurityContext.RunAsNonRoot == nil || !*eppPod.SecurityContext.RunAsNonRoot {
 		t.Fatalf("EPP pod must set runAsNonRoot=true: %+v", eppPod.SecurityContext)

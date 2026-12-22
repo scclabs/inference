@@ -19,7 +19,6 @@ package compiler
 import (
 	"slices"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,6 +29,7 @@ import (
 
 func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	svc := baseService()
+	svc.Spec.Autoscaling = nil
 	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 1}
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1}
@@ -40,10 +40,6 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 		{
 			Name:  "warm-cache",
 			Image: "ghcr.io/llm-d/warmer:v1",
-			SecurityContext: &corev1.SecurityContext{
-				Privileged:               new(true),
-				AllowPrivilegeEscalation: new(true),
-			},
 		},
 	}
 	noShare := false
@@ -67,16 +63,23 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
+	// Privileged initContainer must be rejected at validation time (SEC-02).
+	privSvc := svc.DeepCopy()
+	privSvc.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
+	if err := ValidateInferenceDeployment(privSvc); err == nil {
+		t.Fatal("expected privileged initContainer to be rejected by ValidateInferenceDeployment")
+	}
+
 	policy := SecurityPolicy{AllowedSidecarImagePrefixes: []string{"ghcr.io/llm-d/"}}
-	if err := ValidateInferenceDeploymentWithPolicy(svc, policy); err != nil {
-		t.Fatalf("ValidateInferenceDeploymentWithPolicy allowed prefix error: %v", err)
+	if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err != nil {
+		t.Fatalf("ValidateInferenceDeploymentWithOptions allowed prefix error: %v", err)
 	}
 	strictPolicy := SecurityPolicy{AllowedSidecarImagePrefixes: []string{"ghcr.io/trusted-only/"}}
-	if err := ValidateInferenceDeploymentWithPolicy(svc, strictPolicy); err == nil {
+	if err := ValidateInferenceDeploymentWithOptions(svc, strictPolicy, nil); err == nil {
 		t.Fatal("expected disallowed sidecar image prefix to be rejected")
 	}
 
-	deps := RenderDeployments(svc, ModelMountSpec{PVCName: "models-pvc", MountPath: "/models"}, RenderOptions{})
+	deps := testCompileDeployments(t, svc, ModelMountSpec{PVCName: "models-pvc", MountPath: "/models"}, RenderOptions{})
 	if len(deps) != 2 {
 		t.Fatalf("expected 2 disaggregated deployments, got %d", len(deps))
 	}
@@ -129,7 +132,6 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 			IncludeWorkloads: true,
 			EnableLWS:        true,
 			DefaultEPPMode:   v1.EPPModeDisabled,
-			Now:              time.Unix(1700000000, 0),
 		})
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
@@ -154,9 +156,16 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 			t.Errorf("workers Service ports = %+v, want serving + extraPort 19000", workersSvc.Spec.Ports)
 		}
 
-		leaderLabels, _, _ := unstructured.NestedStringMap(plan.LeaderWorkerSet.Object,
+		if len(plan.LeaderWorkerSets) != 1 {
+			t.Fatalf("expected 1 LeaderWorkerSet, got %d", len(plan.LeaderWorkerSets))
+		}
+		lwsObj, err := plan.LeaderWorkerSets[0].ToUnstructured()
+		if err != nil {
+			t.Fatalf("ToUnstructured: %v", err)
+		}
+		leaderLabels, _, _ := unstructured.NestedStringMap(lwsObj.Object,
 			"spec", "leaderWorkerTemplate", "leaderTemplate", "metadata", "labels")
-		workerLabels, _, _ := unstructured.NestedStringMap(plan.LeaderWorkerSet.Object,
+		workerLabels, _, _ := unstructured.NestedStringMap(lwsObj.Object,
 			"spec", "leaderWorkerTemplate", "workerTemplate", "metadata", "labels")
 		if leaderLabels[v1.LabelEngineWorker] != v1.LabelEngineWorkerValue ||
 			workerLabels[v1.LabelEngineWorker] != v1.LabelEngineWorkerValue {
@@ -173,7 +182,7 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 		svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 1}
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{HeadlessService: true}
 
-		deps := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
+		deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 		if len(deps) != 3 {
 			t.Fatalf("expected 3 deployments, got %d", len(deps))
 		}
@@ -187,7 +196,7 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 		if router.Spec.Template.Labels[v1.LabelEngineWorker] != "" {
 			t.Errorf("pd-router MUST NOT carry engine-worker label: %+v", router.Spec.Template.Labels)
 		}
-		eppDep := RenderEPPDeployment(svc)
+		eppDep := testRenderEPPDeployment(svc)
 		if eppDep.Spec.Template.Labels[v1.LabelEngineWorker] != "" {
 			t.Errorf("EPP MUST NOT carry engine-worker label: %+v", eppDep.Spec.Template.Labels)
 		}
@@ -226,7 +235,7 @@ func TestNetworkPolicyExtraIngressRulesIsolateExtraPorts(t *testing.T) {
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
-	np := RenderNetworkPolicy(svc)
+	np := testRenderNetworkPolicy(svc)
 	if np == nil || len(np.Spec.Ingress) != 3 {
 		t.Fatalf("expected 3 ingress rules (same-ns, allowedNS, extraPeer), got %+v", np)
 	}

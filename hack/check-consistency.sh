@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Verify every webhook path and failurePolicy in config/webhook/manifests.yaml
-#    matches charts/inference/templates/webhook.yaml.
+# 1. Verify every webhook path in config/webhook/manifests.yaml matches
+#    charts/inference/templates/webhook.yaml, and validating webhooks fail closed.
 WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
 for p in $WEBHOOK_PATHS; do
   if ! grep -q "$p" charts/inference/templates/webhook.yaml; then
@@ -11,7 +11,6 @@ for p in $WEBHOOK_PATHS; do
   fi
 done
 
-# Ensure all validating webhooks in generated manifests use failurePolicy: Fail (fail-closed).
 if awk '
   /kind: ValidatingWebhookConfiguration/ { in_v=1; next }
   /kind: MutatingWebhookConfiguration/ { in_v=0; next }
@@ -23,20 +22,17 @@ if awk '
 fi
 
 # 2. Verify every API group and resource in config/rbac/role.yaml appears in the
-#    fully-enabled Helm ClusterRole template.
+#    fully-enabled Helm ClusterRole template, and verify watchNamespaces scoping.
 RBAC_GROUPS=$(grep -E "^[[:space:]]+- " config/rbac/role.yaml | grep -E "\.io|\.dev|\.sh" | awk '{print $2}' | tr -d '"' | sort -u)
 for g in $RBAC_GROUPS; do
-  if ! grep -q "$g" charts/inference/templates/rbac.yaml; then
-    echo "ERROR: RBAC apiGroup $g is missing from charts/inference/templates/rbac.yaml" >&2
+  if ! grep -q "$g" charts/inference/templates/rbac.yaml charts/inference/templates/_helpers.tpl; then
+    echo "ERROR: RBAC apiGroup $g is missing from Helm RBAC templates" >&2
     exit 1
   fi
 done
 
-# If helm is available, render full-integration chart and check every resource name from config/rbac/role.yaml.
 if command -v helm >/dev/null 2>&1; then
   RENDERED_RBAC=$(helm template inference charts/inference --namespace inference-system \
-    --set integrations.modelhub.enabled=true \
-    --set integrations.workspace.enabled=true \
     --set integrations.keda.enabled=true \
     --set integrations.lws.enabled=true \
     --set integrations.gateway.enabled=true \
@@ -59,57 +55,69 @@ if command -v helm >/dev/null 2>&1; then
       exit 1
     fi
   done
+
+  # Verify watchNamespaces produces per-namespace Roles and keeps ClusterRole minimal.
+  SCOPED_RBAC=$(helm template inference charts/inference --namespace inference-system \
+    --set watchNamespaces='{ns-a,ns-b}' \
+    -s templates/rbac.yaml)
+  if ! grep -q "namespace: ns-a" <<<"$SCOPED_RBAC" || ! grep -q "namespace: ns-b" <<<"$SCOPED_RBAC"; then
+    echo "ERROR: watchNamespaces did not render per-namespace Roles for ns-a and ns-b" >&2
+    exit 1
+  fi
+  CLUSTER_ROLE_PART=$(awk '/^kind: ClusterRole$/{in_cr=1} /^---$/{if (in_cr) exit} in_cr{print}' <<<"$SCOPED_RBAC")
+  if grep -q "inferencedeployments" <<<"$CLUSTER_ROLE_PART"; then
+    echo "ERROR: ClusterRole still grants namespaced inferencedeployments when watchNamespaces is set" >&2
+    exit 1
+  fi
 fi
 
-# 3. Verify Helm CRD template is strictly synced with config/crd/bases/*.yaml.
+# 3. Verify Helm CRD template is byte-for-byte synced with hack/sync-helm-crd.sh output.
 TMP_CRD=$(mktemp)
 trap 'rm -f "$TMP_CRD"' EXIT
 {
   echo '{{- if .Values.crds.install }}'
   first=1
-  for f in config/crd/bases/*.yaml; do
+  for src in config/crd/bases/inference.scclabs.dev_*.yaml; do
+    crd_name="$(sed -n 's/^  name: //p' "$src" | head -n1)"
+    ver="$(sed -n 's/^    controller-gen\.kubebuilder\.io\/version: //p' "$src" | head -n1)"
+    ver="${ver:-v0.22.0}"
     if [ "$first" -eq 0 ]; then
       echo '---'
     fi
     first=0
-    awk '
-      /^metadata:/ {
-        print
-        in_meta=1
-        next
-      }
-      in_meta && /^  annotations:/ {
-        print
-        print "{{- if .Values.crds.keep }}"
-        print "    helm.sh/resource-policy: keep"
-        print "{{- end }}"
-        in_meta=0
-        next
-      }
-      in_meta && /^[^ ]/ {
-        in_meta=0
-      }
-      { print }
-    ' "$f"
+    cat <<EOF
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ${crd_name}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+  annotations:
+    controller-gen.kubebuilder.io/version: ${ver}
+    {{- if .Values.crds.keep }}
+    helm.sh/resource-policy: keep
+    {{- end }}
+EOF
+    sed -n '/^spec:/,$p' "$src"
   done
   echo '{{- end }}'
 } > "$TMP_CRD"
-if ! diff -u "$TMP_CRD" charts/inference/templates/crd.yaml >/dev/null 2>&1; then
-  BASE_CRDS=$(grep -h "^  name: " config/crd/bases/*.yaml | sort -u)
-  CHART_CRDS=$(grep -E "^  name: .*\.inference\.scclabs\.dev$" charts/inference/templates/crd.yaml | sort -u)
-  if [ "$BASE_CRDS" != "$CHART_CRDS" ]; then
-    echo "ERROR: charts/inference/templates/crd.yaml is out of sync with config/crd/bases/*.yaml; run make manifests" >&2
-    exit 1
-  fi
+if ! diff -u "$TMP_CRD" charts/inference/templates/crd.yaml; then
+  echo "ERROR: charts/inference/templates/crd.yaml is out of sync with config/crd/bases/*.yaml; run make manifests" >&2
+  exit 1
 fi
 
-# 4. Verify legacy project names/removed CRDs/policy fields and private platform domains do not leak back.
+# 4. Verify legacy names, removed designs, and private platform domains do not leak back.
 if grep -rn -iE "modelDockAPI|inferpilot|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
   echo "ERROR: legacy project/CRD symbol or deprecated policy type found in Go source" >&2
   exit 1
 fi
-if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ pkg/ >/dev/null 2>&1; then
-  echo "ERROR: external platform domain leaked into core api/ or pkg/ packages" >&2
+if grep -rn -E "EPPModeShared|SharedEPPServiceRef|InstanceTypeShape|ParseInstanceType|RenderSharedEPPExternalNameService|EngineArgs\(" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: removed legacy symbol found in Go source" >&2
+  exit 1
+fi
+if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: external private platform domain leaked into Go source" >&2
   exit 1
 fi
 if grep -rn "4 个控制器\|4 个 CRD\|5 个控制器\|5 个 CRD" README.md docs/architecture.md docs/crd.md docs/deployment.md docs/development.md docs/operations.md docs/quickstart.md >/dev/null 2>&1; then

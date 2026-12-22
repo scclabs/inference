@@ -35,7 +35,17 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        insecureSkipVerify: true
+        {{- with .Values.monitoring.serviceMonitor.tlsConfig }}
+        {{- if .caFile }}
+        caFile: {{ .caFile }}
+        {{- end }}
+        {{- if .serverName }}
+        serverName: {{ .serverName }}
+        {{- end }}
+        insecureSkipVerify: {{ .insecureSkipVerify | default false }}
+        {{- else }}
+        insecureSkipVerify: false
+        {{- end }}
       {{- end }}
       interval: {{ .Values.monitoring.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}

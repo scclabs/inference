@@ -184,6 +184,11 @@ spec:
                           Mutually exclusive with MaxUnavailable.
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - message: minAvailable and maxUnavailable are mutually exclusive
+                      rule: '!self.enabled || !(has(self.minAvailable) && size(self.minAvailable)
+                        > 0 && has(self.maxUnavailable) && size(self.maxUnavailable)
+                        > 0)'
                   preStopSleepSeconds:
                     description: PreStopSleepSeconds injects a preStop sleep hook
                       before SIGTERM (default 15 when >0).
@@ -622,9 +627,12 @@ spec:
                   description: InferPort declares an extra container/service port.
                   properties:
                     name:
+                      minLength: 1
                       type: string
                     port:
                       format: int32
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol defines network protocols supported for
@@ -2425,9 +2433,12 @@ spec:
                               port.
                             properties:
                               name:
+                                minLength: 1
                                 type: string
                               port:
                                 format: int32
+                                maximum: 65535
+                                minimum: 1
                                 type: integer
                               protocol:
                                 description: Protocol defines network protocols supported
@@ -2439,6 +2450,13 @@ spec:
                             type: object
                           type: array
                       type: object
+                      x-kubernetes-validations:
+                      - message: namespace or podSelector must be specified
+                        rule: (has(self.namespace) && size(self.namespace) > 0) ||
+                          has(self.podSelector)
+                      - message: allowExtraPorts must be true or ports must be non-empty
+                        rule: (has(self.allowExtraPorts) && self.allowExtraPorts)
+                          || (has(self.ports) && size(self.ports) > 0)
                     type: array
                   monitoringNamespace:
                     description: MonitoringNamespace permits Prometheus scraping on
@@ -2477,11 +2495,10 @@ spec:
                     type: string
                   eppMode:
                     description: |-
-                      EPPMode selects Dedicated (per-deployment EPP Deployment), Shared (cluster shared EPP),
-                      or Disabled (no EPP/InferencePool). When omitted, inherits manager default.
+                      EPPMode selects Dedicated (per-deployment EPP Deployment) or Disabled (no EPP/InferencePool).
+                      When omitted, inherits manager default.
                     enum:
                     - Dedicated
-                    - Shared
                     - Disabled
                     type: string
                   kvCacheRoutingMode:
@@ -2496,21 +2513,6 @@ spec:
                     format: int32
                     minimum: 0
                     type: integer
-                  sharedEPPServiceRef:
-                    description: SharedEPPServiceRef optionally overrides the shared
-                      EPP Service when eppMode is Shared.
-                    properties:
-                      name:
-                        description: Name of the target resource.
-                        minLength: 1
-                        type: string
-                      namespace:
-                        description: Namespace defaults to the referencing resource's
-                          namespace when omitted.
-                        type: string
-                    required:
-                    - name
-                    type: object
                   targetTPOTMilliseconds:
                     format: int32
                     type: integer
@@ -3489,6 +3491,11 @@ spec:
                       queue:
                         description: Queue specifies the Volcano queue name (defaults
                           to spec.queueName, then "default").
+                        type: string
+                      schedulerName:
+                        description: |-
+                          SchedulerName optionally overrides the Pod schedulerName used for gang scheduling
+                          (defaults to "volcano" for volcano provider, empty/cluster-default for scheduler-plugins).
                         type: string
                     type: object
                   nodeSelector:
@@ -5657,8 +5664,9 @@ spec:
                             type: string
                           gpus:
                             default: 1
-                            description: GPUs is a shorthand for requesting nvidia.com/gpu
-                              accelerators when Accelerator is omitted.
+                            description: |-
+                              GPUs is a shorthand for requesting nvidia.com/gpu accelerators when Accelerator is omitted.
+                              Using a pointer allows explicit 0 (CPU-only) to be preserved without CRD defaulting back to 1.
                             format: int32
                             minimum: 0
                             type: integer
@@ -6143,8 +6151,9 @@ spec:
                             type: string
                           gpus:
                             default: 1
-                            description: GPUs is a shorthand for requesting nvidia.com/gpu
-                              accelerators when Accelerator is omitted.
+                            description: |-
+                              GPUs is a shorthand for requesting nvidia.com/gpu accelerators when Accelerator is omitted.
+                              Using a pointer allows explicit 0 (CPU-only) to be preserved without CRD defaulting back to 1.
                             format: int32
                             minimum: 0
                             type: integer
@@ -6249,8 +6258,9 @@ spec:
                         type: string
                       gpus:
                         default: 1
-                        description: GPUs is a shorthand for requesting nvidia.com/gpu
-                          accelerators when Accelerator is omitted.
+                        description: |-
+                          GPUs is a shorthand for requesting nvidia.com/gpu accelerators when Accelerator is omitted.
+                          Using a pointer allows explicit 0 (CPU-only) to be preserved without CRD defaulting back to 1.
                         format: int32
                         minimum: 0
                         type: integer
@@ -6422,6 +6432,14 @@ spec:
                   - mountPath
                   - name
                   type: object
+                  x-kubernetes-validations:
+                  - message: exactly one volume source (claimName, emptyDir, configMapName,
+                      secretName, or csi) must be specified
+                    rule: '(has(self.claimName) && size(self.claimName) > 0 ? 1 :
+                      0) + (has(self.emptyDir) ? 1 : 0) + (has(self.configMapName)
+                      && size(self.configMapName) > 0 ? 1 : 0) + (has(self.secretName)
+                      && size(self.secretName) > 0 ? 1 : 0) + (has(self.csi) ? 1 :
+                      0) == 1'
                 type: array
             required:
             - engine

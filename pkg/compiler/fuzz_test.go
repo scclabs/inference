@@ -28,6 +28,9 @@ import (
 func TestValidatePrometheusAddressBlocksSSRF(t *testing.T) {
 	blocked := []string{
 		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1:9090",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://[fd00::1]:9090",
 		"http://127.0.0.1:9090",
 		"http://localhost:9090",
 		"http://sub.localhost:9090",
@@ -54,34 +57,29 @@ func TestValidatePrometheusAddressBlocksSSRF(t *testing.T) {
 	}
 }
 
-func TestSharedAndDisabledEPPMode(t *testing.T) {
+func TestDedicatedAndDisabledEPPMode(t *testing.T) {
 	svc := baseService()
-	sharedRef := &v1.ObjectRef{Namespace: "inference-system", Name: "inference-shared-epp"}
 
-	pool := RenderInferencePool(svc, v1.EPPModeShared, sharedRef)
+	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
 	if pool == nil {
-		t.Fatalf("expected InferencePool in Shared EPP mode")
+		t.Fatalf("expected InferencePool in Dedicated EPP mode")
 	}
 	name, _, _ := unstructured.NestedString(pool.Object, "spec", "endpointPickerRef", "name")
 	if _, hasNS, _ := unstructured.NestedString(pool.Object, "spec", "endpointPickerRef", "namespace"); hasNS {
 		t.Errorf("endpointPickerRef must not declare namespace field (forbidden by GAIE v1 schema)")
 	}
 	if name != EPPName(svc.Name) {
-		t.Errorf("cross-namespace shared endpointPickerRef.name = %q, want ExternalName alias %q", name, EPPName(svc.Name))
+		t.Errorf("dedicated endpointPickerRef.name = %q, want %q", name, EPPName(svc.Name))
 	}
-	extSvc := RenderSharedEPPExternalNameService(svc, v1.EPPModeShared, sharedRef)
-	if extSvc == nil || extSvc.Spec.ExternalName != "inference-shared-epp.inference-system.svc.cluster.local" {
-		t.Errorf("unexpected ExternalName bridge service: %+v", extSvc)
-	}
-	if ep := EPPServiceEndpoint(svc, v1.EPPModeShared, sharedRef); ep != "inference-shared-epp.inference-system.svc:9002" {
-		t.Errorf("shared EPP endpoint = %q", ep)
+	if ep := EPPServiceEndpoint(svc, v1.EPPModeDedicated); ep != "qwen3-32b-epp.infer-shared.svc:9002" {
+		t.Errorf("dedicated EPP endpoint = %q", ep)
 	}
 
 	// Disabled mode emits no pool and empty endpoint.
-	if p := RenderInferencePool(svc, v1.EPPModeDisabled, sharedRef); p != nil {
+	if p := testRenderInferencePool(svc, v1.EPPModeDisabled); p != nil {
 		t.Errorf("expected nil InferencePool when EPPMode=Disabled, got %+v", p)
 	}
-	if ep := EPPServiceEndpoint(svc, v1.EPPModeDisabled, sharedRef); ep != "" {
+	if ep := EPPServiceEndpoint(svc, v1.EPPModeDisabled); ep != "" {
 		t.Errorf("expected empty endpoint when EPPMode=Disabled, got %q", ep)
 	}
 }

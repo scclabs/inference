@@ -267,10 +267,11 @@ type WorkerResources struct {
 	// +optional
 	NetworkDevice *NetworkDeviceSpec `json:"networkDevice,omitempty"`
 	// GPUs is a shorthand for requesting nvidia.com/gpu accelerators when Accelerator is omitted.
+	// Using a pointer allows explicit 0 (CPU-only) to be preserved without CRD defaulting back to 1.
 	// +optional
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
-	GPUs int32 `json:"gpus,omitempty"`
+	GPUs *int32 `json:"gpus,omitempty"`
 	// +optional
 	// +kubebuilder:default="8"
 	CPU string `json:"cpu,omitempty"`

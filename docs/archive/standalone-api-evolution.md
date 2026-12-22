@@ -1,3 +1,5 @@
+> **归档说明**：本文档为历史演进设计规范（WS-1 ~ WS-7），部分历史概念（如内建 `modelhub`/`workspace` 适配器、`EPPMode=Shared` 等）已按 [`../implementation-plan.md`](../implementation-plan.md) 剥离或重构；当前生效架构与接口请以 [`../architecture.md`](../architecture.md) 与 [`../crd.md`](../crd.md) 为准。
+
 # 独立运行与纯机制化接口演进实施规范
 
 本文档将 `infersvc` **“只提供机制、不绑定特定框架与上层应用（Mechanism, not Policy）”** 以及 **“作为零私有依赖独立项目开箱即用（Standalone-First）”** 的架构设计转化为可分步落地的工程实施手册。

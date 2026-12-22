@@ -35,7 +35,7 @@ func TestOCIImageVolumeMountsWithoutFetcher(t *testing.T) {
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		t.Fatalf("ValidateInferenceDeployment(ociImage): %v", err)
 	}
-	dep := RenderDeployments(svc, ModelMountSpec{
+	dep := testCompileDeployments(t, svc, ModelMountSpec{
 		OCIImage:           svc.Spec.ModelSource.OCIImage,
 		OCIImagePullPolicy: svc.Spec.ModelSource.OCIImagePullPolicy,
 		MountPath:          DefaultModelMountPath,
@@ -64,7 +64,7 @@ func TestStorageInitializerNeutralContractAndCustomDefaultImage(t *testing.T) {
 		StorageURI:           "s3://bucket/qwen3-32b",
 		CredentialsSecretRef: "s3-creds",
 	}
-	dep := RenderDeployments(svc, ModelMountSpec{MountPath: "/models"}, RenderOptions{
+	dep := testCompileDeployments(t, svc, ModelMountSpec{MountPath: "/models"}, RenderOptions{
 		DefaultStorageInitializerImage: "ghcr.io/kserve/storage-initializer:v0.14.0",
 	})[0]
 	if len(dep.Spec.Template.Spec.InitContainers) != 1 {
@@ -83,9 +83,14 @@ func TestStorageInitializerNeutralContractAndCustomDefaultImage(t *testing.T) {
 		envMap["CREDENTIALS_DIR"] != DefaultCredentialsMountPath {
 		t.Errorf("unexpected storage-initializer env: %+v", envMap)
 	}
+
+	// Without fetcherImage and without DefaultStorageInitializerImage, Compile fails explicitly.
+	if _, err := Compile(svc, CompileInput{IncludeWorkloads: true, DefaultEPPMode: v1.EPPModeDisabled}); err == nil {
+		t.Fatal("expected Compile error when storageUri has neither fetcherImage nor defaultStorageInitializerImage")
+	}
 }
 
-func TestClusterInferenceFlavorShapeAndValidation(t *testing.T) {
+func TestClusterInferenceFlavorSpecAndValidation(t *testing.T) {
 	cif := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h200-4x"},
 		Spec: v1.ClusterInferenceFlavorSpec{
@@ -105,23 +110,31 @@ func TestClusterInferenceFlavorShapeAndValidation(t *testing.T) {
 			},
 		},
 	}
-	shape, err := ShapeFromClusterInferenceFlavor(cif)
+	flavor, err := FlavorFromClusterInferenceFlavor(cif)
 	if err != nil {
-		t.Fatalf("ShapeFromClusterInferenceFlavor: %v", err)
+		t.Fatalf("FlavorFromClusterInferenceFlavor: %v", err)
 	}
 	svc := baseService()
 	svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: cif.Name}
-	ApplyInstanceTypeShape(svc, shape)
-
-	if svc.Spec.Topology.ResourcesPerWorker.ShmRatio != "0.25" {
-		t.Errorf("shmRatio = %q, want 0.25", svc.Spec.Topology.ResourcesPerWorker.ShmRatio)
-	}
-	// HostNetwork via FlavorRef must pass DenyTenantHostNetwork policy.
-	if err := ValidateInferenceDeploymentWithPolicy(svc, SecurityPolicy{DenyTenantHostNetwork: true}); err != nil {
+	// Raw tenant spec does not request HostNetwork; passes DenyTenantHostNetwork policy.
+	if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{DenyTenantHostNetwork: true}, nil); err != nil {
 		t.Fatalf("FlavorRef with HostNetwork should satisfy DenyTenantHostNetwork: %v", err)
 	}
+	plan, err := Compile(svc, CompileInput{
+		Flavors:          map[string]FlavorSpec{cif.Name: flavor},
+		IncludeWorkloads: true,
+		DefaultEPPMode:   v1.EPPModeDisabled,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if !plan.Deployments[0].Spec.Template.Spec.HostNetwork {
+		t.Errorf("expected cluster flavor to enable HostNetwork in memory")
+	}
+	if plan.RolePlans[0].Resources.ShmRatio != "0.25" {
+		t.Errorf("shmRatio = %q, want 0.25", plan.RolePlans[0].Resources.ShmRatio)
+	}
 
-	// Empty FlavorRef.Name must fail validation.
 	empty := baseService()
 	empty.Spec.FlavorRef = &v1.TypedObjectRef{Name: ""}
 	if err := ValidateInferenceDeployment(empty); err == nil || !strings.Contains(err.Error(), "must not be empty") {

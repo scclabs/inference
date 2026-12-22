@@ -62,7 +62,6 @@ type Options struct {
 	MaxConcurrentReconciles        int
 	DefaultPrometheusAddress       string
 	DefaultEPPMode                 v1.EPPMode
-	SharedEPPServiceRef            *v1.ObjectRef
 	DefaultGatewayName             string
 	DefaultGatewayNamespace        string
 	DefaultGatewaySectionName      string
@@ -71,8 +70,6 @@ type Options struct {
 	TotalShards                    int
 	EnableShardLabelFilter         bool
 	EnableWebhooks                 bool
-	EnableModelHubAdapter          bool
-	EnableWorkspaceAdapter         bool
 	EnableGangIntegration          bool
 	EnableLWSIntegration           bool
 	EnableGatewayIntegration       bool
@@ -104,12 +101,17 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 
 	activityProbe := opts.ActivityProbe
 	if activityProbe == nil && opts.EnablePrometheusActivityProbe {
-		activityProbe = &activity.PrometheusActivityProbe{
-			ServerAddress: opts.DefaultPrometheusAddress,
-			QueryTemplate: opts.ActivityProbePromQL,
-			Window:        opts.ActivityProbeWindow,
-			Now:           opts.Now,
+		probe := &activity.PrometheusActivityProbe{
+			ServerAddress:  opts.DefaultPrometheusAddress,
+			QueryTemplate:  opts.ActivityProbePromQL,
+			Window:         opts.ActivityProbeWindow,
+			EngineProfiles: opts.EngineProfiles,
+			Now:            opts.Now,
 		}
+		if err := mgr.Add(probe); err != nil {
+			return fmt.Errorf("register prometheus activity probe: %w", err)
+		}
+		activityProbe = probe
 	}
 
 	if err := (&controller.InferenceDeploymentReconciler{
@@ -121,18 +123,14 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles:        opts.MaxConcurrentReconciles,
 		DefaultPrometheusAddress:       opts.DefaultPrometheusAddress,
 		DefaultEPPMode:                 opts.DefaultEPPMode,
-		SharedEPPServiceRef:            opts.SharedEPPServiceRef,
 		DefaultGatewayName:             opts.DefaultGatewayName,
 		DefaultGatewayNamespace:        opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:      opts.DefaultGatewaySectionName,
 		DefaultModelHeader:             opts.DefaultModelHeader,
 		Fingerprints:                   controller.NewFingerprintCache(),
 		PodIndex:                       controller.NewPodHealthIndex(),
-		NodeIndex:                      controller.NewNodeHealthIndex(),
 		ShardID:                        opts.ShardID,
 		TotalShards:                    opts.TotalShards,
-		DisableModelHubAdapter:         !opts.EnableModelHubAdapter,
-		DisableWorkspaceAdapter:        !opts.EnableWorkspaceAdapter,
 		DisableGangIntegration:         !opts.EnableGangIntegration,
 		DisableLWSIntegration:          !opts.EnableLWSIntegration,
 		DisableGatewayIntegration:      !opts.EnableGatewayIntegration,
@@ -162,12 +160,15 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles:   opts.MaxConcurrentReconciles,
 		ShardID:                   opts.ShardID,
 		TotalShards:               opts.TotalShards,
+		EnableShardLabelFilter:    opts.EnableShardLabelFilter,
 		DisableGatewayIntegration: !opts.EnableGatewayIntegration,
 		DefaultEPPMode:            opts.DefaultEPPMode,
 		DefaultGatewayName:        opts.DefaultGatewayName,
 		DefaultGatewayNamespace:   opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName: opts.DefaultGatewaySectionName,
 		DefaultModelHeader:        opts.DefaultModelHeader,
+		Fingerprints:              controller.NewFingerprintCache(),
+		RefGrantIndex:             controller.NewReferenceGrantIndex(),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferenceroute controller: %w", err)
 	}
@@ -187,6 +188,10 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
+			WithDefaulter(&controller.InferenceRouteDefaulter{
+				TotalShards:     opts.TotalShards,
+				StampShardLabel: opts.EnableShardLabelFilter,
+			}).
 			WithValidator(&controller.InferenceRouteValidator{}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferenceroute webhook: %w", err)

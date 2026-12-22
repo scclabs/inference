@@ -238,6 +238,9 @@ spec:
             - backends
             - modelNames
             type: object
+            x-kubernetes-validations:
+            - message: backends total weight must be greater than 0
+              rule: self.backends.exists(b, b.weight > 0)
           status:
             description: InferenceRouteStatus reports HTTPRoute sync status.
             properties:

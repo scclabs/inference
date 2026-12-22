@@ -20,7 +20,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,18 +49,17 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		t.Errorf("unexpected pdb: %+v", pdbs[0])
 	}
 
-	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
+	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 	if dep.Spec.Template.Spec.TerminationGracePeriodSeconds == nil ||
 		*dep.Spec.Template.Spec.TerminationGracePeriodSeconds != 180 {
 		t.Errorf("terminationGracePeriodSeconds = %v, want 180", dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
 	}
+	// Native Kubernetes LifecycleHandler.Sleep avoids /bin/sh dependency in distroless images.
 	lc := dep.Spec.Template.Spec.Containers[0].Lifecycle
-	if lc == nil || lc.PreStop == nil || lc.PreStop.Exec == nil ||
-		!slices.Equal(lc.PreStop.Exec.Command, []string{"/bin/sh", "-c", "sleep 20"}) {
-		t.Errorf("preStop = %+v, want sleep 20", lc)
+	if lc == nil || lc.PreStop == nil || lc.PreStop.Sleep == nil || lc.PreStop.Sleep.Seconds != 20 {
+		t.Errorf("preStop = %+v, want native Sleep(20)", lc)
 	}
 
-	// Disaggregated creates separate PDBs for prefill and decode.
 	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2}
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 2}
@@ -69,7 +67,6 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		t.Errorf("disaggregated pdbs = %d, want 2", len(got))
 	}
 
-	// Invalid PDB with both minAvailable and maxUnavailable.
 	if err := ValidatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: "1", MaxUnavailable: "1"}); err == nil {
 		t.Errorf("expected error when both minAvailable and maxUnavailable are set")
 	}
@@ -82,7 +79,7 @@ func TestF2CustomProbesAndValidation(t *testing.T) {
 		Startup:  &v1.InferProbeSpec{Path: "/ready", PeriodSeconds: 5, FailureThreshold: 60},
 		Liveness: &v1.InferProbeSpec{Enabled: &disabled},
 	}
-	c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
+	c := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 	if c.StartupProbe == nil || c.StartupProbe.HTTPGet.Path != "/ready" || c.StartupProbe.FailureThreshold != 60 {
 		t.Errorf("unexpected custom startupProbe: %+v", c.StartupProbe)
 	}
@@ -105,7 +102,7 @@ func TestF3AdvancedScheduling(t *testing.T) {
 			NodeAffinity: &corev1.NodeAffinity{},
 		},
 	}
-	podSpec := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec
+	podSpec := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec
 	if podSpec.PriorityClassName != "infer-high" {
 		t.Errorf("priorityClassName = %q, want infer-high", podSpec.PriorityClassName)
 	}
@@ -133,11 +130,16 @@ func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 			{Name: "peak", StartHourUTC: 9, EndHourUTC: 18},
 		},
 	}
-	now := time.Date(2026, 6, 1, 8, 15, 0, 0, time.UTC)
-	so := RenderScaledObject(svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress, now)
-	if so == nil {
-		t.Fatalf("expected ScaledObject")
+	plan, err := Compile(svc, CompileInput{
+		DefaultEPPMode:           v1.EPPModeDisabled,
+		DefaultPrometheusAddress: DefaultPrometheusAddress,
+		IncludeWorkloads:         true,
+		EnableKEDA:               true,
+	})
+	if err != nil || len(plan.ScaledObjects) != 1 {
+		t.Fatalf("expected 1 ScaledObject, err=%v count=%d", err, len(plan.ScaledObjects))
 	}
+	so := plan.ScaledObjects[0]
 	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
 	if len(triggers) != 3 {
 		t.Fatalf("triggers = %d, want 3 (2 prometheus + 1 native cron)", len(triggers))
@@ -197,11 +199,10 @@ func TestF6InferenceRouteInferencePoolAndObjective(t *testing.T) {
 		t.Errorf("timeouts = %+v", timeouts)
 	}
 
-	// InferenceObjective from TTFT/TPOT targets.
 	svc := baseService()
 	svc.Spec.RoutingAndCache.TargetTTFTMilliseconds = 250
 	svc.Spec.RoutingAndCache.TargetTPOTMilliseconds = 30
-	obj := RenderInferenceObjective(svc)
+	obj := renderInferenceObjective(svc, v1.EPPModeDedicated, false)
 	if obj == nil || obj.GetKind() != "InferenceObjective" || obj.GetName() != "iobj-"+svc.Name {
 		t.Fatalf("unexpected InferenceObjective: %+v", obj)
 	}
@@ -214,7 +215,7 @@ func TestF9NetworkPolicy(t *testing.T) {
 		AllowedIngressNamespaces: []string{"infer-gateway"},
 		MonitoringNamespace:      "mon",
 	}
-	np := RenderNetworkPolicy(svc)
+	np := testRenderNetworkPolicy(svc)
 	if np == nil || np.Name != svc.Name+"-netpol" {
 		t.Fatalf("unexpected NetworkPolicy: %+v", np)
 	}
@@ -238,7 +239,7 @@ func TestF10ScaleToZeroHTTPScaledObject(t *testing.T) {
 		IdleTimeoutSeconds:          300,
 		ScaleToZeroActivatorService: "inference-activator",
 	}
-	httpSO := RenderHTTPScaledObject(svc, svc.Name, time.Now())
+	httpSO := renderHTTPScaledObject(svc, BuildRolePlans(svc), false)
 	if httpSO == nil || httpSO.GetKind() != "HTTPScaledObject" {
 		t.Fatalf("expected HTTPScaledObject, got %+v", httpSO)
 	}
@@ -279,7 +280,7 @@ func TestF11SGLangMultiNodeAndDisaggregatedAutoscaling(t *testing.T) {
 			ScaleUpKVCacheThresholdPercent: 85,
 		},
 	}
-	sos := RenderDisaggregatedScaledObjects(disagg, DefaultPrometheusAddress, time.Now())
+	sos := renderScaledObjectsFromPlans(disagg, BuildRolePlans(disagg), DefaultPrometheusAddress, nil, false)
 	if len(sos) != 2 {
 		t.Fatalf("disaggregated ScaledObjects = %d, want 2", len(sos))
 	}
@@ -289,6 +290,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	svc := baseService()
 	svc.Spec.ModelSource = v1.ModelSource{
 		StorageURI:           "s3://models-bucket/qwen3-32b",
+		FetcherImage:         "ghcr.io/example/storage-initializer:v1.0.0",
 		CredentialsSecretRef: "s3-creds",
 	}
 	svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyPreemptible
@@ -296,7 +298,7 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
-	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
+	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 	podSpec := dep.Spec.Template.Spec
 	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != "model-fetcher" {
 		t.Fatalf("expected model-fetcher initContainer, got %+v", podSpec.InitContainers)
@@ -313,6 +315,9 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if len(podSpec.InitContainers[0].EnvFrom) != 0 {
 		t.Errorf("credentials must not be exposed via EnvFrom, got %+v", podSpec.InitContainers[0].EnvFrom)
 	}
+	if podSpec.InitContainers[0].Resources.Requests.Cpu().IsZero() || podSpec.InitContainers[0].Resources.Limits.Memory().IsZero() {
+		t.Errorf("expected default resource requests/limits on model-fetcher, got %+v", podSpec.InitContainers[0].Resources)
+	}
 	hasSpotTol := false
 	for _, tol := range podSpec.Tolerations {
 		if tol.Key == DefaultSpotTolerationKey {
@@ -322,14 +327,12 @@ func TestF13StorageURIAndSpotToleration(t *testing.T) {
 	if !hasSpotTol {
 		t.Errorf("expected automatic Spot toleration, got %+v", podSpec.Tolerations)
 	}
-	// Spot pools default to Surge-before-Evict RollingUpdate strategy.
 	if dep.Spec.Strategy.RollingUpdate == nil ||
 		dep.Spec.Strategy.RollingUpdate.MaxSurge.IntVal != 1 ||
 		dep.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 0 {
 		t.Errorf("expected Spot Surge-before-Evict strategy (MaxSurge=1, MaxUnavailable=0), got %+v", dep.Spec.Strategy)
 	}
 
-	// Reject unsafe storageUri.
 	bad := baseService()
 	bad.Spec.ModelSource.StorageURI = "s3://bucket/a;rm -rf /"
 	if err := ValidateInferenceDeployment(bad); err == nil {

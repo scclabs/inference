@@ -32,7 +32,7 @@ func multiNodeVLLMService() *v1.InferenceDeployment {
 	svc := multiNodeService()
 	svc.Spec.Topology.TensorParallelSize = 8
 	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = 8
+	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(8))
 	return svc
 }
 
@@ -160,7 +160,7 @@ func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 // multi-node flags or the Ray wrapper.
 func TestSingleNodeKeepsReplicaArgs(t *testing.T) {
 	svc := baseService()
-	c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
+	c := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 	if c.Command != nil {
 		t.Errorf("SingleNode command = %v, want none", c.Command)
 	}
@@ -197,7 +197,7 @@ func TestMultiNodeLabelsSelectOnlyTheLeader(t *testing.T) {
 		t.Errorf("worker labels %v must not carry %s", worker, v1.LabelServing)
 	}
 
-	serviceSel := labels.SelectorFromSet(RenderServingService(svc).Spec.Selector)
+	serviceSel := labels.SelectorFromSet(testRenderServingService(svc).Spec.Selector)
 	if !serviceSel.Matches(leader) {
 		t.Errorf("serving Service selector %v does not match leader %v", serviceSel, leader)
 	}
@@ -205,7 +205,7 @@ func TestMultiNodeLabelsSelectOnlyTheLeader(t *testing.T) {
 		t.Errorf("serving Service selector %v must not match worker %v", serviceSel, worker)
 	}
 
-	poolLabels, found, err := unstructured.NestedStringMap(RenderInferencePool(svc, v1.EPPModeDedicated, nil).Object, "spec", "selector", "matchLabels")
+	poolLabels, found, err := unstructured.NestedStringMap(testRenderInferencePool(svc, v1.EPPModeDedicated).Object, "spec", "selector", "matchLabels")
 	if err != nil || !found {
 		t.Fatalf("InferencePool matchLabels: found=%v err=%v", found, err)
 	}
@@ -223,7 +223,7 @@ func TestMultiNodeLabelsSelectOnlyTheLeader(t *testing.T) {
 // selector flag is ever added to the EPP args, this test reminds the author to share
 // the same label set as the pool.
 func TestEPPArgsHaveNoIndependentEndpointSelector(t *testing.T) {
-	for _, arg := range RenderEPPDeployment(baseService()).Spec.Template.Spec.Containers[0].Args {
+	for _, arg := range testRenderEPPDeployment(baseService()).Spec.Template.Spec.Containers[0].Args {
 		if len(arg) > 0 && (arg == "--endpoint-selector" || arg == "--pod-selector") {
 			t.Fatalf("EPP arg %q introduces a selector independent of the InferencePool", arg)
 		}
@@ -261,7 +261,7 @@ func containerCommand(t *testing.T, container map[string]any) []string {
 func TestLeaderWorkerSetObjectNameDiffersFromServingService(t *testing.T) {
 	svc := multiNodeService()
 	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
-	serving := RenderServingService(svc)
+	serving := testRenderServingService(svc)
 
 	if want := svc.Name + "-lws"; lws.GetName() != want {
 		t.Errorf("LeaderWorkerSet name = %q, want %q", lws.GetName(), want)

@@ -26,8 +26,8 @@ import (
 )
 
 func TestAggregatedPhaseMetricsAndZeroLeakDeletion(t *testing.T) {
-	SetPerServiceMetricsEnabled(false)
-	defer SetPerServiceMetricsEnabled(true)
+	SetPerDeploymentMetricsEnabled(false)
+	defer SetPerDeploymentMetricsEnabled(false)
 
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "m-svc-1", Namespace: "ns-metrics"},
@@ -39,19 +39,58 @@ func TestAggregatedPhaseMetricsAndZeroLeakDeletion(t *testing.T) {
 		},
 		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseStarting},
 	}
-	ObserveServiceStatus(svc)
-	if got := testutil.ToFloat64(ServicesByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Starting")); got != 1 {
+	ObserveDeploymentStatus(svc)
+	if got := testutil.ToFloat64(DeploymentsByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Starting")); got != 1 {
 		t.Fatalf("Starting count = %v, want 1", got)
 	}
 
 	svc.Status.Phase = v1.DeploymentPhaseReady
-	ObserveServiceStatus(svc)
-	if got := testutil.ToFloat64(ServicesByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Ready")); got != 1 {
+	ObserveDeploymentStatus(svc)
+	if got := testutil.ToFloat64(DeploymentsByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Ready")); got != 1 {
 		t.Fatalf("Ready count = %v, want 1", got)
 	}
+	if got := testutil.ToFloat64(DeploymentsByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Starting")); got != 0 {
+		t.Fatalf("Starting count after transition = %v, want 0", got)
+	}
 
-	DeleteServiceMetrics("ns-metrics", "m-svc-1")
-	if got := testutil.ToFloat64(ServicesByPhase.WithLabelValues("ns-metrics", "Guaranteed", "vllm", "Ready")); got != 0 {
+	// Mutating engine/capacityPolicy cleans up prior series without leaking.
+	SetPerDeploymentMetricsEnabled(true)
+	svc.Spec.Engine.Type = v1.EngineSGLang
+	svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyPreemptible
+	svc.Status.ReadyReplicas = 2
+	svc.Status.DesiredReplicas = 2
+	ObserveDeploymentStatus(svc)
+	if got := testutil.ToFloat64(DeploymentPhase.WithLabelValues("ns-metrics", "m-svc-1", "Preemptible", "sglang", "Ready")); got != 1 {
+		t.Fatalf("per-deployment Ready gauge = %v, want 1", got)
+	}
+
+	// Mutate engine back and verify stale sglang series is cleaned up.
+	svc.Spec.Engine.Type = v1.EngineVLLM
+	ObserveDeploymentStatus(svc)
+	if got := testutil.ToFloat64(DeploymentPhase.WithLabelValues("ns-metrics", "m-svc-1", "Preemptible", "sglang", "Ready")); got != 0 {
+		t.Fatalf("stale sglang per-deployment gauge = %v, want 0", got)
+	}
+
+	DeleteDeploymentMetrics("ns-metrics", "m-svc-1")
+	if got := testutil.ToFloat64(DeploymentsByPhase.WithLabelValues("ns-metrics", "Preemptible", "vllm", "Ready")); got != 0 {
 		t.Fatalf("Ready count after delete = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(DeploymentReadyReplicas.WithLabelValues("ns-metrics", "m-svc-1")); got != 0 {
+		t.Fatalf("DeploymentReadyReplicas after delete = %v, want 0", got)
+	}
+}
+
+func TestNormalizeHardwareFaultReason(t *testing.T) {
+	cases := map[string]string{
+		"NodeReady=False":                    "NodeNotReady",
+		"NodeTaint nvidia.com/gpu=unhealthy": "NodeTaint",
+		"GPUProblem=True: XID 79":            "GPUProblem",
+		"RDMAUnhealthy=True":                 "RDMAUnhealthy",
+		"arbitrary custom error 12345":       "HardwareFault",
+	}
+	for raw, want := range cases {
+		if got := NormalizeHardwareFaultReason(raw); got != want {
+			t.Errorf("NormalizeHardwareFaultReason(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }

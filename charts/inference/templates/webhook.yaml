@@ -1,4 +1,6 @@
 {{- if .Values.webhook.enabled }}
+{{- $mutatingFailurePolicy := ternary "Fail" "Ignore" (and .Values.sharding.enableShardLabelFilter (gt (int .Values.sharding.totalShards) 1)) }}
+{{- $timeoutSeconds := .Values.webhook.timeoutSeconds | default 10 }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -51,6 +53,7 @@ metadata:
 webhooks:
   - name: vinferencedeployment.kb.io
     admissionReviewVersions: ["v1"]
+    timeoutSeconds: {{ $timeoutSeconds }}
     clientConfig:
       service:
         name: {{ include "inference.fullname" . }}-webhook-service
@@ -66,6 +69,7 @@ webhooks:
         resources: ["inferencedeployments"]
   - name: vinferenceroute.kb.io
     admissionReviewVersions: ["v1"]
+    timeoutSeconds: {{ $timeoutSeconds }}
     clientConfig:
       service:
         name: {{ include "inference.fullname" . }}-webhook-service
@@ -91,17 +95,34 @@ metadata:
 webhooks:
   - name: minferencedeployment.kb.io
     admissionReviewVersions: ["v1"]
+    timeoutSeconds: {{ $timeoutSeconds }}
     clientConfig:
       service:
         name: {{ include "inference.fullname" . }}-webhook-service
         namespace: {{ .Release.Namespace }}
         path: /mutate-inference-scclabs-dev-v1alpha1-inferencedeployment
         port: 443
-    failurePolicy: Ignore
+    failurePolicy: {{ $mutatingFailurePolicy }}
     sideEffects: None
     rules:
       - apiGroups: ["inference.scclabs.dev"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["inferencedeployments"]
+  - name: minferenceroute.kb.io
+    admissionReviewVersions: ["v1"]
+    timeoutSeconds: {{ $timeoutSeconds }}
+    clientConfig:
+      service:
+        name: {{ include "inference.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-inference-scclabs-dev-v1alpha1-inferenceroute
+        port: 443
+    failurePolicy: {{ $mutatingFailurePolicy }}
+    sideEffects: None
+    rules:
+      - apiGroups: ["inference.scclabs.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["inferenceroutes"]
 {{- end }}

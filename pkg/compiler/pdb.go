@@ -137,9 +137,9 @@ func parseIntOrPercent(raw string) (intstr.IntOrString, error) {
 		}
 		return intstr.FromString(s), nil
 	}
-	n, err := strconv.Atoi(s)
+	n, err := strconv.ParseInt(s, 10, 32)
 	if err != nil || n < 0 {
-		return intstr.IntOrString{}, fmt.Errorf("invalid non-negative integer %q", raw)
+		return intstr.IntOrString{}, fmt.Errorf("invalid non-negative 32-bit integer %q", raw)
 	}
 	return intstr.FromInt32(int32(n)), nil
 }

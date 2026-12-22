@@ -31,11 +31,32 @@ import (
 
 const maxCustomMetricQueryLength = 1024
 
-var promNamespaceMatcherRe = regexp.MustCompile(`\bnamespace\s*(=~|=)\s*"([^"]+)"`)
+var (
+	promNamespaceAnyOpRe   = regexp.MustCompile(`\b(?:exported_)?namespace\s*(=~|!=|!~|=)\s*"([^"]*)"`)
+	promExactNamespaceRe   = regexp.MustCompile(`\bnamespace\s*=\s*"([^"]+)"`)
+	cgnatCIDR              = mustParseCIDR("100.64.0.0/10") // Includes Alibaba Cloud metadata 100.100.100.200
+	ipv6ULACIDR            = mustParseCIDR("fc00::/7")      // Includes AWS IPv6 metadata fd00:ec2::254
+	forbiddenMetadataHosts = []string{
+		"localhost",
+		"metadata.google.internal",
+		"metadata.goog",
+		"instance-data",
+		"metadata.azure.com",
+	}
+)
+
+func mustParseCIDR(s string) *net.IPNet {
+	_, ipNet, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return ipNet
+}
 
 // SecurityPolicy enforces cluster-administrator security boundaries consistently
 // across both admission webhooks and controller reconciliation (defense-in-depth).
 type SecurityPolicy struct {
+	AllowedEngineImagePrefixes  []string
 	AllowedFetcherImagePrefixes []string
 	AllowedEPPImagePrefixes     []string
 	AllowedSidecarImagePrefixes []string
@@ -48,24 +69,19 @@ type SecurityPolicy struct {
 	DenyCustomPrometheusAddress bool
 	// DenyCustomMetricQueries rejects any per-CR spec.autoscaling.customMetricQueries override.
 	DenyCustomMetricQueries bool
-	// DenyTenantHostNetwork rejects explicit HostNetwork RDMA mode declared directly on
-	// an InferenceDeployment (HostNetwork inherited from a cluster-scoped InstanceType is still allowed
-	// when InstanceTypeRef is set and the user did not explicitly request HostNetwork).
+	// DenyTenantHostNetwork rejects ANY explicit HostNetwork RDMA mode declared directly on
+	// an InferenceDeployment (regardless of whether flavorRef is set). HostNetwork may only
+	// be granted via read-only expansion of a cluster-scoped flavor AFTER policy validation.
 	DenyTenantHostNetwork bool
-	// RequireSecretMountLabel requires Secrets referenced by credentialsSecretRef or
-	// volumes[].secretName to carry inference.scclabs.dev/allow-mount=true.
+	// RequireSecretMountLabel requires Secrets referenced by credentialsSecretRef,
+	// volumes[].secretName, volumes[].csi.nodePublishSecretRef, or container env/envFrom
+	// to carry inference.scclabs.dev/allow-mount=true.
 	RequireSecretMountLabel bool
 }
 
-// ValidateInferenceDeploymentWithPolicy runs core structural validation plus administrator
-// SecurityPolicy checks. Both the ValidatingWebhook and InferenceDeploymentReconciler call
-// this function so policy enforcement cannot be bypassed when webhooks are disabled.
-func ValidateInferenceDeploymentWithPolicy(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
-	return ValidateInferenceDeploymentWithOptions(svc, policy, nil)
-}
-
 // ValidateInferenceDeploymentWithOptions validates structural, SecurityPolicy, and EngineProfile
-// capability constraints consistently across webhooks and reconcilers.
+// capability constraints consistently across webhooks and reconcilers. It MUST be invoked on
+// the raw user InferenceDeployment BEFORE any cluster-scoped FlavorSpec is expanded.
 func ValidateInferenceDeploymentWithOptions(
 	svc *v1.InferenceDeployment,
 	policy SecurityPolicy,
@@ -80,7 +96,7 @@ func ValidateInferenceDeploymentWithOptions(
 	if err := validateSecurityImages(svc, policy); err != nil {
 		return err
 	}
-	if err := validateSecurityAutoscaling(svc, policy); err != nil {
+	if err := validateSecurityAutoscaling(svc, policy, reg); err != nil {
 		return err
 	}
 	if err := validateSecurityVolumes(svc, policy); err != nil {
@@ -90,26 +106,42 @@ func ValidateInferenceDeploymentWithOptions(
 }
 
 func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
+	if len(policy.AllowedEngineImagePrefixes) > 0 {
+		if img := strings.TrimSpace(svc.Spec.Engine.Image); img != "" &&
+			!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
+			return fmt.Errorf("spec.engine.image %q is not in allowed engine image prefixes", img)
+		}
+		if r := svc.Spec.Topology.DisaggregatedRouter; r != nil {
+			if img := strings.TrimSpace(r.Image); img != "" &&
+				!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
+				return fmt.Errorf("spec.topology.disaggregatedRouter.image %q is not in allowed engine image prefixes", img)
+			}
+		}
+		if img := strings.TrimSpace(svc.Spec.ModelSource.OCIImage); img != "" &&
+			!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
+			return fmt.Errorf("spec.modelSource.ociImage %q is not in allowed engine image prefixes", img)
+		}
+	}
 	fetcherImg := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
 	if fetcherImg != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
-		if !matchesAnyPrefix(fetcherImg, policy.AllowedFetcherImagePrefixes) {
+		if !matchesAnyImagePrefix(fetcherImg, policy.AllowedFetcherImagePrefixes) {
 			return fmt.Errorf("spec.modelSource.fetcherImage %q is not in allowed image prefixes", fetcherImg)
 		}
 	}
 	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(policy.AllowedEPPImagePrefixes) > 0 {
-		if !matchesAnyPrefix(img, policy.AllowedEPPImagePrefixes) {
+		if !matchesAnyImagePrefix(img, policy.AllowedEPPImagePrefixes) {
 			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
 		}
 	}
 	if len(policy.AllowedSidecarImagePrefixes) > 0 {
 		for i, c := range svc.Spec.InitContainers {
-			if img := strings.TrimSpace(c.Image); img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+			if img := strings.TrimSpace(c.Image); img != "" && !matchesAnyImagePrefix(img, policy.AllowedSidecarImagePrefixes) {
 				return fmt.Errorf("spec.initContainers[%d].image %q is not in allowed sidecar image prefixes", i, img)
 			}
 		}
 		for i, sc := range svc.Spec.Sidecars {
 			img := strings.TrimSpace(sc.Container.Image)
-			if img != "" && !matchesAnyPrefix(img, policy.AllowedSidecarImagePrefixes) {
+			if img != "" && !matchesAnyImagePrefix(img, policy.AllowedSidecarImagePrefixes) {
 				return fmt.Errorf("spec.sidecars[%d].container.image %q is not in allowed sidecar image prefixes", i, img)
 			}
 		}
@@ -117,7 +149,11 @@ func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) 
 	return nil
 }
 
-func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
+func validateSecurityAutoscaling(
+	svc *v1.InferenceDeployment,
+	policy SecurityPolicy,
+	reg *EngineProfileRegistry,
+) error {
 	specs := []struct {
 		path string
 		spec *v1.AutoscalingSpec
@@ -137,6 +173,7 @@ func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPol
 		}{"spec.topology.decodePool.autoscaling", svc.Spec.Topology.DecodePool.Autoscaling})
 	}
 
+	profile, hasProfile := resolveEngineProfile(svc, reg)
 	for _, item := range specs {
 		as := item.spec
 		if as == nil {
@@ -164,6 +201,13 @@ func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPol
 				}
 			}
 		}
+		if as.ScaleUpKVCacheThresholdPercent > 0 &&
+			strings.TrimSpace(as.CustomMetricQueries["kvCache"]) == "" &&
+			(!hasProfile || profile.DefaultKVCachePromQL == nil) {
+			return fmt.Errorf(
+				"%s.scaleUpKVCacheThresholdPercent requires customMetricQueries[\"kvCache\"] for engine %q",
+				item.path, effectiveEngineType(svc))
+		}
 	}
 	return nil
 }
@@ -184,15 +228,15 @@ func validateSecurityVolumes(svc *v1.InferenceDeployment, policy SecurityPolicy)
 	return nil
 }
 
+// validateSecurityHostNetwork unconditionally forbids explicit HostNetwork requests on
+// tenant InferenceDeployment specs when policy.DenyTenantHostNetwork is enabled.
+// Cluster-scoped flavors are expanded only AFTER validation, so attaching a flavorRef
+// can never be used to bypass this check.
 func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	if !policy.DenyTenantHostNetwork {
 		return nil
 	}
-	topHasFlavor := svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != ""
-	checkRes := func(path string, hasFlavor bool, res v1.WorkerResources) error {
-		if hasFlavor {
-			return nil
-		}
+	checkRes := func(path string, res v1.WorkerResources) error {
 		if res.NetworkDevice != nil && strings.EqualFold(strings.TrimSpace(res.NetworkDevice.Mode), v1.RDMAModeHostNetwork) {
 			return fmt.Errorf(
 				"%s.networkDevice.mode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
@@ -200,23 +244,16 @@ func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPol
 		}
 		return nil
 	}
-	err := checkRes(
-		"spec.topology.resourcesPerWorker",
-		topHasFlavor,
-		svc.Spec.Topology.ResourcesPerWorker,
-	)
-	if err != nil {
+	if err := checkRes("spec.topology.resourcesPerWorker", svc.Spec.Topology.ResourcesPerWorker); err != nil {
 		return err
 	}
 	if p := svc.Spec.Topology.PrefillPool; p != nil {
-		pHasFlavor := topHasFlavor || hasExplicitRoleFlavor(p)
-		if err := checkRes("spec.topology.prefillPool.resourcesPerWorker", pHasFlavor, p.ResourcesPerWorker); err != nil {
+		if err := checkRes("spec.topology.prefillPool.resourcesPerWorker", p.ResourcesPerWorker); err != nil {
 			return err
 		}
 	}
 	if d := svc.Spec.Topology.DecodePool; d != nil {
-		dHasFlavor := topHasFlavor || hasExplicitRoleFlavor(d)
-		if err := checkRes("spec.topology.decodePool.resourcesPerWorker", dHasFlavor, d.ResourcesPerWorker); err != nil {
+		if err := checkRes("spec.topology.decodePool.resourcesPerWorker", d.ResourcesPerWorker); err != nil {
 			return err
 		}
 	}
@@ -224,8 +261,8 @@ func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPol
 }
 
 // ValidateHTTPURLNoSSRF validates an HTTP/HTTPS URL against common SSRF vectors:
-// embedded credentials, non-HTTP(S) schemes, loopback, unspecified, and link-local/cloud
-// metadata addresses (including IPv4-mapped IPv6 forms).
+// embedded credentials, non-HTTP(S) schemes, loopback, unspecified, CGNAT/ULA
+// cloud metadata ranges, and link-local addresses (including IPv4-mapped IPv6 forms).
 func ValidateHTTPURLNoSSRF(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -245,32 +282,43 @@ func ValidateHTTPURLNoSSRF(raw string) error {
 	if host == "" {
 		return fmt.Errorf("host must not be empty")
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" {
+	if slices.Contains(forbiddenMetadataHosts, host) || strings.HasSuffix(host, ".localhost") {
 		return fmt.Errorf("loopback or metadata host %q is forbidden", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if isForbiddenSSRFIP(ip) {
+		if IsForbiddenSSRFIP(ip) {
 			return fmt.Errorf("non-routable or metadata IP %q is forbidden", host)
 		}
 	}
 	return nil
 }
 
-func isForbiddenSSRFIP(ip net.IP) bool {
+// IsForbiddenSSRFIP reports whether ip belongs to a loopback, unspecified, link-local,
+// multicast, CGNAT (cloud metadata), or IPv6 ULA (cloud metadata) address range.
+// Exported so HTTP clients can verify resolved IPs in DialContext against DNS rebinding.
+func IsForbiddenSSRFIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+		return v4.IsLoopback() ||
+			v4.IsUnspecified() ||
+			v4.IsLinkLocalUnicast() ||
+			v4.IsLinkLocalMulticast() ||
+			v4.IsMulticast() ||
+			cgnatCIDR.Contains(v4)
 	}
 	return ip.IsLoopback() ||
 		ip.IsUnspecified() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast()
+		ip.IsMulticast() ||
+		ipv6ULACIDR.Contains(ip)
 }
 
-// ValidateCustomMetricQuery checks a PromQL query string for safety and namespace isolation.
+// ValidateCustomMetricQuery checks a PromQL query string for safety and strict namespace
+// isolation, blocking single-quote/backtick bypasses, negated matchers, exported_namespace,
+// and queries that omit an explicit namespace="<namespace>" exact matcher.
 func ValidateCustomMetricQuery(namespace, query string) error {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
@@ -279,22 +327,32 @@ func ValidateCustomMetricQuery(namespace, query string) error {
 	if len(trimmed) > maxCustomMetricQueryLength {
 		return fmt.Errorf("query exceeds maximum length (%d bytes)", maxCustomMetricQueryLength)
 	}
-	if strings.ContainsAny(trimmed, "\x00\r\n") {
-		return fmt.Errorf("query contains forbidden control characters")
+	if strings.ContainsAny(trimmed, "\x00\r\n'`") {
+		return fmt.Errorf("query contains forbidden control or quote characters")
 	}
 	if namespace != "" {
-		matches := promNamespaceMatcherRe.FindAllStringSubmatch(trimmed, -1)
+		if strings.Contains(trimmed, "exported_namespace") {
+			return fmt.Errorf("query cannot reference exported_namespace")
+		}
+		matches := promNamespaceAnyOpRe.FindAllStringSubmatch(trimmed, -1)
 		for _, m := range matches {
 			op, val := m[1], m[2]
-			if op == "=~" || val != namespace {
-				return fmt.Errorf("query cannot select metrics from namespace %q outside %q", val, namespace)
+			if op != "=" || val != namespace {
+				return fmt.Errorf("query cannot select metrics from namespace %q (op %s) outside %q",
+					val, op, namespace)
 			}
+		}
+		exactMatches := promExactNamespaceRe.FindAllStringSubmatch(trimmed, -1)
+		if len(exactMatches) == 0 {
+			return fmt.Errorf("query must include explicit namespace=%q matcher", namespace)
 		}
 	}
 	return nil
 }
 
-// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc.
+// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc,
+// including credentialsSecretRef, volumes[].secretName, volumes[].csi.nodePublishSecretRef,
+// and container env/envFrom secret references.
 func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	var out []string
 	add := func(name string) {
@@ -305,6 +363,9 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	add(svc.Spec.ModelSource.CredentialsSecretRef)
 	for _, vol := range svc.Spec.Volumes {
 		add(vol.SecretName)
+		if vol.CSI != nil && vol.CSI.NodePublishSecretRef != nil {
+			add(vol.CSI.NodePublishSecretRef.Name)
+		}
 	}
 	collectContainerSecrets := func(c corev1.Container) {
 		for _, ef := range c.EnvFrom {
@@ -341,9 +402,19 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	return out
 }
 
-func matchesAnyPrefix(val string, prefixes []string) bool {
+// matchesAnyImagePrefix enforces repository boundary matching so prefix "ghcr.io/org"
+// matches "ghcr.io/org/img:v1" or "ghcr.io/org:v1", but NOT "ghcr.io/org-evil/img:v1".
+func matchesAnyImagePrefix(val string, prefixes []string) bool {
 	for _, p := range prefixes {
-		if p = strings.TrimSpace(p); p != "" && strings.HasPrefix(val, p) {
+		p = strings.TrimSpace(p)
+		if p == "" || !strings.HasPrefix(val, p) {
+			continue
+		}
+		if len(val) == len(p) || strings.HasSuffix(p, "/") || strings.HasSuffix(p, ":") || strings.HasSuffix(p, "@") {
+			return true
+		}
+		switch val[len(p)] {
+		case '/', ':', '@':
 			return true
 		}
 	}
