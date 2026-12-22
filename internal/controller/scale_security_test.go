@@ -32,13 +32,13 @@ import (
 func TestFingerprintCacheLifecycle(t *testing.T) {
 	fc := NewFingerprintCache()
 	uid := types.UID("uid-1")
-	fp := computeServiceFingerprint(serviceFingerprintInput{
+	fp := computeDeploymentFingerprint(deploymentFingerprintInput{
 		Generation:   1,
 		ModelPVC:     "pvc",
 		ModelSubPath: "sub",
 		ModelDigest:  "sha256:abc",
 		Flavor:       "h800",
-		EPPMode:      "Shared",
+		EPPMode:      string(v1.EPPModeDedicated),
 	})
 	if fc.Matches(uid, fp) {
 		t.Fatalf("empty cache should not match")
@@ -47,6 +47,17 @@ func TestFingerprintCacheLifecycle(t *testing.T) {
 	if !fc.Matches(uid, fp) {
 		t.Fatalf("expected cache hit")
 	}
+	fc.MarkDrift(uid)
+	if fc.Matches(uid, fp) {
+		t.Fatalf("drifted uid should not match fingerprint")
+	}
+	if !fc.ConsumeDrift(uid) {
+		t.Fatalf("expected ConsumeDrift to return true once")
+	}
+	if fc.ConsumeDrift(uid) {
+		t.Fatalf("expected second ConsumeDrift to return false")
+	}
+	fc.Set(uid, fp)
 	fc.Invalidate(uid)
 	if fc.Matches(uid, fp) {
 		t.Fatalf("invalidated uid should not match")
@@ -119,11 +130,11 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 	}
 }
 
-func TestDeleteServiceMetricsDoesNotPanic(t *testing.T) {
+func TestDeleteDeploymentMetricsDoesNotPanic(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ai", Name: "ephemeral"},
 		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 2, DesiredReplicas: 2},
 	}
-	metrics.ObserveServiceStatus(svc)
-	metrics.DeleteServiceMetrics("ai", "ephemeral")
+	metrics.ObserveDeploymentStatus(svc)
+	metrics.DeleteDeploymentMetrics("ai", "ephemeral")
 }

@@ -43,6 +43,9 @@ type LifecycleEvaluation struct {
 // timestamps at now, returning either an immediate stop decision or the earliest
 // remaining duration until expiration.
 func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEvaluation {
+	if svc == nil {
+		return LifecycleEvaluation{}
+	}
 	lc := svc.Spec.Lifecycle
 	if lc == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return LifecycleEvaluation{}
@@ -58,18 +61,31 @@ func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEval
 		}
 	}
 
+	// Compare elapsed whole seconds directly against int64 limits to prevent
+	// time.Duration(*limit) * time.Second nanosecond overflow (> ~292 years).
+	const maxDurationSec = (1<<63 - 1) / int64(time.Second)
+	remainingDuration := func(limitSec int64, elapsed time.Duration) (expired bool, rem time.Duration) {
+		elapsedSec := int64(elapsed / time.Second)
+		if elapsedSec >= limitSec {
+			return true, 0
+		}
+		remSec := min(limitSec-elapsedSec, maxDurationSec)
+		rem = max(time.Duration(remSec)*time.Second-(elapsed%time.Second), time.Second)
+		return false, rem
+	}
+
 	if lc.TTLSecondsAfterReady != nil && *lc.TTLSecondsAfterReady > 0 && svc.Status.ReadySince != nil {
-		ttl := time.Duration(*lc.TTLSecondsAfterReady) * time.Second
 		elapsed := now.Sub(svc.Status.ReadySince.Time)
-		if elapsed >= ttl {
+		if expired, rem := remainingDuration(*lc.TTLSecondsAfterReady, elapsed); expired {
 			return LifecycleEvaluation{
 				ShouldStop: true,
 				Reason:     ReasonAutoStoppedByTTL,
 				Message: fmt.Sprintf("Automatically stopped after reaching ttlSecondsAfterReady (%ds)",
 					*lc.TTLSecondsAfterReady),
 			}
+		} else {
+			recordNext(rem)
 		}
-		recordNext(ttl - elapsed)
 	}
 
 	if lc.IdleStopSeconds != nil && *lc.IdleStopSeconds > 0 {
@@ -78,17 +94,17 @@ func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEval
 			ref = svc.Status.ReadySince
 		}
 		if ref != nil {
-			idleLimit := time.Duration(*lc.IdleStopSeconds) * time.Second
 			elapsed := now.Sub(ref.Time)
-			if elapsed >= idleLimit {
+			if expired, rem := remainingDuration(*lc.IdleStopSeconds, elapsed); expired {
 				return LifecycleEvaluation{
 					ShouldStop: true,
 					Reason:     ReasonAutoStoppedByIdle,
 					Message: fmt.Sprintf("Automatically stopped after exceeding idleStopSeconds (%ds)",
 						*lc.IdleStopSeconds),
 				}
+			} else {
+				recordNext(rem)
 			}
-			recordNext(idleLimit - elapsed)
 		}
 	}
 

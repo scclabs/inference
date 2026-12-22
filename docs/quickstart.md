@@ -21,7 +21,7 @@ kubectl get crd | grep inference.scclabs.dev
 
 ## 2. 创建硬件规格与单文件直出推理服务
 
-使用内置 `ClusterInferenceFlavor` + 原生 OCI `ImageVolume` + `spec.expose` 即可零外部依赖开箱部署并暴露网关：
+使用内置 `ClusterInferenceFlavor` + 原生 OCI `ImageVolume`（需 Kubernetes 1.33+ 或启用 `ImageVolume` 特性门控；旧版本集群可改用 `modelSource.pvc`）+ `spec.expose` 即可零外部依赖开箱部署并暴露网关：
 
 ```yaml
 apiVersion: inference.scclabs.dev/v1alpha1
@@ -55,7 +55,7 @@ spec:
 
 ```bash
 kubectl apply -f qwen3-8b.yaml
-kubectl get cif,ideploy qwen3-8b -w
+kubectl get cif gpu-l20-1x && kubectl get ideploy qwen3-8b -w
 ```
 
 ## 3. 调用模型与多池灰度发布
@@ -69,7 +69,7 @@ curl -s localhost:8000/v1/chat/completions \
   -d '{"model":"qwen3-8b","messages":[{"role":"user","content":"你好"}],"max_tokens":64}'
 ```
 
-需要跨池权重灰度、多逻辑模型名汇聚或 Spot→Guaranteed `autoFailover` 时，关闭各池 `spec.expose` 并创建独立的 `InferenceRoute`：
+需要跨池权重灰度、影子镜像流量（`mirrors`）、多逻辑模型名汇聚或 Spot→Guaranteed `autoFailover` 时，关闭各池 `spec.expose` 并创建独立的 `InferenceRoute`：
 
 ```yaml
 apiVersion: inference.scclabs.dev/v1alpha1
@@ -90,6 +90,10 @@ spec:
     - deploymentRef:
         name: qwen3-32b-canary
       weight: 10
+  mirrors:
+    - deploymentRef:
+        name: qwen3-32b-shadow
+      percent: 5
   fallbackDeploymentRef:
     name: qwen3-32b-guaranteed-backup
 ```
@@ -103,4 +107,5 @@ spec:
 - 自定义引擎 + Preemptible + Gang 调度 + 编译缓存卷 + 硬件自愈 + TTL 关停：`inference_v1alpha1_inferencedeployment_custom.yaml`
 - 生产加固（RollingUpdate + PDB + NetworkPolicy + 缩零）：`inference_v1alpha1_inferencedeployment_hardened.yaml`
 - 多机分布式（LWS + Ray / SGLang）：`inference_v1alpha1_inferencedeployment_multinode.yaml`、`inference_v1alpha1_inferencedeployment_sglang_multinode.yaml`
-- Prefill/Decode 分离 + PD Router：`inference_v1alpha1_inferencedeployment_disaggregated.yaml`
+- Prefill/Decode 分离 + 异构多机 LWS + PD Router：`inference_v1alpha1_inferencedeployment_disaggregated.yaml`、`inference_v1alpha1_inferencedeployment_vemlp_hetero_pd.yaml`
+- 多池灰度 + 影子镜像 + 自动切流路由：`inference_v1alpha1_inferenceroute.yaml`、`inference_v1alpha1_inferenceroute_mirror_failover.yaml`

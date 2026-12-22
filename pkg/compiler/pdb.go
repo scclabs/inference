@@ -60,7 +60,7 @@ func ValidatePDBSpec(pdb *v1.InferPDBSpec) error {
 // RenderPodDisruptionBudgets compiles PodDisruptionBudgets for serving workloads when
 // spec.availability.pdb.enabled is true and the service is not Stopped.
 func RenderPodDisruptionBudgets(svc *v1.InferenceDeployment) []*policyv1.PodDisruptionBudget {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if svc == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
 	if svc.Spec.Availability == nil || svc.Spec.Availability.PDB == nil || !svc.Spec.Availability.PDB.Enabled {
@@ -77,6 +77,9 @@ func RenderPodDisruptionBudgets(svc *v1.InferenceDeployment) []*policyv1.PodDisr
 		}
 		if svc.Spec.Topology.DecodePool != nil {
 			out = append(out, buildPDB(svc, roleDecode, minAvail, maxUnavail))
+		}
+		if IsDisaggregatedRouterEnabled(svc) {
+			out = append(out, buildPDB(svc, rolePDRouter, minAvail, maxUnavail))
 		}
 		return out
 	}
@@ -137,9 +140,9 @@ func parseIntOrPercent(raw string) (intstr.IntOrString, error) {
 		}
 		return intstr.FromString(s), nil
 	}
-	n, err := strconv.Atoi(s)
+	n, err := strconv.ParseInt(s, 10, 32)
 	if err != nil || n < 0 {
-		return intstr.IntOrString{}, fmt.Errorf("invalid non-negative integer %q", raw)
+		return intstr.IntOrString{}, fmt.Errorf("invalid non-negative 32-bit integer %q", raw)
 	}
 	return intstr.FromInt32(int32(n)), nil
 }

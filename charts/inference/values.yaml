@@ -10,6 +10,14 @@ replicas: 1
 leaderElection: false
 extraArgs: []
 
+# Controller concurrency & Kubernetes API client rate-limiting.
+concurrency:
+  maxConcurrentReconciles: 8
+
+kubeAPI:
+  qps: 100
+  burst: 200
+
 # Upgrade strategy override. When empty, defaults to RollingUpdate (maxUnavailable: 0, maxSurge: 1)
 # whenever webhook.enabled=true or replicas>1 to prevent admission outages, and Recreate otherwise.
 strategy: {}
@@ -28,29 +36,12 @@ crds:
 webhook:
   enabled: false
   failurePolicy: Fail
+  timeoutSeconds: 10
 
-# Endpoint Picker (EPP) deployment mode: Dedicated (per-deployment), Shared (cluster-wide HA), or Disabled.
-# Setting Disabled or Shared removes cluster-wide roles/rolebindings/serviceaccounts write RBAC.
+# Endpoint Picker (EPP) deployment mode: Dedicated (per-deployment) or Disabled.
+# Setting Disabled removes cluster-wide roles/rolebindings/serviceaccounts write RBAC.
 epp:
   defaultMode: Dedicated
-  shared:
-    enabled: false
-    replicas: 2
-    image: registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0
-    serviceName: inference-shared-epp
-    metricsEndpointAuth: false
-    extraArgs: []
-    networkPolicy:
-      enabled: false
-      allowedIngressNamespaces: []
-      monitoringNamespace: ""
-    resources:
-      requests:
-        cpu: 100m
-        memory: 128Mi
-      limits:
-        cpu: 1000m
-        memory: 1Gi
 
 # Default Gateway API parentRef & model header settings for HTTPRoutes when omitted per CR.
 gateway:
@@ -69,17 +60,12 @@ sharding:
   enableShardLabelFilter: false
 
 # Optional namespace-scoped mode (empty watches cluster-wide). When non-empty,
-# creates per-namespace Roles instead of a cluster-wide ClusterRole for namespaced resources.
+# creates per-namespace Roles and RoleBindings instead of cluster-wide permissions
+# for all namespaced resources, keeping ClusterRole strictly minimal.
 watchNamespaces: []
 
-# Optional external platform integrations.
-# modelhub and workspace default to false so standalone Kubernetes clusters require zero
-# proprietary CRDs or RBAC; enable explicitly when integrated with those platforms.
+# Optional upstream ecosystem integrations.
 integrations:
-  modelhub:
-    enabled: false
-  workspace:
-    enabled: false
   keda:
     enabled: true
   lws:
@@ -91,6 +77,9 @@ integrations:
 
 # Optional runtime feature flags controlling both runtime watches and minimal RBAC.
 features:
+  # PreStop lifecycle handler mode: "sleep" (Kubernetes native SleepAction, recommended on K8s 1.30+)
+  # or "exec" (/bin/sh -c "sleep N", compatibility mode for K8s 1.28-1.29 or legacy Pod mutating webhooks).
+  preStopMode: "sleep"
   hardwareFaultHealing:
     enabled: true
     unhealthyNodeTaints:
@@ -114,15 +103,17 @@ defaultRDMAMode: "IB"
 defaultStorageInitializerImage: ""
 
 # Security policies enforced identically in BOTH admission webhooks and controllers.
+# Defaults are fail-closed for multi-tenant clusters.
 security:
+  allowedEngineImagePrefixes: []
   allowedFetcherImagePrefixes: []
   allowedEPPImagePrefixes: []
   allowedSidecarImagePrefixes: []
   allowedPrometheusHosts: []
   allowedCSIDrivers: []
   enforceCSIDriverAllowlist: false
-  allowCustomPrometheusAddress: true
-  allowCustomMetricQueries: true
+  allowCustomPrometheusAddress: false
+  allowCustomMetricQueries: false
   allowTenantHostNetwork: false
   requireSecretMountLabel: false
 
@@ -133,7 +124,7 @@ metrics:
   enabled: true
   port: 8080
   secureServing: false
-  perDeploymentMetrics: true
+  perDeploymentMetrics: false
 
 monitoring:
   serviceMonitor:
@@ -141,6 +132,10 @@ monitoring:
     interval: 30s
     scrapeTimeout: 10s
     additionalLabels: {}
+    tlsConfig:
+      caFile: ""
+      serverName: ""
+      insecureSkipVerify: false
 
 rbac:
   create: true

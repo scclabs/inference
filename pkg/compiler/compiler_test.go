@@ -19,7 +19,6 @@ package compiler
 import (
 	"slices"
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -57,7 +56,7 @@ func baseService() *v1.InferenceDeployment {
 				Mode:               v1.TopologyAuto,
 				TensorParallelSize: 2,
 				ResourcesPerWorker: v1.WorkerResources{
-					GPUs:     2,
+					GPUs:     new(int32(2)),
 					CPU:      "16",
 					Memory:   "64Gi",
 					ShmRatio: "0.5",
@@ -91,7 +90,7 @@ func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologySingleNode {
 		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
 	}
-	deps := RenderDeployments(svc, ModelMountSpec{
+	deps := testCompileDeployments(t, svc, ModelMountSpec{
 		PVCName:   "model-cache-pvc",
 		SubPath:   "sha256/abc",
 		MountPath: "/models",
@@ -112,9 +111,9 @@ func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	if primary.Labels[v1.LabelFlavor] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
 		t.Errorf("labels = %+v", primary.Labels)
 	}
-	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
-	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc, v1.EPPModeDedicated, nil) != "qwen3-32b-epp.infer-shared.svc:9002" {
-		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc, v1.EPPModeDedicated, nil))
+	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
+	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc, v1.EPPModeDedicated) != "qwen3-32b-epp.infer-shared.svc:9002" {
+		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc, v1.EPPModeDedicated))
 	}
 }
 
@@ -122,11 +121,11 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Topology.TensorParallelSize = 4
 	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = 4
+	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
 	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologyMultiNode {
 		t.Fatalf("EffectiveTopology = %q, want MultiNode", got)
 	}
-	lws := mustRenderLeaderWorkerSet(t, svc, ModelMountSpec{})
+	lws := testCompileLWS(t, svc, ModelMountSpec{})
 	if lws.GetKind() != "LeaderWorkerSet" {
 		t.Fatalf("kind = %q", lws.GetKind())
 	}
@@ -136,18 +135,18 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
 		Replicas: 4, TensorParallelSize: 2,
 		ResourcesPerWorker: v1.WorkerResources{
-			GPUs: 2, CPU: "16", Memory: "64Gi",
+			GPUs: new(int32(2)), CPU: "16", Memory: "64Gi",
 			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
 		},
 	}
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
 		Replicas: 2, TensorParallelSize: 4,
 		ResourcesPerWorker: v1.WorkerResources{
-			GPUs: 4, CPU: "32", Memory: "128Gi",
+			GPUs: new(int32(4)), CPU: "32", Memory: "128Gi",
 			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
 		},
 	}
-	disagg := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
+	disagg := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
 		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
 	}
@@ -160,39 +159,46 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	}
 	// Explicit HostNetwork mode enables host networking when requested.
 	svc.Spec.Topology.PrefillPool.ResourcesPerWorker.NetworkDevice.Mode = v1.RDMAModeHostNetwork
-	disaggHostNet := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
+	disaggHostNet := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if !disaggHostNet[0].Spec.Template.Spec.HostNetwork {
 		t.Error("expected HostNetwork enabled when NetworkDevice.Mode=HostNetwork is explicitly set")
 	}
 }
 
-func TestAutoscalingCronAndGateway(t *testing.T) {
+func TestAutoscalingOvernightCronAndGateway(t *testing.T) {
 	svc := baseService()
 	peakMin := int32(4)
 	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
 		Name: "peak-window", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &peakMin, DaysOfWeek: []int32{1, 3, 5},
 	}}
-	so := RenderScaledObject(
-		svc, svc.Name, svc.Name+"-keda", svc.Spec.Autoscaling, DefaultPrometheusAddress,
-		time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC),
-	)
-	if so == nil {
-		t.Fatalf("expected ScaledObject")
+	plan, err := Compile(svc, CompileInput{
+		DefaultEPPMode:           v1.EPPModeDisabled,
+		DefaultPrometheusAddress: DefaultPrometheusAddress,
+		IncludeWorkloads:         true,
+		EnableKEDA:               true,
+	})
+	if err != nil || len(plan.ScaledObjects) != 1 {
+		t.Fatalf("Compile ScaledObject err=%v count=%d", err, len(plan.ScaledObjects))
 	}
+	so := plan.ScaledObjects[0]
 	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
-	cronFound := false
+	var cronMeta []map[string]any
 	for _, raw := range triggers {
 		tr := raw.(map[string]any)
 		if tr["type"] == "cron" {
-			cronFound = true
-			meta := tr["metadata"].(map[string]any)
-			if meta["start"] != "0 22 * * 1,3,5" || meta["end"] != "0 6 * * 1,3,5" || meta["desiredReplicas"] != "4" {
-				t.Errorf("unexpected cron trigger metadata: %+v", meta)
-			}
+			cronMeta = append(cronMeta, tr["metadata"].(map[string]any))
 		}
 	}
-	if !cronFound {
-		t.Fatalf("expected native KEDA cron trigger in %+v", triggers)
+	// Overnight window (22 -> 06 on Mon/Wed/Fri) MUST split into two valid KEDA cron triggers:
+	// evening (22:00-23:59 on 1,3,5) and morning (00:00-06:00 on 2,4,6).
+	if len(cronMeta) != 2 {
+		t.Fatalf("expected 2 split cron triggers for overnight window, got %+v", cronMeta)
+	}
+	if cronMeta[0]["start"] != "0 22 * * 1,3,5" || cronMeta[0]["end"] != "59 23 * * 1,3,5" || cronMeta[0]["desiredReplicas"] != "4" {
+		t.Errorf("unexpected evening cron trigger metadata: %+v", cronMeta[0])
+	}
+	if cronMeta[1]["start"] != "0 0 * * 2,4,6" || cronMeta[1]["end"] != "0 6 * * 2,4,6" || cronMeta[1]["desiredReplicas"] != "4" {
+		t.Errorf("unexpected morning cron trigger metadata: %+v", cronMeta[1])
 	}
 
 	route := RenderHTTPRoute(&v1.InferenceRoute{
@@ -211,12 +217,9 @@ func TestAutoscalingCronAndGateway(t *testing.T) {
 	}
 }
 
-// The InferencePool CRD in the cluster serves only inference.networking.k8s.io/v1,
-// whose spec differs from v1alpha2 (selector.matchLabels, targetPorts[],
-// endpointPickerRef). Rendering v1alpha2 makes apply fail with no kind match.
 func TestRenderInferencePoolUsesServedV1Schema(t *testing.T) {
 	svc := baseService()
-	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
+	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
 
 	if got := pool.GetAPIVersion(); got != "inference.networking.k8s.io/v1" {
 		t.Fatalf("apiVersion = %q, want inference.networking.k8s.io/v1", got)

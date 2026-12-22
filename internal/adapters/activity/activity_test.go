@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,13 +53,15 @@ func TestAnnotationHeartbeatProbe(t *testing.T) {
 	}
 }
 
-func TestPrometheusActivityProbe(t *testing.T) {
-	var lastQuery string
+func TestPrometheusActivityProbeBatchSyncAndLockFreeRead(t *testing.T) {
+	var queries []string
+	var hits atomic.Int32
 	var resultVal string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastQuery = r.URL.Query().Get("query")
+		hits.Add(1)
+		queries = append(queries, r.URL.Query().Get("query"))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1700000000,"` + resultVal + `"]}]}}`))
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"ai","service":"qwen"},"value":[1700000000,"` + resultVal + `"]}]}}`))
 	}))
 	defer srv.Close()
 
@@ -69,7 +72,7 @@ func TestPrometheusActivityProbe(t *testing.T) {
 
 	// SSRF protection blocks loopback when SkipSSRFCheck is false.
 	strictProbe := &PrometheusActivityProbe{ServerAddress: srv.URL}
-	if _, err := strictProbe.LastActiveTime(context.Background(), svc); err == nil {
+	if err := strictProbe.SyncOnce(context.Background()); err == nil {
 		t.Fatal("expected SSRF check to block loopback Prometheus address")
 	}
 
@@ -80,17 +83,37 @@ func TestPrometheusActivityProbe(t *testing.T) {
 		SkipSSRFCheck: true,
 	}
 
+	// Zero traffic yields nil timestamp.
 	resultVal = "0"
+	if err := probe.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(0): %v", err)
+	}
+	if len(queries) == 0 || !strings.Contains(queries[0], "sum by (namespace, service)") {
+		t.Fatalf("expected batched PromQL aggregation query, got: %v", queries)
+	}
 	if ts, err := probe.LastActiveTime(context.Background(), svc); err != nil || ts != nil {
 		t.Fatalf("zero activity = (%v, %v), want (nil, nil)", ts, err)
 	}
-	if !strings.Contains(lastQuery, `service="qwen"`) || !strings.Contains(lastQuery, `namespace="ai"`) {
-		t.Fatalf("unexpected PromQL query: %q", lastQuery)
-	}
 
+	// Active traffic populates snapshot; repeated LastActiveTime calls trigger zero HTTP requests.
 	resultVal = "12.5"
+	if err := probe.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce(12.5): %v", err)
+	}
+	hitsBeforeRead := hits.Load()
 	ts, err := probe.LastActiveTime(context.Background(), svc)
 	if err != nil || ts == nil || !ts.Equal(now) {
-		t.Fatalf("active query = (%v, %v), want %v", ts, err, now)
+		t.Fatalf("active lookup = (%v, %v), want %v", ts, err, now)
+	}
+	if hits.Load() != hitsBeforeRead {
+		t.Fatalf("LastActiveTime must be lock-free in-memory lookup with zero HTTP calls")
+	}
+
+	// Newer annotation heartbeat overrides older snapshot timestamp.
+	newer := now.Add(2 * time.Minute)
+	svc.Annotations = map[string]string{v1.AnnotationLastActiveAt: newer.Format(time.RFC3339)}
+	ts, err = probe.LastActiveTime(context.Background(), svc)
+	if err != nil || ts == nil || !ts.Equal(newer) {
+		t.Fatalf("annotation override = (%v, %v), want %v", ts, err, newer)
 	}
 }

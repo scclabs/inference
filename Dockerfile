@@ -1,5 +1,5 @@
 # Build the manager binary
-ARG BASE_IMAGE=golang:1.27
+ARG BASE_IMAGE=golang:1.26
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
@@ -10,7 +10,7 @@ COPY go.sum go.sum
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager cmd/main.go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager ./cmd
 
 FROM gcr.io/distroless/static:nonroot
 WORKDIR /

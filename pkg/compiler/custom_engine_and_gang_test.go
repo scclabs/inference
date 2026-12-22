@@ -61,7 +61,7 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
 
-	dep := RenderDeployments(svc, ModelMountSpec{
+	dep := testCompileDeployments(t, svc, ModelMountSpec{
 		PVCName:   svc.Spec.ModelSource.PVC.ClaimName,
 		SubPath:   svc.Spec.ModelSource.PVC.SubPath,
 		MountPath: svc.Spec.ModelSource.MountPath,
@@ -84,7 +84,6 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 		t.Errorf("readinessProbe port = %+v, want 9090", c.ReadinessProbe)
 	}
 
-	// Verify checkpointSubPath joined cleanly onto model subPath.
 	foundModelMount := false
 	for _, vm := range c.VolumeMounts {
 		if vm.Name == DefaultModelVolumeName {
@@ -101,7 +100,6 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 		t.Fatalf("model volume mount missing")
 	}
 
-	// Verify standardized INFERENCE_* env vars injected while honoring user override.
 	envMap := map[string]string{}
 	for _, ev := range c.Env {
 		envMap[ev.Name] = ev.Value
@@ -113,17 +111,16 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 		t.Errorf("user override for INFERENCE_ROLE lost: got %q", envMap["INFERENCE_ROLE"])
 	}
 
-	// Verify servingPort flows to Service, InferencePool, and NetworkPolicy.
-	if s := RenderServingService(svc); s.Spec.Ports[0].Port != 9090 {
+	if s := testRenderServingService(svc); s.Spec.Ports[0].Port != 9090 {
 		t.Errorf("Service port = %d, want 9090", s.Spec.Ports[0].Port)
 	}
-	pool := RenderInferencePool(svc, v1.EPPModeDedicated, nil)
+	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
 	ports, _, _ := unstructured.NestedSlice(pool.Object, "spec", "targetPorts")
 	if ports[0].(map[string]any)["number"] != int64(9090) {
 		t.Errorf("InferencePool targetPort = %v, want 9090", ports)
 	}
 	svc.Spec.NetworkPolicy = &v1.InferNetworkPolicySpec{Enabled: true}
-	if np := RenderNetworkPolicy(svc); np.Spec.Ingress[0].Ports[0].Port.IntVal != 9090 {
+	if np := testRenderNetworkPolicy(svc); np.Spec.Ingress[0].Ports[0].Port.IntVal != 9090 {
 		t.Errorf("NetworkPolicy port = %v, want 9090", np.Spec.Ingress[0].Ports[0].Port)
 	}
 }
@@ -135,7 +132,7 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 		Provider: "auto",
 	}
 
-	pg := RenderPodGroup(svc, GangProviderVolcano)
+	pg := renderPodGroupFromPlans(svc, BuildRolePlans(svc), GangProviderVolcano, false)
 	if pg == nil || pg.GetAPIVersion() != "scheduling.volcano.sh/v1beta1" || pg.GetKind() != "PodGroup" {
 		t.Fatalf("unexpected Volcano PodGroup: %+v", pg)
 	}
@@ -148,10 +145,9 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 		t.Errorf("Volcano PodGroup queue = %q, want %q", queue, svc.Spec.QueueName)
 	}
 
-	// SingleNode deployment with Volcano gang scheduling stamps schedulerName and annotation.
 	sn := baseService()
 	sn.Spec.Scheduling.GangScheduling = &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano", MinMember: 2}
-	dep := RenderDeployments(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderVolcano})[0]
+	dep := testCompileDeployments(t, sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderVolcano})[0]
 	if dep.Spec.Template.Spec.SchedulerName != VolcanoSchedulerName {
 		t.Errorf("schedulerName = %q, want %q", dep.Spec.Template.Spec.SchedulerName, VolcanoSchedulerName)
 	}
@@ -159,13 +155,20 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 		t.Errorf("gang annotation = %q, want %q", dep.Spec.Template.Annotations[VolcanoGroupAnnotation], PodGroupName(sn.Name))
 	}
 
-	// scheduler-plugins variant.
+	// Custom schedulerName override is honored.
+	sn.Spec.Scheduling.GangScheduling.SchedulerName = "custom-volcano-sched"
+	depCustom := testCompileDeployments(t, sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderVolcano})[0]
+	if depCustom.Spec.Template.Spec.SchedulerName != "custom-volcano-sched" {
+		t.Errorf("schedulerName = %q, want custom-volcano-sched", depCustom.Spec.Template.Spec.SchedulerName)
+	}
+	sn.Spec.Scheduling.GangScheduling.SchedulerName = ""
+
 	sn.Spec.Scheduling.GangScheduling.Provider = "scheduler-plugins"
-	spPG := RenderPodGroup(sn, GangProviderSchedulerPlugins)
+	spPG := renderPodGroupFromPlans(sn, BuildRolePlans(sn), GangProviderSchedulerPlugins, false)
 	if spPG == nil || spPG.GetAPIVersion() != "scheduling.x-k8s.io/v1alpha1" {
 		t.Fatalf("unexpected scheduler-plugins PodGroup: %+v", spPG)
 	}
-	spDep := RenderDeployments(sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderSchedulerPlugins})[0]
+	spDep := testCompileDeployments(t, sn, ModelMountSpec{}, RenderOptions{GangProvider: GangProviderSchedulerPlugins})[0]
 	if spDep.Spec.Template.Labels[SchedulerPluginsGroupLabel] != PodGroupName(sn.Name) {
 		t.Errorf("scheduler-plugins label = %q, want %q", spDep.Spec.Template.Labels[SchedulerPluginsGroupLabel], PodGroupName(sn.Name))
 	}
@@ -179,7 +182,7 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1, TensorParallelSize: 4}
 	svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 2}
 
-	deps := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
+	deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) != 3 {
 		t.Fatalf("expected 3 deployments (prefill, decode, pd-router), got %d", len(deps))
 	}
@@ -197,7 +200,7 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 		t.Errorf("pd-router must carry LabelServing=true: %+v", router.Spec.Template.Labels)
 	}
 
-	pdSvcs := RenderDisaggregatedPoolServices(svc)
+	pdSvcs := renderDisaggregatedPoolServices(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
 	if len(pdSvcs) != 2 || pdSvcs[0].Name != PrefillServiceName(svc.Name) || pdSvcs[1].Name != DecodeServiceName(svc.Name) {
 		t.Fatalf("unexpected disaggregated pool services: %+v", pdSvcs)
 	}
@@ -206,7 +209,7 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 func TestLifecycleEvaluationTTLAndIdleStop(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	readySince := metav1.NewTime(now.Add(-50 * time.Minute))
-	ttl := int64(3600) // 60m
+	ttl := int64(3600)
 	svc := baseService()
 	svc.Spec.Lifecycle = &v1.InferLifecycleSpec{TTLSecondsAfterReady: &ttl}
 	svc.Status.ReadySince = &readySince
@@ -249,7 +252,7 @@ func TestInferenceRouteFailoverAndPriorityObjective(t *testing.T) {
 
 	svc := baseService()
 	svc.Spec.RoutingAndCache = v1.RoutingAndCacheSpec{Priority: new(int32(250))}
-	obj := RenderInferenceObjective(svc)
+	obj := renderInferenceObjective(svc, v1.EPPModeDedicated, false)
 	if obj == nil {
 		t.Fatal("expected InferenceObjective when Priority is set")
 	}

@@ -2,10 +2,11 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "inference.fullname" . }}-metrics
+  name: {{ include "inference.metricsServiceName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "inference.labels" . | nindent 4 }}
+    control-plane: controller-manager
 spec:
   ports:
     - name: metrics
@@ -35,7 +36,17 @@ spec:
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
-        insecureSkipVerify: true
+        {{- with .Values.monitoring.serviceMonitor.tlsConfig }}
+        {{- if .caFile }}
+        caFile: {{ .caFile }}
+        {{- end }}
+        {{- if .serverName }}
+        serverName: {{ .serverName }}
+        {{- end }}
+        insecureSkipVerify: {{ .insecureSkipVerify | default false }}
+        {{- else }}
+        insecureSkipVerify: false
+        {{- end }}
       {{- end }}
       interval: {{ .Values.monitoring.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}

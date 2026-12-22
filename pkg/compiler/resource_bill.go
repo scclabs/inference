@@ -18,6 +18,7 @@ package compiler
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,7 @@ type ServiceResourceBill struct {
 	EffectiveTopology     v1.TopologyMode               `json:"effectiveTopology"`
 	Roles                 []RoleResourceBill            `json:"roles"`
 	DesiredPods           int32                         `json:"desiredPods"`
+	DesiredTotalPods      int32                         `json:"desiredTotalPods"`
 	DesiredAccelerators   map[corev1.ResourceName]int64 `json:"desiredAccelerators,omitempty"`
 	MaxAccelerators       map[corev1.ResourceName]int64 `json:"maxAccelerators,omitempty"`
 	DesiredNetworkDevices map[corev1.ResourceName]int64 `json:"desiredNetworkDevices,omitempty"`
@@ -60,22 +62,25 @@ type ServiceResourceBill struct {
 }
 
 // CalculateResourceBill computes the deterministic Pod, accelerator, high-speed fabric,
-// CPU, and memory footprint of dep (expanding any referenced flavors in memory without
-// mutating dep). Upper-layer platforms call this pure function for preflight quota checks.
+// CPU, and memory footprint of dep (expanding any referenced flavors purely in memory
+// without mutating dep). Upper-layer platforms call this pure function for quota preflight.
 func CalculateResourceBill(
 	dep *v1.InferenceDeployment,
-	resolvedFlavors map[string]InstanceTypeShape,
+	resolvedFlavors map[string]FlavorSpec,
 ) (ServiceResourceBill, error) {
 	if dep == nil {
 		return ServiceResourceBill{}, fmt.Errorf("InferenceDeployment is required")
 	}
-	cloned := dep.DeepCopy()
-	if err := expandFlavorsFromMap(cloned, resolvedFlavors); err != nil {
+	if err := validateFlavorMapCoverage(dep, resolvedFlavors); err != nil {
 		return ServiceResourceBill{}, err
 	}
-	plans := BuildRolePlans(cloned)
+	plans := BuildRolePlansWithFlavors(dep, resolvedFlavors, false)
+	effTopo := EffectiveTopology(dep.Spec.Topology)
+	if len(plans) == 1 && plans[0].Role == roleServing {
+		effTopo = plans[0].EffectiveTopology
+	}
 	out := ServiceResourceBill{
-		EffectiveTopology:     EffectiveTopology(cloned.Spec.Topology),
+		EffectiveTopology:     effTopo,
 		Roles:                 make([]RoleResourceBill, 0, len(plans)),
 		DesiredAccelerators:   map[corev1.ResourceName]int64{},
 		MaxAccelerators:       map[corev1.ResourceName]int64{},
@@ -84,14 +89,17 @@ func CalculateResourceBill(
 	var totalMilliCPU int64
 	var totalMemBytes int64
 
+	var desiredTotalPods64 int64
+	var desiredEnginePods64 int64
 	for _, rp := range plans {
-		rb := buildRoleResourceBill(rp)
+		rb := buildRoleResourceBillForService(dep, rp)
 		out.Roles = append(out.Roles, rb)
 
 		desiredPods := int64(rp.DesiredReplicas) * int64(rp.PodsPerReplica)
 		maxPods := int64(rp.MaxReplicas) * int64(rp.PodsPerReplica)
+		desiredTotalPods64 += desiredPods
 		if rp.IsEngineWorker {
-			out.DesiredPods += int32(desiredPods)
+			desiredEnginePods64 += desiredPods
 		}
 		totalMilliCPU += rb.CPUPerPod.MilliValue() * desiredPods
 		totalMemBytes += rb.MemoryPerPod.Value() * desiredPods
@@ -108,10 +116,67 @@ func CalculateResourceBill(
 			out.DesiredNetworkDevices[rb.NetworkDeviceName] += int64(rb.NetworkDevicesPerPod) * desiredPods
 		}
 	}
+	out.DesiredTotalPods = clampInt32(desiredTotalPods64)
+	out.DesiredPods = clampInt32(desiredEnginePods64)
 
 	out.DesiredCPU = *resource.NewMilliQuantity(totalMilliCPU, resource.DecimalSI)
 	out.DesiredMemory = *resource.NewQuantity(totalMemBytes, resource.BinarySI)
 	return out, nil
+}
+
+func clampInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < 0 {
+		return 0
+	}
+	return int32(v)
+}
+
+func buildRoleResourceBillForService(svc *v1.InferenceDeployment, rp RolePlan) RoleResourceBill {
+	rb := buildRoleResourceBill(rp)
+	if svc == nil || !rp.IsEngineWorker {
+		return rb
+	}
+	// Account for auxiliary sidecar/initContainer CPU and Memory requests using
+	// Kubernetes effective Pod sizing: max(engine + sum(sidecars), max(initContainers)).
+	effectiveCPU := rb.CPUPerPod.MilliValue()
+	effectiveMem := rb.MemoryPerPod.Value()
+	for _, sc := range svc.Spec.Sidecars {
+		if !sidecarMatchesRole(sc.TargetRoles, rp.Role, "") {
+			continue
+		}
+		cCPU, cMem := containerComputeRequest(sc.Container.Resources)
+		effectiveCPU += cCPU
+		effectiveMem += cMem
+	}
+	for _, ic := range svc.Spec.InitContainers {
+		cCPU, cMem := containerComputeRequest(ic.Resources)
+		if cCPU > effectiveCPU {
+			effectiveCPU = cCPU
+		}
+		if cMem > effectiveMem {
+			effectiveMem = cMem
+		}
+	}
+	rb.CPUPerPod = *resource.NewMilliQuantity(effectiveCPU, resource.DecimalSI)
+	rb.MemoryPerPod = *resource.NewQuantity(effectiveMem, resource.BinarySI)
+	return rb
+}
+
+func containerComputeRequest(res corev1.ResourceRequirements) (milliCPU, memBytes int64) {
+	if q, ok := res.Requests[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+		milliCPU = q.MilliValue()
+	} else if q, ok := res.Limits[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+		milliCPU = q.MilliValue()
+	}
+	if q, ok := res.Requests[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+		memBytes = q.Value()
+	} else if q, ok := res.Limits[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+		memBytes = q.Value()
+	}
+	return milliCPU, memBytes
 }
 
 func buildRoleResourceBill(rp RolePlan) RoleResourceBill {
@@ -161,41 +226,28 @@ func buildRoleResourceBill(rp RolePlan) RoleResourceBill {
 	return rb
 }
 
-func expandFlavorsFromMap(dep *v1.InferenceDeployment, flavors map[string]InstanceTypeShape) error {
-	lookup := func(fieldPath string, ref *v1.TypedObjectRef) (*InstanceTypeShape, error) {
+func validateFlavorMapCoverage(dep *v1.InferenceDeployment, flavors map[string]FlavorSpec) error {
+	check := func(fieldPath string, ref *v1.TypedObjectRef) error {
 		if ref == nil || strings.TrimSpace(ref.Name) == "" {
-			return nil, nil
+			return nil
 		}
 		name := strings.TrimSpace(ref.Name)
-		shape, ok := flavors[name]
-		if !ok {
-			return nil, fmt.Errorf("%s references unknown flavor %q", fieldPath, name)
+		if _, ok := flavors[name]; !ok {
+			return fmt.Errorf("%s references unknown flavor %q", fieldPath, name)
 		}
-		return &shape, nil
+		return nil
 	}
-	topShape, err := lookup("spec.flavorRef", dep.Spec.FlavorRef)
-	if err != nil {
+	if err := check("spec.flavorRef", dep.Spec.FlavorRef); err != nil {
 		return err
 	}
-	if topShape != nil {
-		ApplyInstanceTypeShape(dep, *topShape)
-	}
 	if p := dep.Spec.Topology.PrefillPool; p != nil {
-		pShape, err := lookup("spec.topology.prefillPool.flavorRef", p.FlavorRef)
-		if err != nil {
+		if err := check("spec.topology.prefillPool.flavorRef", p.FlavorRef); err != nil {
 			return err
-		}
-		if pShape != nil {
-			ApplyShapeToWorkerResources(&p.ResourcesPerWorker, *pShape)
 		}
 	}
 	if d := dep.Spec.Topology.DecodePool; d != nil {
-		dShape, err := lookup("spec.topology.decodePool.flavorRef", d.FlavorRef)
-		if err != nil {
+		if err := check("spec.topology.decodePool.flavorRef", d.FlavorRef); err != nil {
 			return err
-		}
-		if dShape != nil {
-			ApplyShapeToWorkerResources(&d.ResourcesPerWorker, *dShape)
 		}
 	}
 	return nil

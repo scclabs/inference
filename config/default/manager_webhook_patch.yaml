@@ -11,8 +11,10 @@ spec:
       containers:
       - name: manager
         args:
-        - --leader-elect
+        - --leader-elect=true
         - --health-probe-bind-address=:8081
+        - --default-rdma-mode=IB
+        - --allow-tenant-host-network=false
         - --enable-webhooks=true
         ports:
         - containerPort: 9443

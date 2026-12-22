@@ -30,7 +30,8 @@ import (
 )
 
 // FlavorResolver reads built-in cluster-scoped ClusterInferenceFlavor resources in
-// read-only fashion, optionally delegating external apiGroup/kind references to Fallback.
+// read-only fashion from the informer cache, optionally delegating external
+// apiGroup/kind references to Fallback.
 type FlavorResolver struct {
 	Reader   client.Reader
 	Fallback spi.FlavorResolver
@@ -46,25 +47,26 @@ func IsBuiltinClusterFlavor(ref v1.TypedObjectRef) bool {
 }
 
 // ResolveFlavor implements spi.FlavorResolver.
-func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (compiler.InstanceTypeShape, string, error) {
+func (r *FlavorResolver) ResolveFlavor(ctx context.Context, ref v1.TypedObjectRef) (compiler.FlavorSpec, string, error) {
 	if !IsBuiltinClusterFlavor(ref) {
 		if r.Fallback != nil {
 			return r.Fallback.ResolveFlavor(ctx, ref)
 		}
-		return compiler.InstanceTypeShape{}, "", fmt.Errorf(
-			"no flavor adapter configured for %s/%s %q", ref.APIGroup, ref.Kind, ref.Name)
+		return compiler.FlavorSpec{}, "", fmt.Errorf(
+			"%s: no flavor resolver configured for %s/%s %q",
+			spi.ReasonUnsupportedFlavorKind, ref.APIGroup, ref.Kind, ref.Name)
 	}
 	if r.Reader == nil {
-		return compiler.InstanceTypeShape{}, "", fmt.Errorf("ClusterInferenceFlavor reader is not configured")
+		return compiler.FlavorSpec{}, "", fmt.Errorf("ClusterInferenceFlavor reader is not configured")
 	}
 	name := strings.TrimSpace(ref.Name)
 	var flavor v1.ClusterInferenceFlavor
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: name}, &flavor); err != nil {
-		return compiler.InstanceTypeShape{}, "", fmt.Errorf("read ClusterInferenceFlavor %s: %w", name, err)
+		return compiler.FlavorSpec{}, "", fmt.Errorf("read ClusterInferenceFlavor %s: %w", name, err)
 	}
-	shape, err := compiler.ShapeFromClusterInferenceFlavor(&flavor)
+	spec, err := compiler.FlavorFromClusterInferenceFlavor(&flavor)
 	if err != nil {
-		return compiler.InstanceTypeShape{}, "", err
+		return compiler.FlavorSpec{}, "", err
 	}
-	return shape, flavor.ResourceVersion, nil
+	return spec, flavor.ResourceVersion, nil
 }

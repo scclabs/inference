@@ -163,9 +163,8 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 	return isolatedCount, nodePreempting, faultSummary, nil
 }
 
-// inspectHostNodesFast checks host node health in O(1) via NodeHealthIndex.
-// Returns (needsPodHealing, spotPreempting) so steady-state reconciles skip
-// listing Pods entirely when all host nodes are healthy.
+// inspectHostNodesFast checks host node health in O(1) directly from the stripped
+// controller-runtime Node informer cache, skipping Pod listings when all hosts are healthy.
 func (r *InferenceDeploymentReconciler) inspectHostNodesFast(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
@@ -229,31 +228,23 @@ func isActiveWorkloadPod(pod *corev1.Pod) bool {
 func (r *InferenceDeploymentReconciler) lookupNodeCached(
 	ctx context.Context,
 	nodeName string,
-	cache map[string]*corev1.Node,
+	local map[string]*corev1.Node,
 ) (*corev1.Node, bool, error) {
-	if node, cached := cache[nodeName]; cached {
+	if node, cached := local[nodeName]; cached {
 		return node, node != nil, nil
 	}
-	// Fast path: O(1) memory lookup from NodeHealthIndex (zero APIServer I/O).
-	if r.NodeIndex != nil && r.NodeIndex.IsInitialized() {
-		if node, ok := r.NodeIndex.Get(nodeName); ok {
-			cache[nodeName] = node
-			return node, true, nil
-		}
-		cache[nodeName] = nil
-		return nil, false, nil
-	}
-	// Cache-backed client Get (uses Node informer when registered, falls back cleanly in fake/envtest).
+	// Cache-backed client Get reads directly from the stripped Node informer in O(1)
+	// with zero APIServer I/O and no duplicate NodeHealthIndex copy.
 	var n corev1.Node
 	err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &n)
 	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-		cache[nodeName] = nil
+		local[nodeName] = nil
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	cache[nodeName] = &n
+	local[nodeName] = &n
 	return &n, true, nil
 }
 
@@ -265,6 +256,7 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 	autoIsolate, autoEvict bool,
 ) (bool, error) {
 	log := logf.FromContext(ctx)
+	metricReason := metrics.NormalizeHardwareFaultReason(faultReason)
 	if autoIsolate && (pod.Labels[v1.LabelIsolate] != labelTrue || pod.Labels[v1.LabelServing] == v1.LabelServingValue) {
 		patched := pod.DeepCopy()
 		if patched.Labels == nil {
@@ -272,6 +264,7 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 		}
 		patched.Labels[v1.LabelIsolate] = labelTrue
 		delete(patched.Labels, v1.LabelServing)
+		delete(patched.Labels, v1.LabelPDRole)
 		if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("isolate faulty Pod %s: %w", pod.Name, err)
 		}
@@ -280,7 +273,7 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
-		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", faultReason).Inc()
+		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", metricReason).Inc()
 	}
 	isolated := pod.Labels[v1.LabelIsolate] == labelTrue
 	if autoEvict && pod.DeletionTimestamp.IsZero() {
@@ -291,7 +284,7 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodEvictedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Evicted Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
-		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "evict", faultReason).Inc()
+		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "evict", metricReason).Inc()
 	}
 	return isolated, nil
 }

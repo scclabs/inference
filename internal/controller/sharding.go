@@ -17,13 +17,17 @@ limitations under the License.
 package controller
 
 import (
-	"hash/fnv"
 	"strconv"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+const (
+	fnvOffset32 = uint32(2166136261)
+	fnvPrime32  = uint32(16777619)
 )
 
 // ResolveShardID determines the active shard index. When configuredShardID < 0
@@ -44,6 +48,26 @@ func ResolveShardID(configuredShardID int, podName string) int {
 	return ord
 }
 
+// ShardFor returns the deterministic shard index in [0, totalShards) for (namespace, name)
+// using zero-allocation inline FNV-1a 32-bit hashing. Returns 0 when totalShards <= 1.
+func ShardFor(namespace, name string, totalShards int) int {
+	if totalShards <= 1 {
+		return 0
+	}
+	h := fnvOffset32
+	for i := 0; i < len(namespace); i++ {
+		h ^= uint32(namespace[i])
+		h *= fnvPrime32
+	}
+	h ^= uint32('/')
+	h *= fnvPrime32
+	for i := 0; i < len(name); i++ {
+		h ^= uint32(name[i])
+		h *= fnvPrime32
+	}
+	return int(h % uint32(totalShards))
+}
+
 // OwnsShard returns true if (namespace, name) hashes to shardID under totalShards.
 // When totalShards <= 1, every object is owned by the single manager.
 func OwnsShard(namespace, name string, shardID, totalShards int) bool {
@@ -53,32 +77,17 @@ func OwnsShard(namespace, name string, shardID, totalShards int) bool {
 	if shardID < 0 || shardID >= totalShards {
 		return false
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(namespace))
-	_, _ = h.Write([]byte{'/'})
-	_, _ = h.Write([]byte(name))
-	return int(h.Sum32()%uint32(totalShards)) == shardID
+	return ShardFor(namespace, name, totalShards) == shardID
 }
 
 // shardPredicate filters reconciled objects to a deterministic horizontal shard
 // using their (namespace, name).
 func shardPredicate(shardID, totalShards int) predicate.Predicate {
-	return shardPredicateForKey(shardID, totalShards, func(obj client.Object) (string, string) {
-		return obj.GetNamespace(), obj.GetName()
-	})
-}
-
-// shardPredicateForKey filters reconciled objects using a custom sharding key.
-func shardPredicateForKey(
-	shardID, totalShards int,
-	keyFn func(client.Object) (namespace, name string),
-) predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		if obj == nil {
 			return false
 		}
-		ns, name := keyFn(obj)
-		return OwnsShard(ns, name, shardID, totalShards)
+		return OwnsShard(obj.GetNamespace(), obj.GetName(), shardID, totalShards)
 	})
 }
 

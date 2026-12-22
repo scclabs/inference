@@ -20,13 +20,13 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,17 +34,35 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/modelhub"
 	"github.com/scclabs/inference/pkg/compiler"
+	"github.com/scclabs/inference/pkg/spi"
 )
 
+func securityTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := newFeaturesScheme(t)
+	for _, gvk := range []schema.GroupVersionKind{
+		compiler.HTTPRouteGVK,
+		{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"},
+		{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"},
+	} {
+		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		s.AddKnownTypeWithName(
+			schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"},
+			&unstructured.UnstructuredList{},
+		)
+	}
+	return s
+}
+
 func TestCrossNamespaceInferenceRouteHijackBlockedAndOptInAllowed(t *testing.T) {
-	s := modelhubScheme(t)
+	s := securityTestScheme(t)
 	ctx := context.Background()
 
 	victimSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "victim-llm", Namespace: "tenant-victim"},
 		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	attackerRoute := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "hijack-route", Namespace: "tenant-evil"},
@@ -75,8 +93,8 @@ func TestCrossNamespaceInferenceRouteHijackBlockedAndOptInAllowed(t *testing.T) 
 		t.Fatalf("expected InferenceRouteDegraded when cross-namespace backend has no policy, got %q", got.Status.Phase)
 	}
 	cond := meta.FindStatusCondition(got.Status.Conditions, condReady)
-	if cond == nil || cond.Reason != crossNamespaceDeniedReason {
-		t.Fatalf("expected Ready=False/%s, got %+v", crossNamespaceDeniedReason, cond)
+	if cond == nil || cond.Reason != spi.ReasonCrossNamespaceDenied {
+		t.Fatalf("expected Ready=False/%s, got %+v", spi.ReasonCrossNamespaceDenied, cond)
 	}
 
 	// Explicit opt-in on target InferenceDeployment allows routing.
@@ -95,71 +113,69 @@ func TestCrossNamespaceInferenceRouteHijackBlockedAndOptInAllowed(t *testing.T) 
 	}
 }
 
-func TestCrossNamespaceModelSourceInfoLeakBlocked(t *testing.T) {
-	s := modelhubScheme(t)
-	ctx := context.Background()
+func TestReferenceGrantAuthorizesMatchingKindAndBlocksKindMismatchSEC08(t *testing.T) {
+	s := securityTestScheme(t)
+	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
 
-	secretArt := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": modelhub.APIGroup + "/" + modelhub.APIVersion,
-		"kind":       "ModelArtifact",
-		"metadata":   map[string]any{"name": "private-weights", "namespace": "tenant-victim"},
-		"spec":       map[string]any{"ociDigest": "sha256:topsecret"},
+	sharedTarget := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
+		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+	}
+
+	// A ReferenceGrant that only allows core Service must NOT authorize an InferencePool backend (SEC-08).
+	serviceOnlyGrant := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1beta1",
+		"kind":       "ReferenceGrant",
+		"metadata":   map[string]any{"name": "allow-svc-only", "namespace": "infer-shared"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{
+				"group":     gatewayAPIGroup,
+				"kind":      "HTTPRoute",
+				"namespace": "tenant-a",
+			}},
+			"to": []any{map[string]any{
+				"group": "",
+				"kind":  "Service",
+				"name":  "shared-llm",
+			}},
+		},
 	}}
-	secretArt.SetGroupVersionKind(inferServicGVK("ModelArtifact"))
+	serviceOnlyGrant.SetGroupVersionKind(grantGVK)
 
-	attackerSvc := &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "probe-svc", Namespace: "tenant-evil"},
-		Spec: v1.InferenceDeploymentSpec{
-			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{Namespace: "tenant-victim", Name: "private-weights"}},
-			Engine:      v1.InferEngineSpec{Image: testEngineImage},
+	route := &v1.InferenceRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-route", Namespace: "tenant-a"},
+		Spec: v1.InferenceRouteSpec{
+			ModelNames: []string{"Qwen/Qwen3"},
+			Backends: []v1.RouteBackend{{
+				DeploymentRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"},
+				BackendKind:   v1.RouteBackendInferencePool,
+				Weight:        100,
+			}},
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(secretArt, attackerSvc).Build()
-	r := &InferenceDeploymentReconciler{Client: c, APIReader: c, Scheme: s, Now: time.Now}
-
-	res, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
-	if err != nil {
-		t.Fatalf("resolveModelMount: %v", err)
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithStatusSubresource(&v1.InferenceRoute{}).
+		WithObjects(sharedTarget, serviceOnlyGrant, route).
+		Build()
+	r := &InferenceRouteReconciler{
+		Client:             c,
+		APIReader:          c,
+		Scheme:             s,
+		DefaultGatewayName: "test-gateway",
+		DefaultEPPMode:     v1.EPPModeDedicated,
 	}
-	if res.Ready || res.Reason != crossNamespaceDeniedReason {
-		t.Fatalf("expected Ready=false/%s, got Ready=%v Reason=%q", crossNamespaceDeniedReason, res.Ready, res.Reason)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
 	}
-	if res.Mount.ActiveDigest != "" {
-		t.Fatalf("cross-namespace digest leaked: %q", res.Mount.ActiveDigest)
-	}
-
-	// Missing artifact in another namespace must also fail with CrossNamespaceDenied, not reveal existence.
-	attackerSvc.Spec.ModelSource.ExternalRef.Name = "nonexistent-secret"
-	resMissing, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
-	if err != nil {
-		t.Fatalf("resolveModelMount missing: %v", err)
-	}
-	if resMissing.Reason != crossNamespaceDeniedReason {
-		t.Fatalf("expected %s for missing cross-ns artifact, got %q", crossNamespaceDeniedReason, resMissing.Reason)
+	var got v1.InferenceRoute
+	_ = c.Get(context.Background(), client.ObjectKeyFromObject(route), &got)
+	if got.Status.Phase != v1.InferenceRouteDegraded {
+		t.Fatalf("SEC-08: Service-only ReferenceGrant must NOT authorize InferencePool backend, got phase %q", got.Status.Phase)
 	}
 
-	// Explicit opt-in annotation allows reading the shared artifact.
-	secretArt.SetAnnotations(map[string]string{v1.AnnotationAllowCrossNamespace: "true"})
-	if err := c.Update(ctx, secretArt); err != nil {
-		t.Fatal(err)
-	}
-	attackerSvc.Spec.ModelSource.ExternalRef.Name = "private-weights"
-	resAllowed, err := r.effectiveModelResolver().ResolveModel(ctx, attackerSvc)
-	if err != nil {
-		t.Fatalf("resolveModelMount allowed: %v", err)
-	}
-	if !resAllowed.Ready || resAllowed.Mount.ActiveDigest != "sha256:topsecret" {
-		t.Fatalf("expected authorized cross-namespace externalRef to resolve, got %+v", resAllowed)
-	}
-}
-
-func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
-	s := modelhubScheme(t)
-	grantGVK := schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1beta1", Kind: "ReferenceGrant"}
-	s.AddKnownTypeWithName(grantGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1beta1", Kind: "ReferenceGrantList"}, &unstructured.UnstructuredList{})
-
+	// Adding an InferenceDeployment ReferenceGrant authorizes the InferenceRoute.
 	grant := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "gateway.networking.k8s.io/v1beta1",
 		"kind":       "ReferenceGrant",
@@ -178,32 +194,16 @@ func TestReferenceGrantAuthorizesCrossNamespaceAccess(t *testing.T) {
 		},
 	}}
 	grant.SetGroupVersionKind(grantGVK)
-
-	route := &v1.InferenceRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "allowed-route", Namespace: "tenant-a"},
-		Spec: v1.InferenceRouteSpec{
-			ModelNames: []string{"Qwen/Qwen3"},
-			Backends: []v1.RouteBackend{{
-				DeploymentRef: v1.ObjectRef{Namespace: "infer-shared", Name: "shared-llm"},
-				Weight:        100,
-			}},
-		},
-	}
-
-	c := fake.NewClientBuilder().WithScheme(s).
-		WithStatusSubresource(&v1.InferenceRoute{}).
-		WithObjects(grant, route).
-		Build()
-	r := &InferenceRouteReconciler{Client: c, APIReader: c, Scheme: s, DefaultGatewayName: "test-gateway"}
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	var got v1.InferenceRoute
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(route), &got); err != nil {
+	if err := c.Create(context.Background(), grant); err != nil {
 		t.Fatal(err)
 	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil {
+		t.Fatalf("reconcile with InferenceDeployment grant: %v", err)
+	}
+	_ = c.Get(context.Background(), client.ObjectKeyFromObject(route), &got)
 	if got.Status.Phase != v1.InferenceRouteReady {
-		t.Fatalf("expected InferenceRouteReady with ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
+		t.Fatalf("expected InferenceRouteReady with matching ReferenceGrant, got %q (%s)", got.Status.Phase, got.Status.Message)
 	}
 }
 
@@ -250,7 +250,6 @@ func TestCacheTransformStripsHeavyFields(t *testing.T) {
 	if opts.DefaultTransform == nil {
 		t.Fatal("expected DefaultTransform to be set")
 	}
-	_ = compiler.DefaultServingPort
 }
 
 func TestServiceDriftPredicateIgnoresUnchangedGeneration(t *testing.T) {
@@ -275,17 +274,9 @@ func TestServiceDriftPredicateIgnoresUnchangedGeneration(t *testing.T) {
 }
 
 func TestInferenceRouteWatchIndexAndSharedGateway(t *testing.T) {
-	s := modelhubScheme(t)
-	gwGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "Gateway"}
-	grantGVK := schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
-	s.AddKnownTypeWithName(gwGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1", Kind: "GatewayList"}, &unstructured.UnstructuredList{})
-	s.AddKnownTypeWithName(grantGVK, &unstructured.Unstructured{})
-	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrantList"}, &unstructured.UnstructuredList{})
-
+	s := securityTestScheme(t)
 	ctx := context.Background()
 
-	// 1. InferenceRoute index + watch mapping reconciles on target InferenceDeployment / ReferenceGrant change.
 	targetSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
 		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},

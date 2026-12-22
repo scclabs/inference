@@ -51,7 +51,7 @@ func renderedPodTemplates(t *testing.T, svc *v1.InferenceDeployment) []podTempla
 	t.Helper()
 	mount := ModelMountSpec{PVCName: "model-cache-pvc", MountPath: "/models"}
 	var out []podTemplate
-	for _, d := range RenderDeployments(svc, mount, RenderOptions{}) {
+	for _, d := range testCompileDeployments(t, svc, mount, RenderOptions{}) {
 		wantServing := d.Name == svc.Name || d.Name == PDRouterName(svc.Name) ||
 			(d.Name == svc.Name+"-decode" && !IsDisaggregatedRouterEnabled(svc))
 		out = append(out, podTemplate{
@@ -62,7 +62,7 @@ func renderedPodTemplates(t *testing.T, svc *v1.InferenceDeployment) []podTempla
 	}
 	out = append(out, podTemplate{
 		name:   "deployment/" + EPPName(svc.Name),
-		labels: RenderEPPDeployment(svc).Spec.Template.Labels,
+		labels: testRenderEPPDeployment(svc).Spec.Template.Labels,
 	})
 	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
 		for name, l := range lwsTemplateLabels(t, mustRenderLeaderWorkerSet(t, svc, mount)) {
@@ -133,7 +133,7 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 				svc.Spec.Topology.Mode = v1.TopologyMultiNode
 				svc.Spec.Topology.TensorParallelSize = 4
 				svc.Spec.Topology.PipelineParallelSize = 2
-				svc.Spec.Topology.ResourcesPerWorker.GPUs = 4
+				svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
 			},
 		},
 		{
@@ -142,11 +142,11 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
 					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 				}
 				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
 					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 				}
 			},
 		},
@@ -156,11 +156,11 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
 					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 				}
 				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
 					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 				}
 				svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 1}
 			},
@@ -172,8 +172,8 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 			svc := baseService()
 			c.mutate(svc)
 
-			serviceSel := RenderServingService(svc).Spec.Selector
-			poolSel, _, err := unstructured.NestedStringMap(RenderInferencePool(svc, v1.EPPModeDedicated, nil).Object, "spec", "selector", "matchLabels")
+			serviceSel := testRenderServingService(svc).Spec.Selector
+			poolSel, _, err := unstructured.NestedStringMap(testRenderInferencePool(svc, v1.EPPModeDedicated).Object, "spec", "selector", "matchLabels")
 			if err != nil {
 				t.Fatalf("InferencePool matchLabels: %v", err)
 			}

@@ -150,7 +150,7 @@ var _ = Describe("Pod watch filtering", func() {
 					Fail("CRD objects must not be filtered by label selector in default CacheOptions")
 				}
 			}
-			Expect(opts.ByObject).To(HaveLen(6), "Pod, Deployment, Service, PDB, NetworkPolicy, and stripped Node are configured")
+			Expect(opts.ByObject).To(HaveLen(9), "Pod, Deployment, Service, PDB, NetworkPolicy, ServiceAccount, Role, RoleBinding, and stripped Node are configured")
 		})
 	})
 })

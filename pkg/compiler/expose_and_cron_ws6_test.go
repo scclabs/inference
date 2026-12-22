@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -209,31 +208,25 @@ func TestCronSchedulesCompileDeterministicallyAcrossTimestamps(t *testing.T) {
 		},
 	}
 
-	timestamps := []time.Time{
-		time.Date(2026, 6, 1, 3, 0, 0, 0, time.UTC),
-		time.Date(2026, 6, 1, 12, 30, 0, 0, time.UTC),
-		time.Date(2026, 6, 6, 23, 59, 0, 0, time.UTC),
-	}
 	var firstBytes []byte
 	var firstHash string
-	for i, ts := range timestamps {
+	for i := range 3 {
 		plan, err := Compile(svc, CompileInput{
 			ModelMount:               ModelMountSpec{PVCName: "models"},
 			DefaultEPPMode:           v1.EPPModeDisabled,
 			DefaultPrometheusAddress: DefaultPrometheusAddress,
-			Now:                      ts,
 			IncludeWorkloads:         true,
 			EnableKEDA:               true,
 		})
 		if err != nil {
-			t.Fatalf("Compile(%v): %v", ts, err)
+			t.Fatalf("Compile(%d): %v", i, err)
 		}
 		if len(plan.ScaledObjects) != 1 {
 			t.Fatalf("expected 1 ScaledObject, got %d", len(plan.ScaledObjects))
 		}
 		so := plan.ScaledObjects[0]
 		raw, _ := json.Marshal(so.Object)
-		hash := StampSpecHash(so)
+		hash := so.GetAnnotations()[v1.AnnotationSpecHash]
 		if i == 0 {
 			firstBytes = raw
 			firstHash = hash
@@ -243,8 +236,8 @@ func TestCronSchedulesCompileDeterministicallyAcrossTimestamps(t *testing.T) {
 			}
 		} else {
 			if string(raw) != string(firstBytes) || hash != firstHash {
-				t.Fatalf("Compile at %v diverged from %v:\ngot:  %s\nwant: %s",
-					ts, timestamps[0], string(raw), string(firstBytes))
+				t.Fatalf("Compile iteration %d diverged:\ngot:  %s\nwant: %s",
+					i, string(raw), string(firstBytes))
 			}
 		}
 	}

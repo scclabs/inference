@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -33,12 +34,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/modelhub"
-	"github.com/scclabs/inference/internal/adapters/workspace"
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
-// TestQueuedRoleStatusesAndPreemptionAutoFailover verifies M2 white-box observability
+// TestQueuedRoleStatusesAndPreemptionAutoFailover verifies white-box observability
 // (Queued -> Starting -> Ready, per-role status.roles, standardized Ready Condition Reasons)
 // and zero-leak Preemptible -> Guaranteed autoFailover on DisruptionTarget preemption signals.
 func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
@@ -151,6 +150,7 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 		Recorder:           events.NewFakeRecorder(32),
 		DefaultEPPMode:     v1.EPPModeDisabled,
 		DefaultGatewayName: "ai-gw",
+		Fingerprints:       NewFingerprintCache(),
 	}
 
 	pReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: primary.Name}}
@@ -168,7 +168,6 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 	if got.Status.Flavor != "prefill=gpu-l20-2x,decode=gpu-h800-8x" {
 		t.Fatalf("Status.Flavor = %q, want prefill=gpu-l20-2x,decode=gpu-h800-8x", got.Status.Flavor)
 	}
-	// User spec must never be mutated by flavor expansion.
 	if got.Spec.Topology.PrefillPool.ResourcesPerWorker.Accelerator != nil {
 		t.Fatal("user spec was mutated by flavor expansion")
 	}
@@ -226,7 +225,6 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 		t.Fatalf("Ready condition = %+v, want True/DeploymentReady", readyCond)
 	}
 
-	// Route initially directs 100% traffic to primary (ActiveFailover=false).
 	if _, err := routeRec.Reconcile(ctx, rReq); err != nil {
 		t.Fatalf("reconcile route steady: %v", err)
 	}
@@ -236,7 +234,7 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 		t.Fatal("expected ActiveFailover=false when primary is Ready")
 	}
 
-	// 3. Inject Kueue/scheduler preemption DisruptionTarget=True on 1 Pod -> instant Preempting + 100% failover!
+	// 3. Inject scheduler preemption DisruptionTarget=True on 1 Pod -> instant Preempting + 100% failover!
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: unschedPod.Name}, unschedPod); err != nil {
 		t.Fatalf("get unschedPod before preemption: %v", err)
 	}
@@ -274,7 +272,7 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 	}
 }
 
-// TestInferenceRouteRequestMirrorAndCrossNamespaceContract verifies M3 shadow traffic
+// TestInferenceRouteRequestMirrorAndCrossNamespaceContract verifies shadow traffic
 // RequestMirror rendering, automatic omission of Stopped mirror targets, and fail-closed
 // cross-namespace authorization.
 func TestInferenceRouteRequestMirrorAndCrossNamespaceContract(t *testing.T) {
@@ -321,6 +319,7 @@ func TestInferenceRouteRequestMirrorAndCrossNamespaceContract(t *testing.T) {
 		Recorder:           events.NewFakeRecorder(16),
 		DefaultEPPMode:     v1.EPPModeDisabled,
 		DefaultGatewayName: "ai-gw",
+		Fingerprints:       NewFingerprintCache(),
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai", Name: route.Name}}
 
@@ -380,15 +379,32 @@ func TestInferenceRouteRequestMirrorAndCrossNamespaceContract(t *testing.T) {
 	}
 }
 
-// TestSCCLabsSiblingContracts verifies the 5 zero-code-dependency integration contracts
-// across workspace, modelhub, training (TrainTask), nodehealth, and metering.
-func TestSCCLabsSiblingContracts(t *testing.T) {
+type customSPIFlavorResolver struct {
+	flavors map[string]compiler.FlavorSpec
+}
+
+func (r *customSPIFlavorResolver) ResolveFlavor(_ context.Context, ref v1.TypedObjectRef) (compiler.FlavorSpec, string, error) {
+	f, ok := r.flavors[ref.Name]
+	if !ok {
+		return compiler.FlavorSpec{}, "", fmt.Errorf("flavor %q not found", ref.Name)
+	}
+	return f, "rv-10", nil
+}
+
+func (r *customSPIFlavorResolver) ExtraFlavorLabelKey(_ v1.TypedObjectRef) string {
+	return "platform.example.com/flavor"
+}
+
+// TestEcosystemSPIContracts verifies decoupled SPI integration contracts across custom
+// FlavorResolver, custom ModelSourceResolver, headless worker discovery + peer NetworkPolicy,
+// node hardware fault healing, and standard Kubernetes metering labels.
+func TestEcosystemSPIContracts(t *testing.T) {
 	ctx := context.Background()
-	s := workspaceIntegrationScheme(t)
+	s := newFeaturesScheme(t)
 	for _, gvk := range []schema.GroupVersionKind{
-		workspace.InstanceTypeGVK,
 		compiler.LeaderWorkerSetGVK,
 		compiler.VolcanoPodGroupGVK,
+		compiler.InferencePoolGVK,
 	} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(
@@ -397,73 +413,26 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		)
 	}
 
-	clusterModelGVK := schema.GroupVersionKind{Group: modelhub.APIGroup, Version: modelhub.APIVersion, Kind: modelhub.KindClusterModel}
-	poolGVK := schema.GroupVersionKind{Group: modelhub.APIGroup, Version: modelhub.APIVersion, Kind: modelhub.KindClusterModelPool}
-
-	// 1. workspace InstanceType + 2. modelhub ClusterModel + 3. training Headless/NetworkPolicy + 5. metering labels
-	wsFlavor := &unstructured.Unstructured{}
-	wsFlavor.SetGroupVersionKind(workspace.InstanceTypeGVK)
-	wsFlavor.SetName("h800-8x-rdma")
-	wsFlavor.SetResourceVersion("10")
-	wsFlavor.Object["spec"] = map[string]any{
-		"cpu":      int64(64),
-		"memory":   "512Gi",
-		"gpu":      int64(8),
-		"gpuModel": "NVIDIA-H800-80GB",
-		"rdma": map[string]any{
-			"mode":      "HostNetwork",
-			"resources": map[string]any{"rdma/hca": "1"},
-		},
-	}
-
-	nsObj := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "team-rl",
-			Labels: map[string]string{"modelhub.scclabs.dev/enabled": "true"},
-		},
-	}
-	poolObj := &unstructured.Unstructured{}
-	poolObj.SetGroupVersionKind(poolGVK)
-	poolObj.SetName("nvme-pool")
-	poolObj.Object["spec"] = map[string]any{
-		"purpose": "Public",
-		"namespaceSelector": map[string]any{
-			"matchLabels": map[string]any{"modelhub.scclabs.dev/enabled": "true"},
-		},
-	}
-
-	cm := &unstructured.Unstructured{}
-	cm.SetGroupVersionKind(clusterModelGVK)
-	cm.SetName("qwen3-rl-base")
-	cm.Object["spec"] = map[string]any{
-		"poolRef":        "nvme-pool",
-		"defaultVersion": "v1",
-		"versions": []any{map[string]any{
-			"version": "v1",
-			"state":   "Preparing",
-		}},
-	}
-
 	dep := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "rl-rollout",
 			Namespace: "team-rl",
 			UID:       "uid-rl",
 			Labels: map[string]string{
-				"workspace.scclabs.dev/name": "ws-rl",
+				"platform.example.com/workspace": "ws-rl",
 			},
 			Generation: 1,
 		},
 		Spec: v1.InferenceDeploymentSpec{
 			DesiredState: v1.DesiredStateRunning,
 			FlavorRef: &v1.TypedObjectRef{
-				APIGroup: "workspace.scclabs.dev",
-				Kind:     "InstanceType",
+				APIGroup: "flavor.example.com",
+				Kind:     "ClusterGPUFlavor",
 				Name:     "h800-8x-rdma",
 			},
 			ModelSource: v1.ModelSource{
 				ExternalRef: &v1.ExternalModelRef{
-					APIGroup: "modelhub.scclabs.dev",
+					APIGroup: "registry.example.com",
 					Kind:     "ClusterModel",
 					Name:     "qwen3-rl-base",
 				},
@@ -489,9 +458,30 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
-		WithObjects(wsFlavor, nsObj, poolObj, cm, dep).
+		WithObjects(dep).
 		WithStatusSubresource(dep).
 		Build()
+
+	modelResolver := &toggleModelResolver{ready: false, pvcName: "model-pool-nvme", digest: "sha256:deadbeef"}
+	flavorResolver := &customSPIFlavorResolver{
+		flavors: map[string]compiler.FlavorSpec{
+			"h800-8x-rdma": {
+				CPU:    "64",
+				Memory: "512Gi",
+				Accelerator: &v1.AcceleratorSpec{
+					ResourceName:      "nvidia.com/gpu",
+					Count:             8,
+					ProductLabelKey:   "nvidia.com/gpu.product",
+					ProductLabelValue: "NVIDIA-H800-80GB",
+				},
+				NetworkDevice: &v1.NetworkDeviceSpec{
+					ResourceName: "rdma/hca",
+					Count:        1,
+					Mode:         v1.RDMAModeHostNetwork,
+				},
+			},
+		},
+	}
 
 	rec := &InferenceDeploymentReconciler{
 		Client:                 cl,
@@ -499,14 +489,15 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		Scheme:                 s,
 		Recorder:               events.NewFakeRecorder(32),
 		DefaultEPPMode:         v1.EPPModeDedicated,
-		ModelResolver:          &modelhub.Resolver{Reader: cl},
-		PropagateLabelPrefixes: []string{"workspace.scclabs.dev/", "kueue.x-k8s.io/"},
+		ModelResolver:          modelResolver,
+		FlavorResolver:         flavorResolver,
+		PropagateLabelPrefixes: []string{"platform.example.com/", "kueue.x-k8s.io/"},
 		SecurityPolicy:         compiler.SecurityPolicy{DenyTenantHostNetwork: true},
 		Fingerprints:           NewFingerprintCache(),
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-rl", Name: dep.Name}}
 
-	// ModelHub Preparing -> WarmingCache (no workload created yet).
+	// 1. Model resolver reports Preparing -> WarmingCache (no workload created yet).
 	if _, err := rec.Reconcile(ctx, req); err != nil {
 		t.Fatalf("reconcile warming cache: %v", err)
 	}
@@ -516,36 +507,12 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		t.Fatalf("Phase = %q, want WarmingCache (msg=%s)", got.Status.Phase, got.Status.Message)
 	}
 
-	// Project Shadow PVC & mark ClusterModel Ready -> LWS, Headless Workers Service, and NetworkPolicy rendered!
-	shadowPVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: modelhub.ShadowPVCName("nvme-pool"), Namespace: "team-rl"},
-		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-	}
-	if err := cl.Create(ctx, shadowPVC); err != nil {
-		t.Fatalf("create shadowPVC: %v", err)
-	}
-
-	if err := cl.Get(ctx, types.NamespacedName{Name: cm.GetName()}, cm); err != nil {
-		t.Fatalf("get cm: %v", err)
-	}
-	cm.Object["spec"] = map[string]any{
-		"poolRef":        "nvme-pool",
-		"defaultVersion": "v1",
-		"versions": []any{map[string]any{
-			"version": "v1",
-			"state":   "Ready",
-			"digest":  "sha256:deadbeef",
-		}},
-	}
-	if err := cl.Update(ctx, cm); err != nil {
-		t.Fatalf("update cm: %v", err)
-	}
-
+	// 2. Model becomes Ready -> LWS, Headless Workers Service, and worker+EPP NetworkPolicies rendered!
+	modelResolver.ready = true
 	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("reconcile modelhub ready: %v", err)
+		t.Fatalf("reconcile model ready: %v", err)
 	}
 
-	// Verify LWS inherits Workspace InstanceType HostNetwork & GPU product label + metering labels.
 	lws := &unstructured.Unstructured{}
 	lws.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: "team-rl", Name: "rl-rollout-lws"}, lws); err != nil {
@@ -556,17 +523,16 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 	if leaderLabels[v1.LabelAppName] != "rl-rollout" ||
 		leaderLabels[v1.LabelAppComponent] != "serving" ||
 		leaderLabels[v1.LabelFlavor] != "h800-8x-rdma" ||
-		leaderLabels["workspace.scclabs.dev/name"] != "ws-rl" ||
-		leaderLabels[workspace.LabelInstanceType] != "h800-8x-rdma" {
-		t.Fatalf("metering & workspace labels incomplete: %v", leaderLabels)
+		leaderLabels["platform.example.com/workspace"] != "ws-rl" ||
+		leaderLabels["platform.example.com/flavor"] != "h800-8x-rdma" {
+		t.Fatalf("metering & SPI labels incomplete: %v", leaderLabels)
 	}
 	hostNet, _, _ := unstructured.NestedBool(lws.Object,
 		"spec", "leaderWorkerTemplate", "leaderTemplate", "spec", "hostNetwork")
 	if !hostNet {
-		t.Fatal("expected HostNetwork inherited from admin Workspace InstanceType")
+		t.Fatal("expected HostNetwork inherited from admin SPI FlavorResolver")
 	}
 
-	// Verify training (TrainTask) contract: <name>-workers Headless Service & peer NetworkPolicy.
 	var workersSvc corev1.Service
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: "team-rl", Name: "rl-rollout-workers"}, &workersSvc); err != nil {
 		t.Fatalf("get headless workers service: %v", err)
@@ -577,23 +543,30 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		t.Fatalf("unexpected headless workers selector: %+v", workersSvc.Spec)
 	}
 
+	// Verify peer NetworkPolicy allows extraPort 29500 to training peer while isolating EPP.
 	depWithNetPol := dep.DeepCopy()
 	depWithNetPol.Spec.NetworkPolicy = &v1.InferNetworkPolicySpec{
 		Enabled: true,
 		ExtraIngressRules: []v1.InferNetworkPeerRule{{
 			Namespace: "training-jobs",
 			PodSelector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{"training.scclabs.dev/task": "grpo-run-1"},
+				MatchLabels: map[string]string{"trainer.example.com/task": "grpo-run-1"},
 			},
 			AllowExtraPorts: true,
 		}},
 	}
-	netpol := compiler.RenderNetworkPolicy(depWithNetPol)
-	if netpol == nil {
-		t.Fatal("expected NetworkPolicy to be rendered")
+	netPlan, err := compiler.Compile(depWithNetPol, compiler.CompileInput{
+		Flavors:          flavorResolver.flavors,
+		IncludeWorkloads: true,
+		DefaultEPPMode:   v1.EPPModeDedicated,
+		EnableLWS:        true,
+		EnableGateway:    true,
+	})
+	if err != nil || len(netPlan.NetworkPolicies) != 2 {
+		t.Fatalf("expected 2 NetworkPolicies (worker + epp), err=%v count=%d", err, len(netPlan.NetworkPolicies))
 	}
 	foundTrainerPort := false
-	for _, ing := range netpol.Spec.Ingress {
+	for _, ing := range netPlan.NetworkPolicies[0].Spec.Ingress {
 		for _, p := range ing.Ports {
 			if p.Port != nil && p.Port.IntVal == 29500 {
 				foundTrainerPort = true
@@ -601,10 +574,10 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		}
 	}
 	if !foundTrainerPort {
-		t.Fatalf("expected extraPort 29500 granted to training.scclabs.dev/task peer: %+v", netpol.Spec.Ingress)
+		t.Fatalf("expected extraPort 29500 granted to training peer: %+v", netPlan.NetworkPolicies[0].Spec.Ingress)
 	}
 
-	// 4. Verify nodehealth contract: unhealthy GPUProblem Node Condition isolates & evicts Pod.
+	// 3. Hardware fault healing: unhealthy GPUProblem Node Condition isolates & evicts Pod.
 	faultNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-bad-node"},
 		Status: corev1.NodeStatus{
@@ -636,8 +609,7 @@ func TestSCCLabsSiblingContracts(t *testing.T) {
 		t.Fatalf("reconcile nodehealth fault: %v", err)
 	}
 	var afterPod corev1.Pod
-	err := cl.Get(ctx, types.NamespacedName{Namespace: "team-rl", Name: victimPod.Name}, &afterPod)
-	if err == nil && slices.Contains([]string{afterPod.Labels[v1.LabelServing]}, v1.LabelServingValue) {
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "team-rl", Name: victimPod.Name}, &afterPod); err == nil && slices.Contains([]string{afterPod.Labels[v1.LabelServing]}, v1.LabelServingValue) {
 		t.Fatalf("expected faulty node Pod to be isolated and evicted, still serving: %+v", afterPod.Labels)
 	}
 }

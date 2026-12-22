@@ -3,24 +3,24 @@
 ## 目录结构
 
 ```text
-cmd/main.go                    独立运行 Manager CLI 入口（薄封装 pkg/manager）
-api/v1alpha1/*_types.go        3 个 CRD Schema（InferenceDeployment、InferenceRoute、ClusterInferenceFlavor）与 common_types.go
-pkg/spi/                       公开可插拔 SPI 接口（ModelSourceResolver、FlavorResolver、ActivityProbe）
+cmd/main.go, config.go         独立运行 Manager CLI 入口（支持 --config YAML + 生产 JSON 日志，薄封装 pkg/manager）
+api/v1alpha1/*_types.go        3 个 CRD Schema（InferenceDeployment、InferenceRoute、ClusterInferenceFlavor，内置 CEL XValidation）与 common_types.go
+pkg/spi/                       公开可插拔 SPI 接口（ModelSourceResolver、FlavorResolver、FlavorWatchProvider、FlavorLabelProvider、ActivityProbe）
 pkg/manager/                   公开可嵌入 Manager 装配助手（RegisterControllers、CacheOptions、Options）
-pkg/compiler/                 无 I/O 纯函数编译器（Compile 管线、EngineProfile 注册表、拓扑、llm-d/EPP、Gang、探针、Gateway、KEDA 原生 Cron、安全策略）
-internal/adapters/             内置零依赖实现（builtin、activity）与可选外部适配器（modelhub、workspace）
-internal/controller/           2 个控制器调谐器、O(1) Pod/Node 内存索引、有界指纹缓存、水平分片与准入 Webhook
-internal/metrics/              低基数聚合 Prometheus 指标与可选单服务明细指标
-config/                        Kustomize CRD、RBAC、Webhook 与 samples/ 清单
-charts/inference/               Helm Chart（CRD 通过 hack/sync-helm-crd.sh 自动同步）
-test/samples/                  envtest 样例校验测试
+pkg/compiler/                  无 I/O 纯函数编译器（compile、validate、pod_builder、workload、lws_types、flavor、role_plan、resource_bill、engine_profile、llmd、gang、gateway、autoscaling、networkpolicy、pdb、probes、lifecycle、security）
+internal/adapters/             内置零外部依赖实现（builtin、activity 后台批量探针）
+internal/controller/           2 个控制器调谐器、64 分片 SIEVE 指纹缓存、64 分片 PodHealthIndex、O(1) ReferenceGrantIndex、统一 applier/status 与准入 Webhook
+internal/metrics/              默认低基数聚合 Prometheus 指标（inference_deployments_by_phase）与可选单实例明细指标
+config/                        Kustomize CRD、RBAC、Webhook（Validating + Mutating CA 注入）与 samples/ 清单
+charts/inference/              Helm Chart（CRD 通过 hack/sync-helm-crd.sh 自动同步，支持 watchNamespaces 最小权限 RBAC）
+test/samples/                  envtest 样例与 CEL Schema 校验测试
 ```
 
 ## 规则
 
-- 严禁手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`api/v1alpha1/zz_generated.*.go`、`charts/inference/templates/crd.yaml`。
+- 严禁手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`config/webhook/manifests.yaml`、`api/v1alpha1/zz_generated.*.go`、`charts/inference/templates/crd.yaml`。
 - 修改 `*_types.go` 或 RBAC/Webhook 注解后，运行 `make manifests generate`（会自动同步 Chart CRD）。
-- 核心包 `api/` 与 `pkg/` 严禁出现外部私有平台域名（由 `hack/check-consistency.sh` 守护）。
+- 全仓 Go 源码（`api/`、`cmd/`、`internal/`、`pkg/`）严禁出现外部私有平台域名（由 `hack/check-consistency.sh` 守护）。
 - 遵循 Kubernetes 日志规范：首字母大写、结尾不加句号、指明对象类型、键值对成对平衡。
 
 更多约束见 [`AGENTS.md`](../AGENTS.md)。
@@ -31,6 +31,7 @@ test/samples/                  envtest 样例校验测试
 make manifests generate fmt vet
 make check-consistency
 make lint
+govulncheck ./...
 make test-race                 # 含竞态检测的单元测试与 envtest
 make fuzz                      # 原生模糊测试冒烟校验
 make helm-lint helm-template

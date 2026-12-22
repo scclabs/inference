@@ -68,12 +68,11 @@ const (
 	KVCacheRoutingPreciseEvents KVCacheRoutingMode = "PreciseEvents"
 )
 
-// +kubebuilder:validation:Enum=Dedicated;Shared;Disabled
+// +kubebuilder:validation:Enum=Dedicated;Disabled
 type EPPMode string
 
 const (
 	EPPModeDedicated EPPMode = "Dedicated"
-	EPPModeShared    EPPMode = "Shared"
 	EPPModeDisabled  EPPMode = "Disabled"
 )
 
@@ -109,6 +108,9 @@ const (
 	ReasonOOMKilled             = "OOMKilled"
 	ReasonEngineCrash           = "EngineCrash"
 	ReasonHardwareFaultIsolated = "HardwareFaultIsolated"
+	ReasonEPPDisabled           = "EPPDisabled"
+	ReasonNoAvailableBackends   = "NoAvailableBackends"
+	ReasonBackendsMissing       = "BackendsMissing"
 )
 
 // InferProbeSpec configures one HTTP health probe for the engine container.
@@ -144,6 +146,7 @@ type InferProbesSpec struct {
 }
 
 // InferPDBSpec configures a PodDisruptionBudget for serving workloads.
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || !(has(self.minAvailable) && size(self.minAvailable) > 0 && has(self.maxUnavailable) && size(self.maxUnavailable) > 0)",message="minAvailable and maxUnavailable are mutually exclusive"
 type InferPDBSpec struct {
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
@@ -208,6 +211,8 @@ type InferLifecycleSpec struct {
 
 // InferNetworkPeerRule permits specific peer namespaces/Pods (such as a training cluster)
 // to reach servingPort, extraPorts, or explicit ports on engine worker Pods.
+// +kubebuilder:validation:XValidation:rule="(has(self.namespace) && size(self.namespace) > 0) || has(self.podSelector)",message="namespace or podSelector must be specified"
+// +kubebuilder:validation:XValidation:rule="(has(self.allowExtraPorts) && self.allowExtraPorts) || (has(self.ports) && size(self.ports) > 0)",message="allowExtraPorts must be true or ports must be non-empty"
 type InferNetworkPeerRule struct {
 	// Namespace matches the peer namespace via kubernetes.io/metadata.name.
 	// +optional
@@ -415,13 +420,10 @@ type RoutingAndCacheSpec struct {
 	// EPPImage optionally overrides the Endpoint Picker deployment image.
 	// +optional
 	EPPImage string `json:"eppImage,omitempty"`
-	// EPPMode selects Dedicated (per-deployment EPP Deployment), Shared (cluster shared EPP),
-	// or Disabled (no EPP/InferencePool). When omitted, inherits manager default.
+	// EPPMode selects Dedicated (per-deployment EPP Deployment) or Disabled (no EPP/InferencePool).
+	// When omitted, inherits manager default.
 	// +optional
 	EPPMode EPPMode `json:"eppMode,omitempty"`
-	// SharedEPPServiceRef optionally overrides the shared EPP Service when eppMode is Shared.
-	// +optional
-	SharedEPPServiceRef *ObjectRef `json:"sharedEPPServiceRef,omitempty"`
 }
 
 // InferCronSchedule defines a recurring UTC schedule compiled natively into a KEDA cron trigger.
@@ -487,13 +489,18 @@ type RolloutSpec struct {
 
 // InferPort declares an extra container/service port.
 type InferPort struct {
-	Name     string          `json:"name"`
-	Port     int32           `json:"port"`
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// +optional
 	Protocol corev1.Protocol `json:"protocol,omitempty"`
 }
 
 // InferVolume declares an extra volume mount into worker containers.
 // Exactly one volume source (claimName, emptyDir, configMapName, secretName, or csi) must be set.
+// +kubebuilder:validation:XValidation:rule="(has(self.claimName) && size(self.claimName) > 0 ? 1 : 0) + (has(self.emptyDir) ? 1 : 0) + (has(self.configMapName) && size(self.configMapName) > 0 ? 1 : 0) + (has(self.secretName) && size(self.secretName) > 0 ? 1 : 0) + (has(self.csi) ? 1 : 0) == 1",message="exactly one volume source (claimName, emptyDir, configMapName, secretName, or csi) must be specified"
 type InferVolume struct {
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
@@ -534,6 +541,10 @@ type InferGangSchedulingSpec struct {
 	// Queue specifies the Volcano queue name (defaults to spec.queueName, then "default").
 	// +optional
 	Queue string `json:"queue,omitempty"`
+	// SchedulerName optionally overrides the Pod schedulerName used for gang scheduling
+	// (defaults to "volcano" for volcano provider, empty/cluster-default for scheduler-plugins).
+	// +optional
+	SchedulerName string `json:"schedulerName,omitempty"`
 	// MinMember optionally overrides the minimum co-scheduled Pod count.
 	// Defaults to MultiNode groupSize or Disaggregated total pool replicas (minimum 2).
 	// +kubebuilder:validation:Minimum=1

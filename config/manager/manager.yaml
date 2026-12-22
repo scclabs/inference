@@ -48,8 +48,6 @@ spec:
           - --health-probe-bind-address=:8081
           - --default-rdma-mode=IB
           - --allow-tenant-host-network=false
-          - --enable-modelhub-adapter=false
-          - --enable-workspace-adapter=false
         env:
           - name: POD_NAME
             valueFrom:

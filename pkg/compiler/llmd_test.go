@@ -30,7 +30,7 @@ import (
 // Any drift here yields CrashLoopBackOff (see issues #43 and #49).
 func TestEPPArgsMatchDefaultImageFlags(t *testing.T) {
 	svc := baseService()
-	dep := RenderEPPDeployment(svc)
+	dep := testRenderEPPDeployment(svc)
 	if len(dep.Spec.Template.Spec.Containers) != 1 {
 		t.Fatalf("containers = %d, want 1", len(dep.Spec.Template.Spec.Containers))
 	}
@@ -60,9 +60,7 @@ func TestEPPArgsMatchDefaultImageFlags(t *testing.T) {
 // the InferenceDeployment namespace and that the RoleBinding targets the EPP ServiceAccount.
 func TestEPPRBACIsNamespacedReadOnly(t *testing.T) {
 	svc := baseService()
-	sa := RenderEPPServiceAccount(svc)
-	role := RenderEPPRole(svc)
-	rb := RenderEPPRoleBinding(svc)
+	sa, role, rb := testRenderEPPRBAC(svc)
 
 	if sa.Name != EPPName(svc.Name) || sa.Namespace != svc.Namespace {
 		t.Fatalf("ServiceAccount = %s/%s", sa.Namespace, sa.Name)

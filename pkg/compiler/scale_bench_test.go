@@ -47,7 +47,7 @@ func makeBenchMultiNodeServices(n int) []*v1.InferenceDeployment {
 		svc.Spec.Topology.TensorParallelSize = 8
 		svc.Spec.Topology.PipelineParallelSize = 2
 		svc.Spec.Topology.ResourcesPerWorker = v1.WorkerResources{
-			GPUs: 8, CPU: "64", Memory: "256Gi",
+			GPUs: new(int32(8)), CPU: "64", Memory: "256Gi",
 			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
 		}
 		svc.Spec.Engine.Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/models/.hf"}}
@@ -66,19 +66,22 @@ func BenchmarkRenderFullServiceStack_10000(b *testing.B) {
 
 func benchmarkRenderFullServiceStack(b *testing.B, n int) {
 	svcs := makeBenchServices(n)
-	mount := ModelMountSpec{PVCName: "model-cache-pvc", SubPath: "sha256/abc", MountPath: "/models"}
+	in := CompileInput{
+		ModelMount:       ModelMountSpec{PVCName: "model-cache-pvc", SubPath: "sha256/abc", MountPath: "/models"},
+		DefaultEPPMode:   v1.EPPModeDedicated,
+		PlanFingerprint:  "0123456789abcdef0123456789abcdef",
+		IncludeWorkloads: true,
+		EnableGateway:    true,
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		for _, svc := range svcs {
-			_ = RenderDeployments(svc, mount, RenderOptions{})
-			_ = RenderServingService(svc)
-			_ = RenderEPPServiceAccount(svc)
-			_ = RenderEPPRole(svc)
-			_ = RenderEPPRoleBinding(svc)
-			_ = RenderEPPDeployment(svc)
-			_ = RenderEPPService(svc)
-			_ = RenderInferencePool(svc, v1.EPPModeDedicated, nil)
+			plan, err := Compile(svc, in)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = plan
 		}
 	}
 }
@@ -98,11 +101,14 @@ func benchmarkRenderLeaderWorkerSet(b *testing.B, n int) {
 	b.ResetTimer()
 	for b.Loop() {
 		for _, svc := range svcs {
-			lws, err := RenderLeaderWorkerSet(svc, mount, RenderOptions{})
+			plans := BuildRolePlans(svc)
+			_, lwsList, err := renderWorkloadsFromPlans(svc, plans, mount, RevisionHash(svc), RenderOptions{}, true, false, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
-			_ = lws
+			if _, err := lwsList[0].MarshalApplyJSON(); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }

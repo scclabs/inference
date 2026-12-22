@@ -59,7 +59,7 @@ func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	svc.Spec.Autoscaling.MinReplicas = &minRep
 	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1}
 
-	for _, d := range RenderDeployments(svc, ModelMountSpec{}, RenderOptions{}) {
+	for _, d := range testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{}) {
 		c := d.Spec.Template.Spec.Containers[0]
 		assertEngineHTTPProbes(t, d.Name, c.ReadinessProbe, c.StartupProbe)
 	}
@@ -68,13 +68,13 @@ func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
 	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
 		Replicas: 1, TensorParallelSize: 2,
-		ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+		ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 	}
 	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
 		Replicas: 1, TensorParallelSize: 2,
-		ResourcesPerWorker: v1.WorkerResources{GPUs: 2, CPU: "16", Memory: "64Gi"},
+		ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
 	}
-	deps := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})
+	deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) != 2 {
 		t.Fatalf("disaggregated deployments = %d, want 2", len(deps))
 	}
@@ -88,14 +88,14 @@ func TestEngineProbesByEngineType(t *testing.T) {
 	for _, engine := range []v1.EngineType{v1.EngineVLLM, v1.EngineSGLang, ""} {
 		svc := baseService()
 		svc.Spec.Engine.Type = engine
-		c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
+		c := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 		assertEngineHTTPProbes(t, "engine="+string(engine), c.ReadinessProbe, c.StartupProbe)
 	}
 
 	// Triton serves /v2/health/ready and /v2/health/live on the serving port.
 	svc := baseService()
 	svc.Spec.Engine.Type = v1.EngineTriton
-	c := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
+	c := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0]
 	if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil || c.ReadinessProbe.HTTPGet.Path != "/v2/health/ready" {
 		t.Errorf("triton readinessProbe = %+v, want /v2/health/ready", c.ReadinessProbe)
 	}
@@ -111,7 +111,7 @@ func TestLeaderWorkerSetProbesOnLeaderOnly(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Topology.TensorParallelSize = 4
 	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = 4
+	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
 	lws := mustRenderLeaderWorkerSet(t, svc, ModelMountSpec{})
 
 	leader := lwsContainers(t, lws, "leaderTemplate")

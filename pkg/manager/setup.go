@@ -62,7 +62,6 @@ type Options struct {
 	MaxConcurrentReconciles        int
 	DefaultPrometheusAddress       string
 	DefaultEPPMode                 v1.EPPMode
-	SharedEPPServiceRef            *v1.ObjectRef
 	DefaultGatewayName             string
 	DefaultGatewayNamespace        string
 	DefaultGatewaySectionName      string
@@ -71,8 +70,6 @@ type Options struct {
 	TotalShards                    int
 	EnableShardLabelFilter         bool
 	EnableWebhooks                 bool
-	EnableModelHubAdapter          bool
-	EnableWorkspaceAdapter         bool
 	EnableGangIntegration          bool
 	EnableLWSIntegration           bool
 	EnableGatewayIntegration       bool
@@ -88,6 +85,7 @@ type Options struct {
 	SpotTolerationKey              string
 	DefaultRDMAMode                string
 	DefaultStorageInitializerImage string
+	UseExecPreStop                 bool
 	UnhealthyNodeTaints            []string
 
 	// Optional SPI and engine profile overrides injected by downstream Go operators.
@@ -100,16 +98,34 @@ type Options struct {
 // RegisterControllers attaches all inference controllers (and optional admission webhooks)
 // to mgr using opts.
 func RegisterControllers(mgr ctrl.Manager, opts Options) error {
+	switch opts.DefaultEPPMode {
+	case "", v1.EPPModeDedicated, v1.EPPModeDisabled:
+	default:
+		return fmt.Errorf("invalid DefaultEPPMode %q: must be Dedicated or Disabled", opts.DefaultEPPMode)
+	}
+	switch opts.DefaultRDMAMode {
+	case "", v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
+	default:
+		return fmt.Errorf("invalid DefaultRDMAMode %q: must be IB, Multus, or HostNetwork", opts.DefaultRDMAMode)
+	}
+	if opts.TotalShards > 1 && (opts.ShardID < 0 || opts.ShardID >= opts.TotalShards) {
+		return fmt.Errorf("invalid ShardID %d for TotalShards %d", opts.ShardID, opts.TotalShards)
+	}
 	recorder := mgr.GetEventRecorder("inference")
 
 	activityProbe := opts.ActivityProbe
 	if activityProbe == nil && opts.EnablePrometheusActivityProbe {
-		activityProbe = &activity.PrometheusActivityProbe{
-			ServerAddress: opts.DefaultPrometheusAddress,
-			QueryTemplate: opts.ActivityProbePromQL,
-			Window:        opts.ActivityProbeWindow,
-			Now:           opts.Now,
+		probe := &activity.PrometheusActivityProbe{
+			ServerAddress:  opts.DefaultPrometheusAddress,
+			QueryTemplate:  opts.ActivityProbePromQL,
+			Window:         opts.ActivityProbeWindow,
+			EngineProfiles: opts.EngineProfiles,
+			Now:            opts.Now,
 		}
+		if err := mgr.Add(probe); err != nil {
+			return fmt.Errorf("register prometheus activity probe: %w", err)
+		}
+		activityProbe = probe
 	}
 
 	if err := (&controller.InferenceDeploymentReconciler{
@@ -121,18 +137,14 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles:        opts.MaxConcurrentReconciles,
 		DefaultPrometheusAddress:       opts.DefaultPrometheusAddress,
 		DefaultEPPMode:                 opts.DefaultEPPMode,
-		SharedEPPServiceRef:            opts.SharedEPPServiceRef,
 		DefaultGatewayName:             opts.DefaultGatewayName,
 		DefaultGatewayNamespace:        opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:      opts.DefaultGatewaySectionName,
 		DefaultModelHeader:             opts.DefaultModelHeader,
 		Fingerprints:                   controller.NewFingerprintCache(),
 		PodIndex:                       controller.NewPodHealthIndex(),
-		NodeIndex:                      controller.NewNodeHealthIndex(),
 		ShardID:                        opts.ShardID,
 		TotalShards:                    opts.TotalShards,
-		DisableModelHubAdapter:         !opts.EnableModelHubAdapter,
-		DisableWorkspaceAdapter:        !opts.EnableWorkspaceAdapter,
 		DisableGangIntegration:         !opts.EnableGangIntegration,
 		DisableLWSIntegration:          !opts.EnableLWSIntegration,
 		DisableGatewayIntegration:      !opts.EnableGatewayIntegration,
@@ -149,6 +161,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		SpotTolerationKey:              opts.SpotTolerationKey,
 		DefaultRDMAMode:                opts.DefaultRDMAMode,
 		DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
+		UseExecPreStop:                 opts.UseExecPreStop,
 		UnhealthyNodeTaints:            opts.UnhealthyNodeTaints,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferencedeployment controller: %w", err)
@@ -162,32 +175,46 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles:   opts.MaxConcurrentReconciles,
 		ShardID:                   opts.ShardID,
 		TotalShards:               opts.TotalShards,
+		EnableShardLabelFilter:    opts.EnableShardLabelFilter,
 		DisableGatewayIntegration: !opts.EnableGatewayIntegration,
 		DefaultEPPMode:            opts.DefaultEPPMode,
 		DefaultGatewayName:        opts.DefaultGatewayName,
 		DefaultGatewayNamespace:   opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName: opts.DefaultGatewaySectionName,
 		DefaultModelHeader:        opts.DefaultModelHeader,
+		Fingerprints:              controller.NewFingerprintCache(),
+		RefGrantIndex:             controller.NewReferenceGrantIndex(),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferenceroute controller: %w", err)
 	}
 
 	if opts.EnableWebhooks {
+		requireShardLabel := opts.EnableShardLabelFilter && opts.TotalShards > 1
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
 			WithDefaulter(&controller.InferenceDeploymentDefaulter{
 				TotalShards:     opts.TotalShards,
 				StampShardLabel: opts.EnableShardLabelFilter,
 			}).
 			WithValidator(&controller.InferenceDeploymentValidator{
-				Reader:         mgr.GetAPIReader(),
-				SecurityPolicy: opts.SecurityPolicy,
-				EngineProfiles: opts.EngineProfiles,
+				Reader:                         mgr.GetAPIReader(),
+				SecurityPolicy:                 opts.SecurityPolicy,
+				EngineProfiles:                 opts.EngineProfiles,
+				DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
+				TotalShards:                    opts.TotalShards,
+				RequireShardLabel:              requireShardLabel,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
-			WithValidator(&controller.InferenceRouteValidator{}).
+			WithDefaulter(&controller.InferenceRouteDefaulter{
+				TotalShards:     opts.TotalShards,
+				StampShardLabel: opts.EnableShardLabelFilter,
+			}).
+			WithValidator(&controller.InferenceRouteValidator{
+				TotalShards:       opts.TotalShards,
+				RequireShardLabel: requireShardLabel,
+			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferenceroute webhook: %w", err)
 		}

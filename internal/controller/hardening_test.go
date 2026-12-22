@@ -93,8 +93,6 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 		Client:                    cl,
 		Scheme:                    s,
 		Fingerprints:              NewFingerprintCache(),
-		DisableModelHubAdapter:    true,
-		DisableWorkspaceAdapter:   true,
 		DisableGatewayIntegration: true,
 		Now:                       func() time.Time { return time.Unix(1700000000, 0) },
 	}
@@ -154,8 +152,6 @@ func TestPDRouterGatesReady(t *testing.T) {
 		r := &InferenceDeploymentReconciler{
 			Client:                    cl,
 			Scheme:                    s,
-			DisableModelHubAdapter:    true,
-			DisableWorkspaceAdapter:   true,
 			DisableGatewayIntegration: true,
 		}
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{
@@ -216,7 +212,7 @@ func TestInferenceRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing
 	}
 }
 
-func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
+func TestPodIndexConcurrentO1AndShardOrdinal(t *testing.T) {
 	if got := ResolveShardID(-1, "inference-3"); got != 3 {
 		t.Fatalf("ResolveShardID(-1, inference-3) = %d, want 3", got)
 	}
@@ -226,8 +222,6 @@ func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
 
 	podIdx := NewPodHealthIndex()
 	podIdx.MarkInitialized()
-	nodeIdx := NewNodeHealthIndex()
-	nodeIdx.MarkInitialized()
 
 	var wg sync.WaitGroup
 	for g := range 8 {
@@ -250,10 +244,8 @@ func TestPodAndNodeIndexesConcurrentO1AndShardOrdinal(t *testing.T) {
 					Status: corev1.PodStatus{Phase: corev1.PodRunning},
 				}
 				podIdx.Upsert(pod)
-				nodeIdx.Upsert(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
 				_, _ = podIdx.Summary("ns-a", svcName)
 				_ = podIdx.ServicesOnNode(nodeName)
-				_, _ = nodeIdx.Get(nodeName)
 			}
 		}(g)
 	}

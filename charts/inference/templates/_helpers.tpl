@@ -39,6 +39,22 @@ control-plane: controller-manager
 {{- end }}
 {{- end }}
 
+{{- define "inference.webhookServiceName" -}}
+{{- printf "%s-webhook-service" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.metricsServiceName" -}}
+{{- printf "%s-metrics" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.headlessServiceName" -}}
+{{- printf "%s-headless" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "inference.dedicatedEPPEnabled" -}}
+{{- if and (eq .Values.epp.defaultMode "Dedicated") (eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true") }}true{{- else }}false{{- end }}
+{{- end }}
+
 {{/* Safely read .Values.integrations.<name>.enabled with an explicit default ("true" or "false"). */}}
 {{- define "inference.integrationEnabled" -}}
 {{- $integrations := .root.Values.integrations | default dict -}}
@@ -48,4 +64,81 @@ control-plane: controller-manager
 {{- else -}}
 {{- default "false" .default -}}
 {{- end -}}
+{{- end }}
+
+{{/* Namespaced RBAC rules shared between cluster-wide ClusterRole and per-namespace Role when watchNamespaces is set. */}}
+{{- define "inference.namespacedRBACRules" -}}
+- apiGroups: ["inference.scclabs.dev"]
+  resources:
+    - inferencedeployments
+    - inferenceroutes
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["inference.scclabs.dev"]
+  resources:
+    - inferencedeployments/status
+    - inferenceroutes/status
+  verbs: ["get", "patch", "update"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: [""]
+  resources: ["services"{{ if eq (include "inference.dedicatedEPPEnabled" .) "true" }}, "serviceaccounts"{{ end }}]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{- if eq (include "inference.dedicatedEPPEnabled" .) "true" }}
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{- end }}
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"{{ if .Values.features.hardwareFaultHealing.enabled }}, "patch", "delete"{{ end }}]
+{{- if .Values.security.requireSecretMountLabel }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+{{- end }}
+{{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "gang" "default" "true")) "true" }}
+- apiGroups: ["scheduling.volcano.sh", "scheduling.x-k8s.io"]
+  resources: ["podgroups"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{- end }}
+{{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "lws" "default" "true")) "true" }}
+- apiGroups: ["leaderworkerset.x-k8s.io"]
+  resources: ["leaderworkersets"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{- end }}
+{{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true" }}
+- apiGroups: ["inference.networking.k8s.io"]
+  resources: ["inferencepools"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["inference.networking.x-k8s.io"]
+  resources: ["inferenceobjectives", "inferencemodelrewrites"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["gateway.networking.k8s.io"]
+  resources: ["httproutes"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["gateway.networking.k8s.io"]
+  resources: ["gateways", "referencegrants"]
+  verbs: ["get", "list", "watch"]
+{{- end }}
+{{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "keda" "default" "true")) "true" }}
+- apiGroups: ["keda.sh"]
+  resources: ["scaledobjects"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["http.keda.sh"]
+  resources: ["httpscaledobjects"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+{{- end }}
 {{- end }}

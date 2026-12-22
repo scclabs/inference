@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"testing"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,8 +57,15 @@ func TestUnownedPDRouterCleanupSkipsForeignDeployment(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, foreignRouter).Build()
 	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s}
 
-	if _, err := r.reconcileCompiledPlan(context.Background(), svc, v1.TopologySingleNode, compiler.ModelMountSpec{}, nil, true, time.Now()); err != nil {
-		t.Fatalf("reconcileCompiledPlan: %v", err)
+	plan, err := compiler.Compile(svc, compiler.CompileInput{
+		IncludeWorkloads: true,
+		DefaultEPPMode:   v1.EPPModeDisabled,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if _, err := r.applyCompiledPlan(context.Background(), svc, plan, true, false); err != nil {
+		t.Fatalf("applyCompiledPlan: %v", err)
 	}
 	var stillThere appsv1.Deployment
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: compiler.PDRouterName("llm")}, &stillThere); err != nil {

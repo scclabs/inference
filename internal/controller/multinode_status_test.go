@@ -48,7 +48,7 @@ var _ = Describe("MultiNode replica status", func() {
 					Replicas:             2,
 					TensorParallelSize:   4,
 					PipelineParallelSize: 2,
-					ResourcesPerWorker:   v1.WorkerResources{GPUs: 8},
+					ResourcesPerWorker:   v1.WorkerResources{GPUs: new(int32(8))},
 				},
 			},
 		}

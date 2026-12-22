@@ -32,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/workspace"
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
@@ -49,7 +48,7 @@ var _ = Describe("Inference controllers", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "llama-chat",
 				Namespace: "default",
-				Labels:    map[string]string{workspace.LabelWorkspaceName: "ws-alpha"},
+				Labels:    map[string]string{"kueue.x-k8s.io/queue-name": "alpha"},
 			},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{
@@ -60,7 +59,7 @@ var _ = Describe("Inference controllers", func() {
 					Mode:     v1.TopologySingleNode,
 					Replicas: 2,
 					ResourcesPerWorker: v1.WorkerResources{
-						GPUs: 1,
+						GPUs: new(int32(1)),
 					},
 				},
 				Autoscaling: &v1.AutoscalingSpec{
@@ -141,6 +140,16 @@ var _ = Describe("Inference controllers", func() {
 		}
 		Expect(k8sClient.Create(ctx, servingSvc)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, servingSvc) })
+
+		// Mark the Deployment ready so the InferenceDeployment transitions to Ready.
+		Eventually(func(g Gomega) {
+			var dep appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: servingSvc.Name, Namespace: servingSvc.Namespace}, &dep)).To(Succeed())
+			dep.Status.Replicas = 1
+			dep.Status.ReadyReplicas = 1
+			dep.Status.UpdatedReplicas = 1
+			g.Expect(k8sClient.Status().Update(ctx, &dep)).To(Succeed())
+		}, testTimeout, testInterval).Should(Succeed())
 
 		mroute := &v1.InferenceRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "qwen-public", Namespace: "default"},

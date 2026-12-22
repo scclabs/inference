@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package builtin provides standalone, zero-external-CRD resolvers for OCI/PVC/StorageURI
-// models and ClusterInferenceFlavor resources.
+// models and built-in ClusterInferenceFlavor resources.
 package builtin
 
 import (
@@ -79,7 +79,7 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceDepl
 		return spi.ModelMountResult{
 			Mount:   mount,
 			Ready:   true,
-			Message: "External model adapter disabled; proceeding with direct PVC configuration",
+			Message: "External model resolver not configured; proceeding with direct PVC configuration",
 		}, nil
 	}
 	return spi.ModelMountResult{
@@ -87,22 +87,22 @@ func (ModelSourceResolver) ResolveModel(_ context.Context, svc *v1.InferenceDepl
 		Ready:  false,
 		Reason: spi.ReasonModelSourceUnavailable,
 		Message: fmt.Sprintf(
-			"External model adapter is disabled and spec.modelSource.pvc is empty; cannot resolve external model %q",
+			"No external ModelSourceResolver configured and spec.modelSource.pvc is empty; cannot resolve externalRef %q",
 			extName),
 	}, nil
 }
 
 // DisabledFlavorResolver reports an explicit error whenever an external flavorRef is
-// requested while the corresponding external flavor adapter is disabled.
+// requested without a registered external spi.FlavorResolver.
 type DisabledFlavorResolver struct{}
 
 // ResolveFlavor implements spi.FlavorResolver.
 func (DisabledFlavorResolver) ResolveFlavor(
 	_ context.Context,
 	ref v1.TypedObjectRef,
-) (compiler.InstanceTypeShape, string, error) {
+) (compiler.FlavorSpec, string, error) {
 	name := strings.TrimSpace(ref.Name)
-	return compiler.InstanceTypeShape{}, "", fmt.Errorf(
-		"external flavor adapter is disabled for %s/%s %q; use ClusterInferenceFlavor or enable the adapter",
-		ref.APIGroup, ref.Kind, name)
+	return compiler.FlavorSpec{}, "", fmt.Errorf(
+		"%s: no external FlavorResolver registered for %s/%s %q; use ClusterInferenceFlavor or plug a custom spi.FlavorResolver",
+		spi.ReasonUnsupportedFlavorKind, ref.APIGroup, ref.Kind, name)
 }

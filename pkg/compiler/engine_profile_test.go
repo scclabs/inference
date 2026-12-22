@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,7 +101,6 @@ func TestHeterogeneousAMDAndEFAWithCustomTRTLLMProfile(t *testing.T) {
 		ModelMount:       ModelMountSpec{PVCName: "models-pvc", MountPath: "/models"},
 		RenderOptions:    RenderOptions{GangProvider: GangProviderVolcano, EngineProfiles: reg},
 		DefaultEPPMode:   v1.EPPModeDisabled,
-		Now:              time.Unix(1700000000, 0),
 		IncludeWorkloads: true,
 		EnableGang:       true,
 		EnableKEDA:       true,
@@ -170,10 +168,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 	t.Run("vllm-mp renders native mp multi-node args without Ray", func(t *testing.T) {
 		svc := multiNodeService()
 		svc.Spec.Engine.Type = v1.EngineVLLMMP
-		lws, err := RenderLeaderWorkerSet(svc, ModelMountSpec{PVCName: "models"}, RenderOptions{})
-		if err != nil {
-			t.Fatalf("RenderLeaderWorkerSet: %v", err)
-		}
+		lws := testCompileLWS(t, svc, ModelMountSpec{PVCName: "models"})
 		leaderArgs := containerArgs(t, lwsContainers(t, lws, "leaderTemplate")[0])
 		workerArgs := containerArgs(t, lwsContainers(t, lws, "workerTemplate")[0])
 		if !slices.Contains(leaderArgs, "--distributed-executor-backend=mp") ||
@@ -192,7 +187,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 			Count:                     8,
 			ResourceClaimTemplateName: "nvl72-gpu-claim-tpl",
 		}
-		dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
+		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 		podSpec := dep.Spec.Template.Spec
 		if len(podSpec.ResourceClaims) != 1 || *podSpec.ResourceClaims[0].ResourceClaimTemplateName != "nvl72-gpu-claim-tpl" {
 			t.Fatalf("podSpec.ResourceClaims = %+v, want nvl72-gpu-claim-tpl", podSpec.ResourceClaims)
@@ -208,6 +203,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 
 	t.Run("unsupported capability fails validation explicitly when args not overridden", func(t *testing.T) {
 		svc := baseService()
+		svc.Spec.Autoscaling = nil
 		svc.Spec.Engine.Type = v1.EngineTriton
 		svc.Spec.Engine.Args = nil
 		svc.Spec.RoutingAndCache.CPUOffloadGiB = 16
@@ -218,6 +214,14 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 		svc.Spec.Engine.Args = []string{"--model-repository=/models"}
 		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{}, nil); err != nil {
 			t.Fatalf("expected explicit args override to pass validation, got: %v", err)
+		}
+		// Triton has no built-in KV cache PromQL, so kvCache autoscaling requires customMetricQueries["kvCache"].
+		svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+			MaxReplicas:                    4,
+			ScaleUpKVCacheThresholdPercent: 80,
+		}
+		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{}, nil); err == nil {
+			t.Fatal("expected triton profile to reject scaleUpKVCacheThresholdPercent without customMetricQueries[kvCache]")
 		}
 	})
 

@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"sync"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,9 +33,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -44,16 +43,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 const (
 	fieldOwner = "inference"
 	condReady  = "Ready"
-	// modelSourceUnavailableReason is the CacheReady reason for a modelRef.name
-	// that resolves to no ModelArtifact while no pvcName fallback is configured
-	// (#77). It is distinct from WaitingForCache: retrying will not help until
-	// the user fixes the reference or installs ModelHub.
-	modelSourceUnavailableReason = "ModelSourceUnavailable"
 )
 
 func directReader(apiReader client.Reader, c client.Client) client.Reader {
@@ -98,21 +93,77 @@ func serverSideApply(ctx context.Context, c client.Client, obj client.Object) er
 	return nil
 }
 
-func applyOwnedTyped(ctx context.Context, c client.Client, scheme *runtime.Scheme, owner, obj client.Object) error {
+// applyOwnedTyped applies a typed owned resource via Server-Side Apply.
+// When forceReapply is false and the cached object's AnnotationSpecHash matches,
+// it skips the APIServer write in steady state. When forceReapply is true (e.g. after
+// external child drift was detected), it always executes SSA so external spec edits
+// are reliably healed even if AnnotationSpecHash was untouched.
+func applyOwnedTyped(
+	ctx context.Context,
+	c client.Client,
+	scheme *runtime.Scheme,
+	owner, obj client.Object,
+	forceReapply bool,
+) error {
 	if err := controllerutil.SetControllerReference(owner, obj, scheme); err != nil {
 		return err
 	}
-	if desiredHash := obj.GetAnnotations()[v1.AnnotationSpecHash]; desiredHash != "" {
-		if existing, ok := newEmptyTypedObject(obj); ok {
-			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
-				if metav1.IsControlledBy(existing, owner) &&
-					existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
-					return nil
+	if !forceReapply {
+		if desiredHash := obj.GetAnnotations()[v1.AnnotationSpecHash]; desiredHash != "" {
+			if existing, ok := newEmptyTypedObject(obj); ok {
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
+					if metav1.IsControlledBy(existing, owner) &&
+						existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
+						return nil
+					}
 				}
 			}
 		}
 	}
 	return serverSideApply(ctx, c, obj)
+}
+
+// applyOwnedLWS applies a typed compiler.LeaderWorkerSet directly using RawPatch SSA
+// without constructing intermediate unstructured map[string]any trees.
+func applyOwnedLWS(
+	ctx context.Context,
+	c client.Client,
+	scheme *runtime.Scheme,
+	owner client.Object,
+	lws *compiler.LeaderWorkerSet,
+	forceReapply bool,
+) (bool, error) {
+	if err := controllerutil.SetControllerReference(owner, lws, scheme); err != nil {
+		return false, err
+	}
+	if !forceReapply {
+		if desiredHash := lws.GetAnnotations()[v1.AnnotationSpecHash]; desiredHash != "" {
+			existing := &unstructured.Unstructured{}
+			existing.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+			if err := c.Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name}, existing); err == nil {
+				if metav1.IsControlledBy(existing, owner) &&
+					existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
+					return true, nil
+				}
+			}
+		}
+	}
+	raw, err := lws.MarshalApplyJSON()
+	if err != nil {
+		return false, fmt.Errorf("marshal LeaderWorkerSet %s: %w", lws.Name, err)
+	}
+	target := &unstructured.Unstructured{}
+	target.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+	target.SetNamespace(lws.Namespace)
+	target.SetName(lws.Name)
+	if err := c.Patch(ctx, target, client.RawPatch(types.ApplyPatchType, raw),
+		client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+		if isCRDNotInstalled(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("apply LeaderWorkerSet %s: %w", lws.Name, err)
+	}
+	return true, nil
 }
 
 func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
@@ -136,16 +187,16 @@ func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
 	}
 }
 
-// invalidateFingerprintOnDrift wraps a predicate so any accepted event on an owned
-// child resource immediately invalidates its controller's FingerprintCache entry,
-// guaranteeing external drift or deletion is healed on the next reconcile.
-func invalidateFingerprintOnDrift(base predicate.Predicate, fp *FingerprintCache) predicate.Predicate {
-	invalidate := func(obj client.Object) {
+// markDriftOnChildEvent wraps a predicate so any accepted event on an owned child
+// resource marks external drift in FingerprintCache, guaranteeing that mutated or
+// deleted children bypass AnnotationSpecHash shortcuts and self-heal on next reconcile.
+func markDriftOnChildEvent(base predicate.Predicate, fp *FingerprintCache) predicate.Predicate {
+	mark := func(obj client.Object) {
 		if fp == nil || obj == nil {
 			return
 		}
 		if ref := metav1.GetControllerOf(obj); ref != nil {
-			fp.Invalidate(ref.UID)
+			fp.MarkDrift(ref.UID)
 		}
 	}
 	return predicate.Funcs{
@@ -153,21 +204,21 @@ func invalidateFingerprintOnDrift(base predicate.Predicate, fp *FingerprintCache
 			if !base.Create(e) {
 				return false
 			}
-			invalidate(e.Object)
+			mark(e.Object)
 			return true
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			if !base.Delete(e) {
 				return false
 			}
-			invalidate(e.Object)
+			mark(e.Object)
 			return true
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			if !base.Update(e) {
 				return false
 			}
-			invalidate(e.ObjectNew)
+			mark(e.ObjectNew)
 			return true
 		},
 		GenericFunc: func(e event.GenericEvent) bool {
@@ -214,26 +265,22 @@ func applyOwned(
 	return nil
 }
 
-// inferencePoolApplyResult maps an InferencePool apply error onto (applied, err).
-// Only a missing kind (the GAIE CRD is absent or does not serve the rendered
-// version) is reported as applied=false with no error; any other failure is
-// returned so InferencePoolReady can carry its real cause.
 func inferencePoolApplyResult(applyErr error) (bool, error) {
 	if applyErr == nil {
 		return true, nil
 	}
-	if meta.IsNoMatchError(applyErr) {
+	if isCRDNotInstalled(applyErr) {
 		return false, nil
 	}
 	return false, applyErr
 }
 
+// isCRDNotInstalled checks strictly for RESTMapper NoMatch / unregistered kind errors
+// without swallowing genuine 404 NotFound errors (e.g., deleted namespaces).
 func isCRDNotInstalled(err error) bool {
-	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err)
+	return meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err)
 }
 
-// isFieldSelectorUnsupported reports whether a direct uncached API server client
-// or an unindexed fake client rejected a custom cache field index selector.
 func isFieldSelectorUnsupported(err error) bool {
 	if err == nil {
 		return false
@@ -243,39 +290,31 @@ func isFieldSelectorUnsupported(err error) bool {
 		strings.Contains(msg, "no index with name")
 }
 
-type indexKey struct {
-	cache cache.Cache
-	field string
-}
-
-var (
-	registeredIndexesMu sync.Mutex
-	registeredIndexes   = map[indexKey]bool{}
-)
-
-// ensureFieldIndex registers a field indexer once per manager cache so multiple
-// controllers sharing a manager can both ensure the same lookup index.
 func ensureFieldIndex(mgr ctrl.Manager, obj client.Object, field string, extract client.IndexerFunc) error {
-	c := mgr.GetCache()
-	key := indexKey{cache: c, field: field}
-	registeredIndexesMu.Lock()
-	defer registeredIndexesMu.Unlock()
-	if registeredIndexes[key] {
-		return nil
-	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), obj, field, extract); err != nil {
 		if !strings.Contains(err.Error(), "already exists") {
 			return err
 		}
 	}
-	registeredIndexes[key] = true
 	return nil
 }
 
-// specOrMetaChangedPredicate triggers reconciliation on Create, Delete, Spec
-// Generation changes, Label changes, or Annotation changes, suppressing status-only
-// update storms. Do NOT attach this to Service watches because Kubernetes does not
-// increment metadata.generation when Service.Spec changes.
+func markOwnerDrift(obj client.Object, fp *FingerprintCache) {
+	if fp == nil || obj == nil {
+		return
+	}
+	if ref := metav1.GetControllerOf(obj); ref != nil {
+		fp.MarkDrift(ref.UID)
+	}
+}
+
+func childSpecOrMetaDrifted(oldObj, newObj client.Object) bool {
+	return newObj.GetGeneration() != oldObj.GetGeneration() ||
+		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+		!maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
+		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
+}
+
 func specOrMetaChangedPredicate() predicate.Predicate {
 	return predicate.Or(
 		predicate.GenerationChangedPredicate{},
@@ -284,14 +323,12 @@ func specOrMetaChangedPredicate() predicate.Predicate {
 	)
 }
 
-// serviceChangedPredicate wakes InferenceDeployment on external Service Spec, Labels,
-// Annotations, or OwnerReferences drift while ignoring status-only loadBalancer updates.
 func serviceChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return true },
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
 				return true
 			}
 			oldSvc, ok1 := e.ObjectOld.(*corev1.Service)
@@ -299,54 +336,142 @@ func serviceChangedPredicate() predicate.Predicate {
 			if !ok1 || !ok2 {
 				return true
 			}
-			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec) ||
-				!maps.Equal(oldSvc.Labels, newSvc.Labels) ||
-				!maps.Equal(oldSvc.Annotations, newSvc.Annotations) ||
-				!equality.Semantic.DeepEqual(oldSvc.OwnerReferences, newSvc.OwnerReferences)
+			return !equality.Semantic.DeepEqual(oldSvc.Spec, newSvc.Spec)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
-// deploymentChangedPredicate wakes InferenceDeployment only when an owned Deployment
-// is created, deleted, changes generation, or changes ReadyReplicas.
-func deploymentChangedPredicate() predicate.Predicate {
+// deploymentChangedPredicate wakes the owning InferenceDeployment on both spec/meta drift
+// (marking drift in FingerprintCache so external edits self-heal via SSA) and status
+// readiness transitions (WITHOUT marking drift, eliminating unnecessary SSA write storms).
+func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
 				return true
 			}
 			oldDep, ok1 := e.ObjectOld.(*appsv1.Deployment)
 			newDep, ok2 := e.ObjectNew.(*appsv1.Deployment)
 			if !ok1 || !ok2 {
-				return true
+				return false
 			}
-			return oldDep.Status.ReadyReplicas != newDep.Status.ReadyReplicas
+			return oldDep.Status.ReadyReplicas != newDep.Status.ReadyReplicas ||
+				oldDep.Status.UpdatedReplicas != newDep.Status.UpdatedReplicas ||
+				oldDep.Status.AvailableReplicas != newDep.Status.AvailableReplicas ||
+				oldDep.Status.Replicas != newDep.Status.Replicas ||
+				oldDep.Status.ObservedGeneration != newDep.Status.ObservedGeneration
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
-// lwsChangedPredicate wakes InferenceDeployment when an owned LeaderWorkerSet
-// changes generation or status.readyReplicas.
-func lwsChangedPredicate() predicate.Predicate {
+// lwsChangedPredicate separates LeaderWorkerSet spec/meta drift from readiness status changes.
+func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
 				return true
 			}
 			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
 			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
 			if !ok1 || !ok2 {
-				return true
+				return false
 			}
 			oldReady, _, _ := unstructured.NestedInt64(oldU.Object, "status", "readyReplicas")
 			newReady, _, _ := unstructured.NestedInt64(newU.Object, "status", "readyReplicas")
-			return oldReady != newReady
+			oldUpd, _, _ := unstructured.NestedInt64(oldU.Object, "status", "updatedReplicas")
+			newUpd, _, _ := unstructured.NestedInt64(newU.Object, "status", "updatedReplicas")
+			return oldReady != newReady || oldUpd != newUpd
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// podGroupChangedPredicate separates PodGroup spec/meta drift from queue phase status changes.
+func podGroupChangedPredicate(fp *FingerprintCache) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			markOwnerDrift(e.Object, fp)
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if childSpecOrMetaDrifted(e.ObjectOld, e.ObjectNew) {
+				markOwnerDrift(e.ObjectNew, fp)
+				return true
+			}
+			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
+			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			if !ok1 || !ok2 {
+				return false
+			}
+			oldPhase, _, _ := unstructured.NestedString(oldU.Object, "status", "phase")
+			newPhase, _, _ := unstructured.NestedString(newU.Object, "status", "phase")
+			return oldPhase != newPhase
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// httpRouteChangedPredicate wakes the owning InferenceRoute on both spec/meta drift
+// (marking drift in FingerprintCache so the HTTPRoute is healed via SSA) and on
+// Gateway status.parents condition transitions (WITHOUT marking drift, so steady-state
+// GatewayAccepted / ResolvedRefs observation incurs zero APIServer SSA writes).
+func httpRouteChangedPredicate(fp *FingerprintCache) predicate.Predicate {
+	mark := func(obj client.Object) {
+		if fp == nil || obj == nil {
+			return
+		}
+		if ref := metav1.GetControllerOf(obj); ref != nil {
+			fp.MarkDrift(ref.UID)
+		}
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			mark(e.Object)
+			return true
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			mark(e.Object)
+			return true
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
+				!maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+				mark(e.ObjectNew)
+				return true
+			}
+			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
+			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			if !ok1 || !ok2 {
+				return false
+			}
+			oldParents, _, _ := unstructured.NestedSlice(oldU.Object, "status", "parents")
+			newParents, _, _ := unstructured.NestedSlice(newU.Object, "status", "parents")
+			return !equality.Semantic.DeepEqual(oldParents, newParents)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

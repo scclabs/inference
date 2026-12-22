@@ -291,11 +291,7 @@ func TestRenderLeaderWorkerSetWithoutModelPVC(t *testing.T) {
 
 func mustRenderLeaderWorkerSet(t *testing.T, svc *v1.InferenceDeployment, mount ModelMountSpec) *unstructured.Unstructured {
 	t.Helper()
-	lws, err := RenderLeaderWorkerSet(svc, mount, RenderOptions{})
-	if err != nil {
-		t.Fatalf("RenderLeaderWorkerSet: %v", err)
-	}
-	return lws
+	return testCompileLWS(t, svc, mount)
 }
 
 func lwsTemplate(t *testing.T, lws *unstructured.Unstructured, template string) map[string]any {
@@ -457,9 +453,14 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 		if labels["kueue.x-k8s.io/priority-class"] != svc.Labels["kueue.x-k8s.io/priority-class"] {
 			t.Errorf("role %s: propagated kueue label was dropped: %#v", role, labels)
 		}
+		if role == roleEPP {
+			if labels[v1.LabelFlavor] != "" || labels[v1.LabelQueueName] != "" {
+				t.Errorf("role epp must not inherit GPU flavor or Kueue queue labels: %#v", labels)
+			}
+		}
 	}
 
-	dep := RenderDeployments(svc, ModelMountSpec{}, RenderOptions{})[0]
+	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 	wantSelector := map[string]string{v1.LabelDeployment: svc.Name, v1.LabelRole: roleServing}
 	if !reflect.DeepEqual(dep.Spec.Selector.MatchLabels, wantSelector) {
 		t.Errorf("deployment selector = %#v, want %#v", dep.Spec.Selector.MatchLabels, wantSelector)

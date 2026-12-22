@@ -59,17 +59,19 @@ type EngineRenderContext struct {
 }
 
 // EngineProfile describes how a concrete inference engine maps InferenceDeployment fields
-// into container command/args, health probe paths, tenant cache salt env, and KV PromQL.
+// into container command/args, health probe paths, tenant cache salt env, KV PromQL,
+// and default request activity PromQL.
 type EngineProfile struct {
-	Name                 string
-	DefaultCommand       []string
-	BuildArgs            func(ctx EngineRenderContext) []string
-	BuildMultiNodeSpec   func(ctx EngineRenderContext, baseArgs []string) (command []string, args []string, err error)
-	DefaultReadinessPath string
-	DefaultLivenessPath  string
-	CacheSaltEnvVar      string
-	DefaultKVCachePromQL func(svcName, namespace string) string
-	Capabilities         EngineCapabilities
+	Name                  string
+	DefaultCommand        []string
+	BuildArgs             func(ctx EngineRenderContext) []string
+	BuildMultiNodeSpec    func(ctx EngineRenderContext, baseArgs []string) (command []string, args []string, err error)
+	DefaultReadinessPath  string
+	DefaultLivenessPath   string
+	CacheSaltEnvVar       string
+	DefaultKVCachePromQL  func(svcName, namespace string) string
+	DefaultActivityPromQL func(window string) string
+	Capabilities          EngineCapabilities
 	// Custom indicates user-supplied command/args mode where capability checks are skipped.
 	Custom bool
 }
@@ -161,6 +163,31 @@ func (r *EngineProfileRegistry) ListDescriptors() []EngineProfileDescriptor {
 		})
 	}
 	reg.mu.RUnlock()
+	return out
+}
+
+// ActivityBatchQueries returns the deduplicated set of aggregated PromQL vector queries
+// (grouping by namespace, service) registered across all EngineProfiles for background activity probing.
+func (r *EngineProfileRegistry) ActivityBatchQueries(window string) []string {
+	reg := effectiveEngineRegistry(r)
+	reg.mu.RLock()
+	defer reg.mu.RUnlock()
+	names := make([]string, 0, len(reg.profiles))
+	for name := range reg.profiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var out []string
+	for _, name := range names {
+		p := reg.profiles[name]
+		if p.DefaultActivityPromQL == nil {
+			continue
+		}
+		q := strings.TrimSpace(p.DefaultActivityPromQL(window))
+		if q != "" && !slices.Contains(out, q) {
+			out = append(out, q)
+		}
+	}
 	return out
 }
 
@@ -270,13 +297,18 @@ func vllmKVCachePromQL(svcName, namespace string) string {
 	return fmt.Sprintf(`avg(vllm:kv_cache_usage_perc{service=%q,namespace=%q}) * 100`, svcName, namespace)
 }
 
+func vllmActivityBatchPromQL(window string) string {
+	return fmt.Sprintf(`sum by (namespace, service) (increase(vllm:request_success_total[%s])) > 0`, window)
+}
+
 func vllmProfile() EngineProfile {
 	return EngineProfile{
-		Name:                 string(v1.EngineVLLM),
-		DefaultReadinessPath: engineHealthPath,
-		DefaultLivenessPath:  engineHealthPath,
-		CacheSaltEnvVar:      "VLLM_CACHE_SALT",
-		DefaultKVCachePromQL: vllmKVCachePromQL,
+		Name:                  string(v1.EngineVLLM),
+		DefaultReadinessPath:  engineHealthPath,
+		DefaultLivenessPath:   engineHealthPath,
+		CacheSaltEnvVar:       "VLLM_CACHE_SALT",
+		DefaultKVCachePromQL:  vllmKVCachePromQL,
+		DefaultActivityPromQL: vllmActivityBatchPromQL,
 		Capabilities: EngineCapabilities{
 			MaxModelLen:          true,
 			GPUMemoryUtilization: true,
@@ -309,11 +341,12 @@ func vllmProfile() EngineProfile {
 
 func vllmMPProfile() EngineProfile {
 	return EngineProfile{
-		Name:                 string(v1.EngineVLLMMP),
-		DefaultReadinessPath: engineHealthPath,
-		DefaultLivenessPath:  engineHealthPath,
-		CacheSaltEnvVar:      "VLLM_CACHE_SALT",
-		DefaultKVCachePromQL: vllmKVCachePromQL,
+		Name:                  string(v1.EngineVLLMMP),
+		DefaultReadinessPath:  engineHealthPath,
+		DefaultLivenessPath:   engineHealthPath,
+		CacheSaltEnvVar:       "VLLM_CACHE_SALT",
+		DefaultKVCachePromQL:  vllmKVCachePromQL,
+		DefaultActivityPromQL: vllmActivityBatchPromQL,
 		Capabilities: EngineCapabilities{
 			MaxModelLen:          true,
 			GPUMemoryUtilization: true,
@@ -346,6 +379,9 @@ func sglangProfile() EngineProfile {
 		DefaultLivenessPath:  engineHealthPath,
 		DefaultKVCachePromQL: func(svcName, namespace string) string {
 			return fmt.Sprintf(`avg(sglang:token_usage{service=%q,namespace=%q}) * 100`, svcName, namespace)
+		},
+		DefaultActivityPromQL: func(window string) string {
+			return fmt.Sprintf(`sum by (namespace, service) (increase(sglang:num_requests_total[%s])) > 0`, window)
 		},
 		Capabilities: EngineCapabilities{
 			MaxModelLen:          true,
@@ -382,7 +418,9 @@ func tritonProfile() EngineProfile {
 		Name:                 string(v1.EngineTriton),
 		DefaultReadinessPath: tritonReadyPath,
 		DefaultLivenessPath:  tritonLivePath,
-		DefaultKVCachePromQL: vllmKVCachePromQL,
+		DefaultActivityPromQL: func(window string) string {
+			return fmt.Sprintf(`sum by (namespace, service) (increase(nv_inference_request_success[%s])) > 0`, window)
+		},
 		BuildArgs: func(ctx EngineRenderContext) []string {
 			return []string{
 				"--model-repository=" + ctx.ModelPath,
@@ -397,7 +435,6 @@ func customProfile() EngineProfile {
 		Name:                 string(v1.EngineCustom),
 		DefaultReadinessPath: engineHealthPath,
 		DefaultLivenessPath:  engineHealthPath,
-		DefaultKVCachePromQL: vllmKVCachePromQL,
 		Custom:               true,
 		BuildArgs: func(ctx EngineRenderContext) []string {
 			return slices.Clone(ctx.Service.Spec.Engine.Args)

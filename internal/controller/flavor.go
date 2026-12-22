@@ -30,7 +30,6 @@ import (
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/internal/adapters/builtin"
-	"github.com/scclabs/inference/internal/adapters/workspace"
 	"github.com/scclabs/inference/pkg/compiler"
 	"github.com/scclabs/inference/pkg/spi"
 )
@@ -44,82 +43,83 @@ func (r *InferenceDeploymentReconciler) effectiveFlavorResolver() spi.FlavorReso
 	if r.FlavorResolver != nil {
 		return r.FlavorResolver
 	}
-	var fallback spi.FlavorResolver
-	if r.DisableWorkspaceAdapter {
-		fallback = builtin.DisabledFlavorResolver{}
-	} else {
-		fallback = &workspace.FlavorResolver{Reader: r.reader()}
-	}
+	// Read ClusterInferenceFlavor directly from the cached Informer client (r.Client)
+	// for O(1) memory reads and zero steady-state APIServer GETs.
 	return &builtin.FlavorResolver{
-		Reader:   r.reader(),
-		Fallback: fallback,
+		Reader:   r.Client,
+		Fallback: builtin.DisabledFlavorResolver{},
 	}
 }
 
-// resolveFlavor seeds the worker shape and scheduling constraints from spec.flavorRef
-// and optional role-level prefillPool.flavorRef / decodePool.flavorRef.
-// The spec is mutated in memory only: the stored object keeps the user's bytes, and
-// status.flavor records the applied flavor summary. Returns a composite resourceVersion
-// string and per-role InstanceTypeShapes for role-specific placement.
-func (r *InferenceDeploymentReconciler) resolveFlavor(
+type resolvedFlavorsResult struct {
+	flavors             map[string]compiler.FlavorSpec
+	compositeRV         string
+	extraFlavorLabelKey string
+}
+
+// resolveFlavors reads spec.flavorRef and optional role-level prefillPool.flavorRef /
+// decodePool.flavorRef strictly in read-only mode WITHOUT mutating svc.Spec.
+// Resolved specs are returned in memory for RolePlan compilation and status.flavor
+// records the applied flavor summary.
+func (r *InferenceDeploymentReconciler) resolveFlavors(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
-) (string, map[string]compiler.InstanceTypeShape, error) {
+) (resolvedFlavorsResult, error) {
 	resolver := r.effectiveFlavorResolver()
+	labelProvider, hasLabelProvider := resolver.(spi.FlavorLabelProvider)
+
+	var res resolvedFlavorsResult
 	var rvParts []string
-	var statusParts []string
-	var roleShapes map[string]compiler.InstanceTypeShape
 
-	topName := ""
-	if svc.Spec.FlavorRef != nil && strings.TrimSpace(svc.Spec.FlavorRef.Name) != "" {
-		ref := *svc.Spec.FlavorRef
-		ref.Name = strings.TrimSpace(ref.Name)
-		shape, rv, err := resolver.ResolveFlavor(ctx, ref)
-		if err != nil {
-			return "", nil, err
-		}
-		compiler.ApplyInstanceTypeShape(svc, shape)
-		topName = ref.Name
-		rvParts = append(rvParts, "top:"+ref.Name+"@"+rv)
-	}
-
-	resolveRole := func(role string, pool *v1.InferDisaggRoleSpec) (string, error) {
-		if pool == nil || pool.FlavorRef == nil || strings.TrimSpace(pool.FlavorRef.Name) == "" {
+	resolveRef := func(tag string, ref *v1.TypedObjectRef) (string, error) {
+		if ref == nil || strings.TrimSpace(ref.Name) == "" {
 			return "", nil
 		}
-		ref := *pool.FlavorRef
-		ref.Name = strings.TrimSpace(ref.Name)
-		shape, rv, err := resolver.ResolveFlavor(ctx, ref)
+		cleanRef := *ref
+		cleanRef.Name = strings.TrimSpace(cleanRef.Name)
+		if res.flavors == nil {
+			res.flavors = make(map[string]compiler.FlavorSpec, 2)
+		}
+		spec, rv, err := resolver.ResolveFlavor(ctx, cleanRef)
 		if err != nil {
 			return "", err
 		}
-		compiler.ApplyShapeToWorkerResources(&pool.ResourcesPerWorker, shape)
-		if roleShapes == nil {
-			roleShapes = map[string]compiler.InstanceTypeShape{}
+		res.flavors[cleanRef.Name] = spec
+		rvParts = append(rvParts, tag+":"+cleanRef.Name+"@"+rv)
+		if hasLabelProvider && res.extraFlavorLabelKey == "" {
+			res.extraFlavorLabelKey = strings.TrimSpace(labelProvider.ExtraFlavorLabelKey(cleanRef))
 		}
-		roleShapes[role] = shape
-		rvParts = append(rvParts, role+":"+ref.Name+"@"+rv)
-		return ref.Name, nil
+		return cleanRef.Name, nil
 	}
 
-	prefillFlavor, err := resolveRole("prefill", svc.Spec.Topology.PrefillPool)
+	topName, err := resolveRef("top", svc.Spec.FlavorRef)
 	if err != nil {
-		return "", nil, err
+		return resolvedFlavorsResult{}, err
 	}
-	decodeFlavor, err := resolveRole("decode", svc.Spec.Topology.DecodePool)
-	if err != nil {
-		return "", nil, err
+	var prefillFlavor, decodeFlavor string
+	if p := svc.Spec.Topology.PrefillPool; p != nil {
+		prefillFlavor, err = resolveRef("prefill", p.FlavorRef)
+		if err != nil {
+			return resolvedFlavorsResult{}, err
+		}
+	}
+	if d := svc.Spec.Topology.DecodePool; d != nil {
+		decodeFlavor, err = resolveRef("decode", d.FlavorRef)
+		if err != nil {
+			return resolvedFlavorsResult{}, err
+		}
 	}
 
 	if topName == "" && prefillFlavor == "" && decodeFlavor == "" {
 		svc.Status.Flavor = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionFlavorReady)
-		return "", nil, nil
+		return resolvedFlavorsResult{}, nil
 	}
 
 	if prefillFlavor == "" && decodeFlavor == "" {
 		svc.Status.Flavor = topName
 	} else {
+		var statusParts []string
 		effPrefill := prefillFlavor
 		if effPrefill == "" {
 			effPrefill = topName
@@ -144,7 +144,8 @@ func (r *InferenceDeploymentReconciler) resolveFlavor(
 		Message:            fmt.Sprintf("Flavor %s applied", svc.Status.Flavor),
 		ObservedGeneration: svc.Generation,
 	})
-	return strings.Join(rvParts, ";"), roleShapes, nil
+	res.compositeRV = strings.Join(rvParts, ";")
+	return res, nil
 }
 
 func indexInferenceDeploymentFlavor(obj client.Object) []string {
@@ -179,7 +180,11 @@ func (r *InferenceDeploymentReconciler) markFlavorFailed(svc *v1.InferenceDeploy
 	svc.Status.ObservedGeneration = svc.Generation
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: conditionFlavorReady, Status: metav1.ConditionFalse,
-		Reason: "FlavorUnavailable", Message: err.Error(), ObservedGeneration: svc.Generation,
+		Reason: spi.ReasonFlavorUnavailable, Message: err.Error(), ObservedGeneration: svc.Generation,
+	})
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionFalse,
+		Reason: spi.ReasonFlavorUnavailable, Message: err.Error(), ObservedGeneration: svc.Generation,
 	})
 }
 
@@ -206,8 +211,7 @@ func (r *InferenceDeploymentReconciler) servicesForFlavor(ctx context.Context, o
 	return out
 }
 
-// reader prefers the direct API reader when one is injected, matching the
-// model-resolution path.
+// reader prefers the direct API reader when one is injected for uncached fallback paths.
 func (r *InferenceDeploymentReconciler) reader() client.Reader {
 	return directReader(r.APIReader, r.Client)
 }

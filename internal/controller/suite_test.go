@@ -64,12 +64,9 @@ var _ = BeforeSuite(func() {
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
-			// spec.instanceTypeRef reads the cluster-scoped workspace flavor.
 			filepath.Join("testdata", "crds"),
 		},
 		ErrorIfCRDPathMissing: true,
-		// Registers the generated ValidatingWebhookConfiguration against the
-		// local webhook server started below.
 		WebhookInstallOptions: envtest.WebhookInstallOptions{
 			Paths: []string{filepath.Join("..", "..", "config", "webhook")},
 		},
@@ -101,25 +98,34 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	Expect((&InferenceDeploymentReconciler{
-		Client:             mgr.GetClient(),
-		APIReader:          mgr.GetAPIReader(),
-		Scheme:             mgr.GetScheme(),
-		DefaultGatewayName: "test-gateway",
+		Client:                         mgr.GetClient(),
+		APIReader:                      mgr.GetAPIReader(),
+		Scheme:                         mgr.GetScheme(),
+		DefaultGatewayName:             "test-gateway",
+		DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
+		Fingerprints:                   NewFingerprintCache(),
+		PodIndex:                       NewPodHealthIndex(),
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
 		WithDefaulter(&InferenceDeploymentDefaulter{}).
-		WithValidator(&InferenceDeploymentValidator{}).
+		WithValidator(&InferenceDeploymentValidator{
+			DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
+		}).
 		Complete()).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
+		WithDefaulter(&InferenceRouteDefaulter{}).
 		WithValidator(&InferenceRouteValidator{}).
 		Complete()).To(Succeed())
 
 	Expect((&InferenceRouteReconciler{
 		Client:             mgr.GetClient(),
+		APIReader:          mgr.GetAPIReader(),
 		Scheme:             mgr.GetScheme(),
 		DefaultGatewayName: "test-gateway",
+		Fingerprints:       NewFingerprintCache(),
+		RefGrantIndex:      NewReferenceGrantIndex(),
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	go func() {

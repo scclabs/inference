@@ -62,7 +62,7 @@ var (
 	}
 )
 
-// HTTPRouteName returns the deterministic Gateway API HTTPRoute name for a InferenceRoute.
+// HTTPRouteName returns the deterministic Gateway API HTTPRoute name for an InferenceRoute.
 func HTTPRouteName(routeName string) string {
 	return "iroute-" + routeName
 }
@@ -80,7 +80,7 @@ func ServiceModelRewriteName(svcName string) string {
 }
 
 // InferenceRouteRewriteName returns the deterministic GAIE InferenceModelRewrite name
-// for a InferenceRoute using spec.match.emitInferenceModelRewrite.
+// for an InferenceRoute using spec.match.emitInferenceModelRewrite.
 func InferenceRouteRewriteName(routeName string) string {
 	return "iroute-rewrite-" + routeName
 }
@@ -136,6 +136,28 @@ func ValidateRouteMatchSpec(path string, m *v1.RouteMatchSpec) error {
 	return nil
 }
 
+func validateRouteHostnames(fieldPath string, hostnames []string) error {
+	for i, h := range hostnames {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" || len(trimmed) > 253 || strings.ContainsAny(trimmed, " \t/\x00\r\n:") {
+			return fmt.Errorf("%s[%d] %q is invalid", fieldPath, i, h)
+		}
+	}
+	return nil
+}
+
+func validateRouteAnnotations(fieldPath string, ann map[string]string) error {
+	for k, v := range ann {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, " \t\x00\r\n") {
+			return fmt.Errorf("%s key %q is invalid", fieldPath, k)
+		}
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return fmt.Errorf("%s[%q] contains forbidden control characters", fieldPath, k)
+		}
+	}
+	return nil
+}
+
 // ValidateServiceExposeSpec validates InferenceDeployment.spec.expose.
 func ValidateServiceExposeSpec(expose *v1.InferExposeSpec) error {
 	if expose == nil {
@@ -154,11 +176,20 @@ func ValidateServiceExposeSpec(expose *v1.InferExposeSpec) error {
 			return fmt.Errorf("spec.expose.modelNames[%d] %q is invalid", i, name)
 		}
 	}
+	if err := validateRouteHostnames("spec.expose.hostnames", expose.Hostnames); err != nil {
+		return err
+	}
+	if err := validateRouteAnnotations("spec.expose.routeAnnotations", expose.RouteAnnotations); err != nil {
+		return err
+	}
 	return ValidateRouteMatchSpec("spec.expose.match", expose.Match)
 }
 
 // ValidateInferenceRoute checks semantic validity of an InferenceRoute spec.
 func ValidateInferenceRoute(route *v1.InferenceRoute) error {
+	if route == nil {
+		return fmt.Errorf("InferenceRoute must not be nil")
+	}
 	if len(EffectiveInferenceRouteModelNames(route)) == 0 {
 		return fmt.Errorf("spec.modelNames must specify at least one model name")
 	}
@@ -170,38 +201,34 @@ func ValidateInferenceRoute(route *v1.InferenceRoute) error {
 	if err := ValidateRouteMatchSpec("spec.match", route.Spec.Match); err != nil {
 		return err
 	}
-	if len(route.Spec.Backends) == 0 {
-		return fmt.Errorf("spec.backends must define at least one backend")
+	if err := validateRouteHostnames("spec.hostnames", route.Spec.Hostnames); err != nil {
+		return err
 	}
-	var totalWeight int64
-	for i, b := range route.Spec.Backends {
-		if strings.TrimSpace(b.DeploymentRef.Name) == "" {
-			return fmt.Errorf("spec.backends[%d].deploymentRef.name must not be empty", i)
-		}
-		if b.Weight < 0 {
-			return fmt.Errorf("spec.backends[%d].weight must be non-negative", i)
-		}
-		if b.BackendKind != "" && b.BackendKind != v1.RouteBackendInferencePool && b.BackendKind != v1.RouteBackendService {
-			return fmt.Errorf("spec.backends[%d].backendKind %q is invalid", i, b.BackendKind)
-		}
-		totalWeight += int64(b.Weight)
+	if err := validateRouteAnnotations("spec.routeAnnotations", route.Spec.RouteAnnotations); err != nil {
+		return err
 	}
-	if totalWeight == 0 {
-		return fmt.Errorf("spec.backends total weight must be greater than 0")
+	if err := validateRouteBackends(route.Spec.Backends); err != nil {
+		return err
 	}
-	for i, m := range route.Spec.Mirrors {
-		if strings.TrimSpace(m.DeploymentRef.Name) == "" {
-			return fmt.Errorf("spec.mirrors[%d].deploymentRef.name must not be empty", i)
-		}
-		if m.BackendKind != "" && m.BackendKind != v1.RouteBackendInferencePool && m.BackendKind != v1.RouteBackendService {
-			return fmt.Errorf("spec.mirrors[%d].backendKind %q is invalid", i, m.BackendKind)
-		}
-		if m.Percent != nil && (*m.Percent < 1 || *m.Percent > 100) {
-			return fmt.Errorf("spec.mirrors[%d].percent %d must be in [1, 100]", i, *m.Percent)
-		}
+	if err := validateRouteMirrors(route.Spec.Mirrors); err != nil {
+		return err
+	}
+	if fb := route.Spec.FallbackDeploymentRef; fb != nil && strings.TrimSpace(fb.Name) == "" {
+		return fmt.Errorf("spec.fallbackDeploymentRef.name must not be empty")
+	}
+	if err := validateRouteBackendKind("spec.fallbackBackendKind", route.Spec.FallbackBackendKind); err != nil {
+		return err
 	}
 	if route.Spec.RequestTimeoutSeconds < 0 || route.Spec.BackendRequestTimeoutSeconds < 0 {
 		return fmt.Errorf("timeout seconds must be non-negative")
+	}
+	effReqTimeout := route.Spec.RequestTimeoutSeconds
+	if effReqTimeout == 0 {
+		effReqTimeout = DefaultRequestTimeoutSeconds
+	}
+	if route.Spec.BackendRequestTimeoutSeconds > effReqTimeout {
+		return fmt.Errorf("spec.backendRequestTimeoutSeconds (%d) cannot exceed effective requestTimeoutSeconds (%d)",
+			route.Spec.BackendRequestTimeoutSeconds, effReqTimeout)
 	}
 	if sec := strings.TrimSpace(route.Spec.GatewaySectionName); sec != "" {
 		if len(sec) > 253 || strings.ContainsAny(sec, "\x00\r\n") {
@@ -211,34 +238,64 @@ func ValidateInferenceRoute(route *v1.InferenceRoute) error {
 	return nil
 }
 
+func validateRouteBackends(backends []v1.RouteBackend) error {
+	if len(backends) == 0 {
+		return fmt.Errorf("spec.backends must define at least one backend")
+	}
+	var totalWeight int64
+	for i, b := range backends {
+		if strings.TrimSpace(b.DeploymentRef.Name) == "" {
+			return fmt.Errorf("spec.backends[%d].deploymentRef.name must not be empty", i)
+		}
+		if b.Weight < 0 {
+			return fmt.Errorf("spec.backends[%d].weight must be non-negative", i)
+		}
+		if err := validateRouteBackendKind(fmt.Sprintf("spec.backends[%d].backendKind", i), b.BackendKind); err != nil {
+			return err
+		}
+		totalWeight += int64(b.Weight)
+	}
+	if totalWeight == 0 {
+		return fmt.Errorf("spec.backends total weight must be greater than 0")
+	}
+	return nil
+}
+
+func validateRouteMirrors(mirrors []v1.RouteMirrorBackend) error {
+	for i, m := range mirrors {
+		if strings.TrimSpace(m.DeploymentRef.Name) == "" {
+			return fmt.Errorf("spec.mirrors[%d].deploymentRef.name must not be empty", i)
+		}
+		if err := validateRouteBackendKind(fmt.Sprintf("spec.mirrors[%d].backendKind", i), m.BackendKind); err != nil {
+			return err
+		}
+		if m.Percent != nil && (*m.Percent < 1 || *m.Percent > 100) {
+			return fmt.Errorf("spec.mirrors[%d].percent %d must be in [1, 100]", i, *m.Percent)
+		}
+	}
+	return nil
+}
+
+func validateRouteBackendKind(path string, kind v1.RouteBackendKind) error {
+	if kind != "" && kind != v1.RouteBackendInferencePool && kind != v1.RouteBackendService {
+		return fmt.Errorf("%s %q is invalid", path, kind)
+	}
+	return nil
+}
+
 // HTTPRouteOptions configures dynamic port resolution, backend kind overrides,
 // default Gateway parentRef fields, model header key, and automatic failover for RenderHTTPRoute.
 type HTTPRouteOptions struct {
-	FailoverActive bool
-	// BackendPorts maps "<namespace>/<serviceName>" to the target InferenceDeployment's EffectiveServingPort.
-	// Unspecified entries fall back to DefaultServingPort (8000).
-	BackendPorts map[string]int32
-	// BackendKinds optionally sets the effective RouteBackendKind per "<namespace>/<serviceName>"
-	// when an InferenceRoute backend omits backendKind (e.g., falling back to Service when EPP is
-	// disabled or blocked).
-	BackendKinds map[string]v1.RouteBackendKind
-	// InactiveMirrors marks "<namespace>/<deploymentName>" mirror targets that are Stopped
-	// and should be omitted from rendered HTTPRoute RequestMirror filters.
-	InactiveMirrors map[string]bool
-	// FallbackPort optionally overrides the fallback backend port when FallbackDeploymentRef is set.
-	FallbackPort int32
-	// FallbackBackendKind optionally sets the effective fallback RouteBackendKind when
-	// route.Spec.FallbackBackendKind is omitted.
-	FallbackBackendKind v1.RouteBackendKind
-	// DefaultGatewayName sets the Gateway name when route.Spec.GatewayRef.Name is omitted.
-	// When both are empty, RenderHTTPRoute returns nil (no hardcoded gateway name fallback).
-	DefaultGatewayName string
-	// DefaultGatewayNamespace sets the Gateway namespace when route.Spec.GatewayRef.Name is omitted.
-	DefaultGatewayNamespace string
-	// DefaultGatewaySectionName sets parentRefs[0].sectionName when route.Spec.GatewaySectionName is omitted.
+	FailoverActive            bool
+	BackendPorts              map[string]int32
+	BackendKinds              map[string]v1.RouteBackendKind
+	InactiveMirrors           map[string]bool
+	FallbackPort              int32
+	FallbackBackendKind       v1.RouteBackendKind
+	DefaultGatewayName        string
+	DefaultGatewayNamespace   string
 	DefaultGatewaySectionName string
-	// DefaultModelHeader sets the header key matched against model names when spec.match.modelHeaderName is empty.
-	DefaultModelHeader string
+	DefaultModelHeader        string
 }
 
 // ServiceExposeOptions configures 1:1 HTTPRoute rendering for InferenceDeployment.spec.expose.
@@ -290,10 +347,13 @@ func ResolveGatewayParentRef(
 	return parentRef, true
 }
 
-// RenderHTTPRoute compiles a InferenceRoute into a Gateway API v1 HTTPRoute with
+// RenderHTTPRoute compiles an InferenceRoute into a Gateway API v1 HTTPRoute with
 // resolved per-backend ports, zero-leak fallback weights, and configurable header matching.
 // Returns nil when neither spec.gatewayRef.name nor opts.DefaultGatewayName is configured.
 func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructured.Unstructured {
+	if route == nil {
+		return nil
+	}
 	parentRef, ok := ResolveGatewayParentRef(
 		route.Namespace,
 		route.Spec.GatewayRef,
@@ -311,7 +371,8 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 
 	backendRefs := make([]any, 0, len(route.Spec.Backends)+1)
 	for _, b := range route.Spec.Backends {
-		ns := b.DeploymentRef.Namespace
+		bName := strings.TrimSpace(b.DeploymentRef.Name)
+		ns := strings.TrimSpace(b.DeploymentRef.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
@@ -319,16 +380,17 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		if effectiveFailover {
 			weight = 0
 		}
-		port := resolveRoutePort(opts.BackendPorts, ns, b.DeploymentRef.Name, DefaultServingPort)
+		port := resolveRoutePort(opts.BackendPorts, ns, bName, DefaultServingPort)
 		kind := b.BackendKind
 		if kind == "" {
-			kind = opts.BackendKinds[ns+"/"+b.DeploymentRef.Name]
+			kind = opts.BackendKinds[ns+"/"+bName]
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(b.DeploymentRef.Name, ns, kind, weight, port))
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(bName, ns, kind, weight, port))
 	}
 	if hasFallback {
 		fb := route.Spec.FallbackDeploymentRef
-		ns := fb.Namespace
+		fbName := strings.TrimSpace(fb.Name)
+		ns := strings.TrimSpace(fb.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
@@ -336,41 +398,40 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		if fbKind == "" {
 			if opts.FallbackBackendKind != "" {
 				fbKind = opts.FallbackBackendKind
-			} else if k := opts.BackendKinds[ns+"/"+fb.Name]; k != "" {
+			} else if k := opts.BackendKinds[ns+"/"+fbName]; k != "" {
 				fbKind = k
 			} else {
 				fbKind = v1.RouteBackendInferencePool
 			}
 		}
-		// Keep fallback at weight 0 during normal operation so zero traffic leaks to
-		// the backup pool until failover is activated (Gateway API v1 supports weight 0).
 		fbWeight := int32(0)
 		if effectiveFailover {
 			fbWeight = 100
 		}
 		fbPort := opts.FallbackPort
 		if fbPort <= 0 {
-			fbPort = resolveRoutePort(opts.BackendPorts, ns, fb.Name, DefaultServingPort)
+			fbPort = resolveRoutePort(opts.BackendPorts, ns, fbName, DefaultServingPort)
 		}
-		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fb.Name, ns, fbKind, fbWeight, fbPort))
+		backendRefs = append(backendRefs, renderHTTPRouteBackendRef(fbName, ns, fbKind, fbWeight, fbPort))
 	}
 
 	var filters []any
 	for _, m := range route.Spec.Mirrors {
-		ns := m.DeploymentRef.Namespace
+		mName := strings.TrimSpace(m.DeploymentRef.Name)
+		ns := strings.TrimSpace(m.DeploymentRef.Namespace)
 		if ns == "" {
 			ns = route.Namespace
 		}
-		if opts.InactiveMirrors[ns+"/"+m.DeploymentRef.Name] {
+		if opts.InactiveMirrors[ns+"/"+mName] {
 			continue
 		}
 		kind := m.BackendKind
 		if kind == "" {
 			kind = v1.RouteBackendService
 		}
-		port := resolveRoutePort(opts.BackendPorts, ns, m.DeploymentRef.Name, DefaultServingPort)
+		port := resolveRoutePort(opts.BackendPorts, ns, mName, DefaultServingPort)
 		mirrorSpec := map[string]any{
-			"backendRef": renderHTTPRouteMirrorBackendRef(m.DeploymentRef.Name, ns, kind, port),
+			"backendRef": renderHTTPRouteMirrorBackendRef(mName, ns, kind, port),
 		}
 		if m.Percent != nil {
 			mirrorSpec["percent"] = int64(*m.Percent)
@@ -381,8 +442,6 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 		})
 	}
 
-	annotations := maps.Clone(route.Spec.RouteAnnotations)
-
 	return renderHTTPRouteObject(
 		route.Namespace,
 		HTTPRouteName(route.Name),
@@ -390,7 +449,7 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 			v1.LabelManagedBy:                       v1.ManagedBy,
 			"inference.scclabs.dev/inference-route": route.Name,
 		},
-		annotations,
+		maps.Clone(route.Spec.RouteAnnotations),
 		parentRef,
 		route.Spec.Hostnames,
 		EffectiveInferenceRouteModelNames(route),
@@ -403,12 +462,13 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 	)
 }
 
-// RenderServiceHTTPRoute compiles a single-pool InferenceDeployment.spec.expose into a
-// Gateway API v1 HTTPRoute (ideploy-route-<name>). Returns nil when expose is disabled,
-// the service is Stopped, or neither spec.expose.gatewayRef.name nor opts.DefaultGatewayName is set.
-func RenderServiceHTTPRoute(svc *v1.InferenceDeployment, opts ServiceExposeOptions) *unstructured.Unstructured {
+func renderServiceHTTPRoute(
+	svc *v1.InferenceDeployment,
+	opts ServiceExposeOptions,
+	effectiveStopped bool,
+) *unstructured.Unstructured {
 	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		svc.Spec.DesiredState == v1.DesiredStateStopped {
+		effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
 		return nil
 	}
 	expose := svc.Spec.Expose
@@ -509,14 +569,6 @@ func renderHTTPRouteObject(
 	filters []any,
 	reqTimeout, backendTimeout int32,
 ) *unstructured.Unstructured {
-	rule := map[string]any{
-		"matches":     buildHTTPRouteMatches(modelNames, match, defaultModelHeader),
-		"backendRefs": backendRefs,
-	}
-	if len(filters) > 0 {
-		rule["filters"] = filters
-	}
-
 	if reqTimeout == 0 {
 		reqTimeout = DefaultRequestTimeoutSeconds
 	}
@@ -526,18 +578,39 @@ func renderHTTPRouteObject(
 	if backendTimeout > 0 {
 		timeouts["backendRequest"] = fmt.Sprintf("%ds", backendTimeout)
 	}
-	rule["timeouts"] = timeouts
+
+	// Gateway API v1 caps HTTPRouteRule.matches at 8 items; split into multiple
+	// identical rules when > 8 logical models are matched via headers.
+	const maxMatchesPerRule = 8
+	allMatches := buildHTTPRouteMatches(modelNames, match, defaultModelHeader)
+	rules := make([]any, 0, (len(allMatches)+maxMatchesPerRule-1)/maxMatchesPerRule)
+	for start := 0; start < len(allMatches); start += maxMatchesPerRule {
+		end := min(start+maxMatchesPerRule, len(allMatches))
+		rule := map[string]any{
+			"matches":     allMatches[start:end],
+			"backendRefs": backendRefs,
+			"timeouts":    timeouts,
+		}
+		if len(filters) > 0 {
+			rule["filters"] = filters
+		}
+		rules = append(rules, rule)
+	}
 
 	specMap := map[string]any{
 		"parentRefs": []any{parentRef},
-		"rules":      []any{rule},
+		"rules":      rules,
 	}
 	if len(hostnames) > 0 {
-		hosts := make([]any, len(hostnames))
-		for i, h := range hostnames {
-			hosts[i] = h
+		hosts := make([]any, 0, len(hostnames))
+		for _, h := range hostnames {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				hosts = append(hosts, trimmed)
+			}
 		}
-		specMap["hostnames"] = hosts
+		if len(hosts) > 0 {
+			specMap["hostnames"] = hosts
+		}
 	}
 
 	hr := newNamespacedUnstructured(
@@ -607,7 +680,7 @@ func renderHTTPRouteBackendRef(svcName, ns string, kind v1.RouteBackendKind, wei
 	}
 	return map[string]any{
 		fieldGroup:     InferencePoolGroup,
-		fieldKind:      "InferencePool",
+		fieldKind:      kindInferencePool,
 		fieldName:      InferencePoolName(svcName),
 		fieldNamespace: ns,
 		fieldPort:      int64(port),
@@ -622,7 +695,7 @@ func renderHTTPRouteMirrorBackendRef(svcName, ns string, kind v1.RouteBackendKin
 	if kind == v1.RouteBackendInferencePool {
 		return map[string]any{
 			fieldGroup:     InferencePoolGroup,
-			fieldKind:      "InferencePool",
+			fieldKind:      kindInferencePool,
 			fieldName:      InferencePoolName(svcName),
 			fieldNamespace: ns,
 			fieldPort:      int64(port),
