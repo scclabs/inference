@@ -117,7 +117,7 @@ if grep -rn -E "EPPModeShared|SharedEPPServiceRef|InstanceTypeShape|ParseInstanc
   echo "ERROR: removed legacy symbol found in Go source" >&2
   exit 1
 fi
-if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|modeldock\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
   echo "ERROR: external private platform domain leaked into Go source" >&2
   exit 1
 fi
