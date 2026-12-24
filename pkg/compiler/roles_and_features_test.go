@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1192,4 +1193,210 @@ func TestFlavorResourceMergePreventsCrossKeyDeviceSmuggling(t *testing.T) {
 	if acc, cnt := PrimaryAccelerator(mergedDRA); acc != "" || cnt != 0 {
 		t.Errorf("DRA flavor must strip tenant accelerator keys, got %s/%d (%v)", acc, cnt, mergedDRA)
 	}
+}
+
+func TestLiveClusterFixRegressions(t *testing.T) {
+	t.Run("non-root securityContext injects default USER and HOME without overriding user env", func(t *testing.T) {
+		svc := baseService()
+		uid := int64(1000)
+		nonRoot := true
+		svc.Spec.SecurityContext = &v1.PodSecurityContextSpec{
+			RunAsNonRoot: &nonRoot,
+			RunAsUser:    &uid,
+		}
+		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		env := envSliceToMap(dep.Spec.Template.Spec.Containers[0].Env)
+		if env["USER"] != "inference" || env["HOME"] != "/tmp" {
+			t.Errorf("expected default USER=inference HOME=/tmp for non-root, got USER=%q HOME=%q", env["USER"], env["HOME"])
+		}
+
+		// User explicit HOME/USER takes precedence.
+		svc.Spec.Engine.Env = []corev1.EnvVar{
+			{Name: "USER", Value: "custom-user"},
+			{Name: "HOME", Value: "/work"},
+		}
+		dep2 := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		env2 := envSliceToMap(dep2.Spec.Template.Spec.Containers[0].Env)
+		if env2["USER"] != "custom-user" || env2["HOME"] != "/work" {
+			t.Errorf("user env must override non-root defaults, got USER=%q HOME=%q", env2["USER"], env2["HOME"])
+		}
+	})
+
+	t.Run("auxMatchesRole respects both leaderOnly and roles filters", func(t *testing.T) {
+		if auxMatchesRole([]string{"decode"}, true, "prefill", MultiNodeRoleLeader) {
+			t.Error("leaderOnly=true with roles=[decode] must not match prefill role")
+		}
+		if !auxMatchesRole([]string{"decode"}, true, "decode", MultiNodeRoleLeader) {
+			t.Error("leaderOnly=true with roles=[decode] must match decode leader")
+		}
+		if auxMatchesRole([]string{"decode"}, true, "decode", MultiNodeRoleWorker) {
+			t.Error("leaderOnly=true with roles=[decode] must not match decode worker")
+		}
+	})
+
+	t.Run("Router role mounts role-targeted volumes, initContainers, and native sidecars", func(t *testing.T) {
+		svc := baseService()
+		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles = []v1.RoleSpec{
+			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+			{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+			{Name: "router", Kind: v1.RoleKindRouter, Replicas: 1, Script: "exec router"},
+		}
+		svc.Spec.Volumes = []v1.InferVolume{
+			{Name: "engine-global", MountPath: "/cache", EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			{
+				Name:      "router-cfg",
+				MountPath: "/etc/router",
+				Roles:     []string{"router"},
+				ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "router-cm"}},
+			},
+		}
+		svc.Spec.InitContainers = []v1.InitContainerSpec{{
+			Name:   "router-init",
+			Image:  "busybox:1.36",
+			Roles:  []string{"router"},
+			Script: "echo init",
+		}}
+		svc.Spec.Sidecars = []v1.SidecarSpec{{
+			Name:   "router-sidecar",
+			Image:  "busybox:1.36",
+			Roles:  []string{"router"},
+			Script: "sleep 3600",
+		}}
+		deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
+		var routerDep *appsv1.Deployment
+		for _, d := range deps {
+			if d.Name == svc.Name+"-router" {
+				routerDep = d
+			}
+		}
+		if routerDep == nil {
+			t.Fatalf("router deployment missing")
+		}
+		if len(routerDep.Spec.Template.Spec.Volumes) != 1 || routerDep.Spec.Template.Spec.Volumes[0].Name != "router-cfg" {
+			t.Errorf("router volumes = %+v, want only [router-cfg]", routerDep.Spec.Template.Spec.Volumes)
+		}
+		if len(routerDep.Spec.Template.Spec.InitContainers) != 2 ||
+			routerDep.Spec.Template.Spec.InitContainers[0].Name != "router-init" ||
+			routerDep.Spec.Template.Spec.InitContainers[1].Name != "router-sidecar" ||
+			routerDep.Spec.Template.Spec.InitContainers[1].RestartPolicy == nil ||
+			*routerDep.Spec.Template.Spec.InitContainers[1].RestartPolicy != corev1.ContainerRestartPolicyAlways {
+			t.Errorf("router initContainers = %+v", routerDep.Spec.Template.Spec.InitContainers)
+		}
+	})
+
+	t.Run("SGLang and Triton profiles emit canonical commands and flags", func(t *testing.T) {
+		svc := baseService()
+		svc.Spec.Engine.Type = v1.EngineSGLang
+		svc.Spec.Engine.Image = "lmsysorg/sglang:v0.5.17"
+		svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 1}
+		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		c := dep.Spec.Template.Spec.Containers[0]
+		if !slices.Equal(c.Command, []string{"python3", "-m", "sglang.launch_server"}) {
+			t.Errorf("sglang command = %v", c.Command)
+		}
+		for _, want := range []string{
+			"--model-path=/models",
+			"--served-model-name=" + svc.Name,
+			"--host=0.0.0.0",
+			"--port=8000",
+			"--tp-size=2",
+			"--pp-size=1",
+		} {
+			if !slices.Contains(c.Args, want) {
+				t.Errorf("sglang args %v missing %q", c.Args, want)
+			}
+		}
+	})
+
+	t.Run("ClusterInferenceFlavor runtimeClassName applies to engine roles but not CPU routers", func(t *testing.T) {
+		f, err := FlavorFromClusterInferenceFlavor(&v1.ClusterInferenceFlavor{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-nvidia"},
+			Spec: v1.ClusterInferenceFlavorSpec{
+				Resources:        testResourceList("cpu", "4", "memory", "16Gi", "nvidia.com/gpu", "1"),
+				RuntimeClassName: "nvidia",
+			},
+		})
+		if err != nil {
+			t.Fatalf("FlavorFromClusterInferenceFlavor: %v", err)
+		}
+		svc := baseService()
+		svc.Spec.Autoscaling = nil
+		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu-nvidia"}
+		svc.Spec.Roles = []v1.RoleSpec{
+			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+			{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+			{Name: "router", Kind: v1.RoleKindRouter, Replicas: 1, Script: "exec router"},
+		}
+		plan, err := Compile(svc, CompileInput{
+			Flavors:          map[string]FlavorSpec{"gpu-nvidia": f},
+			IncludeWorkloads: true,
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		for _, d := range plan.Deployments {
+			rc := d.Spec.Template.Spec.RuntimeClassName
+			if d.Name == svc.Name+"-router" {
+				if rc != nil {
+					t.Errorf("router must not inherit GPU flavor runtimeClassName, got %q", *rc)
+				}
+			} else if rc == nil || *rc != "nvidia" {
+				t.Errorf("engine deployment %s runtimeClassName = %v, want nvidia", d.Name, rc)
+			}
+		}
+	})
+
+	t.Run("auxiliary init/sidecar/fetcher containers receive default non-root UID 65532 when Pod runAsUser is unset", func(t *testing.T) {
+		svc := baseService()
+		svc.Spec.ModelSource = v1.ModelSource{
+			StorageURI:   "s3://bucket/model",
+			FetcherImage: "ghcr.io/example/fetcher:v1",
+		}
+		svc.Spec.InitContainers = []v1.InitContainerSpec{{Name: "prep", Image: "busybox:1.36", Script: "echo ok"}}
+		svc.Spec.Sidecars = []v1.SidecarSpec{{Name: "sc", Image: "busybox:1.36", Script: "sleep 3600"}}
+
+		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		if len(dep.Spec.Template.Spec.InitContainers) != 3 {
+			t.Fatalf("expected 3 initContainers (fetcher+init+sidecar), got %d", len(dep.Spec.Template.Spec.InitContainers))
+		}
+		for _, ic := range dep.Spec.Template.Spec.InitContainers {
+			if ic.SecurityContext == nil || ic.SecurityContext.RunAsUser == nil || *ic.SecurityContext.RunAsUser != defaultAuxNonRootID {
+				t.Errorf("initContainer %s RunAsUser = %+v, want %d", ic.Name, ic.SecurityContext, defaultAuxNonRootID)
+			}
+		}
+
+		// When Pod specifies non-zero runAsUser, aux containers inherit Pod UID instead of overriding.
+		uid := int64(2000)
+		svc.Spec.SecurityContext = &v1.PodSecurityContextSpec{RunAsUser: &uid}
+		dep2 := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		for _, ic := range dep2.Spec.Template.Spec.InitContainers {
+			if ic.SecurityContext.RunAsUser != nil {
+				t.Errorf("initContainer %s should inherit Pod runAsUser=2000, got explicit %d", ic.Name, *ic.SecurityContext.RunAsUser)
+			}
+		}
+	})
+
+	t.Run("extraArgs overrides deduplicate default --model, --model-path, and --served-model-name flags", func(t *testing.T) {
+		vllmSvc := baseService()
+		vllmSvc.Spec.Engine.ExtraArgs = []string{"--model=/dynamic-models", "--served-model-name=shared-chat"}
+		vllmArgs := testCompileDeployments(t, vllmSvc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0].Args
+		if slices.Contains(vllmArgs, "--model=/models") {
+			t.Errorf("vllm args should omit default --model=/models when overridden in extraArgs: %v", vllmArgs)
+		}
+		if slices.Contains(vllmArgs, "--served-model-name="+vllmSvc.Name) {
+			t.Errorf("vllm args should omit default --served-model-name when overridden in extraArgs: %v", vllmArgs)
+		}
+		if !slices.Contains(vllmArgs, "--model=/dynamic-models") || !slices.Contains(vllmArgs, "--served-model-name=shared-chat") {
+			t.Errorf("vllm args missing explicit overrides: %v", vllmArgs)
+		}
+
+		sglangSvc := baseService()
+		sglangSvc.Spec.Engine.Type = v1.EngineSGLang
+		sglangSvc.Spec.Engine.ExtraArgs = []string{"--model-path=/custom", "--served-model-name=shared-chat"}
+		sglangArgs := testCompileDeployments(t, sglangSvc, ModelMountSpec{}, RenderOptions{})[0].Spec.Template.Spec.Containers[0].Args
+		if slices.Contains(sglangArgs, "--model-path=/models") || slices.Contains(sglangArgs, "--served-model-name="+sglangSvc.Name) {
+			t.Errorf("sglang args should deduplicate overridden flags: %v", sglangArgs)
+		}
+	})
 }

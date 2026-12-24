@@ -485,6 +485,14 @@ func isPermanentCacheFailure(reason string) bool {
 		reason == spi.ReasonUnsupportedModelKind
 }
 
+func lwsCRDAbsentMessage(svc *v1.InferenceDeployment) string {
+	c := meta.FindStatusCondition(svc.Status.Conditions, condLeaderWorkerSetReady)
+	if c != nil && c.Status == metav1.ConditionFalse && c.Reason == v1.ReasonLeaderWorkerSetCRDAbsent {
+		return c.Message
+	}
+	return ""
+}
+
 func defaultString(s, fallback string) string {
 	if s != "" {
 		return s
@@ -551,6 +559,10 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
 		svc.Status.ReadySince = nil
 		readyCondReason = v1.ReasonScaledToZero
+	case lwsCRDAbsentMessage(svc) != "":
+		svc.Status.Phase = v1.DeploymentPhaseDegraded
+		svc.Status.Message = lwsCRDAbsentMessage(svc)
+		readyCondReason = v1.ReasonLeaderWorkerSetCRDAbsent
 	case (w.readyReplicas == 0 || routerBlocking) && podHealth.FailureCategory != "":
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = podHealth.FailureMessage

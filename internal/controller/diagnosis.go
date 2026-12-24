@@ -192,6 +192,10 @@ func diagnosePodContainers(pod *corev1.Pod) (string, string) {
 				return DiagnosisCategoryImagePullFailure,
 					fmt.Sprintf("Pod %s initContainer %s image pull failed (%s): %s", pod.Name, cs.Name, w.Reason, w.Message)
 			}
+			if w.Reason == "CreateContainerConfigError" || w.Reason == "CreateContainerError" {
+				return DiagnosisCategoryInitContainerFailed,
+					fmt.Sprintf("Pod %s initContainer %s failed to start (%s): %s", pod.Name, cs.Name, w.Reason, w.Message)
+			}
 			if w.Reason == "CrashLoopBackOff" {
 				return DiagnosisCategoryInitContainerFailed,
 					fmt.Sprintf("Pod %s initContainer %s is in CrashLoopBackOff: %s", pod.Name, cs.Name, w.Message)

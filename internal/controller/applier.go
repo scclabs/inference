@@ -148,7 +148,15 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 		roleByWorkload[rp.WorkloadName] = rp
 	}
 	stopped := effectiveStopped || svc.Spec.Suspend
+	requiresLWS := false
+	for _, rp := range plan.RolePlans {
+		if rp.WorkloadKind == compiler.WorkloadKindLeaderWorkerSet {
+			requiresLWS = true
+			break
+		}
+	}
 
+	lwsAbsent := false
 	for _, lws := range plan.LeaderWorkerSets {
 		var prevLWSReplicas *int64
 		if lws.Spec.Replicas == nil {
@@ -158,8 +166,13 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 				return err
 			}
 		}
-		if _, err := applyOwnedLWS(ctx, r.Client, r.Scheme, svc, lws, forceReapply); err != nil {
+		applied, err := applyOwnedLWS(ctx, r.Client, r.Scheme, svc, lws, forceReapply)
+		if err != nil {
 			return err
+		}
+		if !applied {
+			lwsAbsent = true
+			continue
 		}
 		if lws.Spec.Replicas == nil {
 			if err := r.reconcileAutoscaledLWSReplicasPostSSA(ctx, lws, roleByWorkload[lws.Name], prevLWSReplicas, stopped); err != nil {
@@ -167,6 +180,7 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 			}
 		}
 	}
+	r.syncLeaderWorkerSetCondition(svc, requiresLWS, stopped, len(plan.LeaderWorkerSets) > 0, lwsAbsent)
 	for _, dep := range plan.Deployments {
 		var prevDepReplicas *int32
 		if dep.Spec.Replicas == nil {
@@ -198,6 +212,38 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 		}
 	}
 	return nil
+}
+
+func (r *InferenceDeploymentReconciler) syncLeaderWorkerSetCondition(
+	svc *v1.InferenceDeployment,
+	requiresLWS, stopped, hasRenderedLWS, lwsAbsent bool,
+) {
+	if !requiresLWS || stopped {
+		meta.RemoveStatusCondition(&svc.Status.Conditions, condLeaderWorkerSetReady)
+		return
+	}
+	if lwsAbsent || r.DisableLWSIntegration {
+		msg := "LeaderWorkerSet CRD (leaderworkerset.x-k8s.io/v1) is not installed or disabled; " +
+			"cannot create MultiNode workloads"
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type:               condLeaderWorkerSetReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             v1.ReasonLeaderWorkerSetCRDAbsent,
+			Message:            msg,
+			ObservedGeneration: svc.Generation,
+		})
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, v1.ReasonLeaderWorkerSetCRDAbsent, "LeaderWorkerSet", msg)
+		return
+	}
+	if hasRenderedLWS {
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type:               condLeaderWorkerSetReady,
+			Status:             metav1.ConditionTrue,
+			Reason:             "LeaderWorkerSetSynced",
+			Message:            "LeaderWorkerSet workloads synchronized",
+			ObservedGeneration: svc.Generation,
+		})
+	}
 }
 
 // prepareAutoscaledDeploymentReplicas initializes replicas on first creation (via Create

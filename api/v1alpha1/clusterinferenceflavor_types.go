@@ -70,6 +70,13 @@ type ClusterInferenceFlavorSpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// RuntimeClassName optionally selects the Kubernetes RuntimeClass (e.g. "nvidia")
+	// for engine worker Pods using this flavor, unless explicitly overridden by
+	// InferenceDeployment.spec.scheduling.runtimeClassName.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
 }
 
 // +kubebuilder:object:root=true

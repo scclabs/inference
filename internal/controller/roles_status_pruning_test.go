@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -877,5 +878,102 @@ func TestValidatorRoleScopedSecretVolumeOptIn(t *testing.T) {
 	}
 	if _, err := validator.ValidateCreate(ctx, svc); err != nil {
 		t.Fatalf("expected labeled Secret volume to pass, got: %v", err)
+	}
+}
+
+func TestAbsentLeaderWorkerSetCRDDegradesCleanly(t *testing.T) {
+	ctx := context.Background()
+	s := newRolesStatusScheme(t)
+
+	groupSize := int32(2)
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mn-no-lws", Namespace: "ai", UID: "uid-mn-no-lws", Generation: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadMultiNode,
+				Parallelism:  &v1.ParallelismSpec{TP: 4, PP: 2, GroupSize: &groupSize},
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("8"),
+					corev1.ResourceMemory: resource.MustParse("32Gi"),
+					"nvidia.com/gpu":      resource.MustParse("4"),
+				},
+			}},
+		},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc).WithStatusSubresource(svc).Build()
+	rec := newSpyEventRecorder()
+	r := &InferenceDeploymentReconciler{
+		Client:                cl,
+		APIReader:             cl,
+		Scheme:                s,
+		Recorder:              rec,
+		DefaultEPPMode:        v1.EPPModeDisabled,
+		DisableLWSIntegration: true,
+		Fingerprints:          NewFingerprintCache(),
+	}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(svc)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	var got v1.InferenceDeployment
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(svc), &got); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if got.Status.Phase != v1.DeploymentPhaseDegraded {
+		t.Fatalf("Phase = %q, want Degraded", got.Status.Phase)
+	}
+	lwsCond := meta.FindStatusCondition(got.Status.Conditions, condLeaderWorkerSetReady)
+	if lwsCond == nil || lwsCond.Status != metav1.ConditionFalse || lwsCond.Reason != v1.ReasonLeaderWorkerSetCRDAbsent {
+		t.Fatalf("LeaderWorkerSetReady condition = %+v, want False/%s", lwsCond, v1.ReasonLeaderWorkerSetCRDAbsent)
+	}
+	readyCond := meta.FindStatusCondition(got.Status.Conditions, condReady)
+	if readyCond == nil || readyCond.Reason != v1.ReasonLeaderWorkerSetCRDAbsent {
+		t.Fatalf("Ready condition = %+v, want Reason=%s", readyCond, v1.ReasonLeaderWorkerSetCRDAbsent)
+	}
+
+	// Second reconcile (fingerprint hit) must preserve Degraded phase and LeaderWorkerSetCRDAbsent condition.
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(svc)}); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(svc), &got); err != nil {
+		t.Fatalf("get deployment after 2nd reconcile: %v", err)
+	}
+	if got.Status.Phase != v1.DeploymentPhaseDegraded {
+		t.Fatalf("Phase after fingerprint hit = %q, want Degraded", got.Status.Phase)
+	}
+}
+
+func TestDiagnoseServicePodsInitContainerCreateConfigError(t *testing.T) {
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sidecar-pod-0",
+			Namespace: "ai",
+			Labels:    map[string]string{v1.LabelRole: "serving"},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "prepare-marker",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CreateContainerConfigError",
+						Message: "container has runAsNonRoot and image will run as root",
+					},
+				},
+			}},
+		},
+	}
+	summary := DiagnoseServicePods([]corev1.Pod{pod})
+	if summary.FailureCategory != DiagnosisCategoryInitContainerFailed {
+		t.Fatalf("FailureCategory = %q, want %q", summary.FailureCategory, DiagnosisCategoryInitContainerFailed)
+	}
+	if !strings.Contains(summary.FailureMessage, "CreateContainerConfigError") {
+		t.Fatalf("FailureMessage = %q, want CreateContainerConfigError details", summary.FailureMessage)
 	}
 }

@@ -45,6 +45,7 @@ kubectl get events --field-selector reason=SuspectedNodeFault -A
 | `InferenceRoute` `phase=Degraded`（`NoAvailableBackends`）或 `BackendsReady=False`（`BackendsMissing`） | 所引用的全部主后端 `InferenceDeployment` 均不存在时进入 `Degraded / NoAvailableBackends`；部分后端缺失时上报 `BackendsReady=False / BackendsMissing` |
 | `ExposureConflict=True`（`DuplicateSingleServiceExposure`） | `InferenceRoute` 引用的后端 `InferenceDeployment` 同时开启了重叠网关与模型名的 `spec.expose`；请关闭单池 `spec.expose` 交由 `InferenceRoute` 统一接管 |
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
+| `phase=Degraded` 且 `LeaderWorkerSetReady=False`（`LeaderWorkerSetCRDAbsent`） | 集群未安装 `leaderworkerset.x-k8s.io/v1` CRD 或禁用了 LWS 集成，无法创建多机 `LeaderWorkerSet` 工作负载 |
 | `AutoscalingReady=False`（`KEDACRDAbsent` / `KEDAHTTPAddOnCRDAbsent`） | 集群未安装 KEDA `ScaledObject` 或 HTTP Add-on `HTTPScaledObject` CRD，算子不会回退到无效的 CPU HPA |
 | `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable`） | 检查 `spec.flavorRef` / `roles[].flavorRef` 对应的 `ClusterInferenceFlavor` 是否存在，或外部 `apiGroup/kind` 是否已通过 `pkg/spi` 注册自定义 `FlavorResolver` |
 | `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable` / `UnsupportedModelKind`） | 检查自定义 `ModelSourceResolver` 或改用内置 `modelSource.{ociImage,pvc,storageUri}` |
