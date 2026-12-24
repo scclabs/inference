@@ -24,6 +24,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,8 +62,11 @@ func TestCrossNamespaceInferenceRouteHijackBlockedAndOptInAllowed(t *testing.T) 
 
 	victimSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "victim-llm", Namespace: "tenant-victim"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	attackerRoute := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "hijack-route", Namespace: "tenant-evil"},
@@ -119,8 +123,11 @@ func TestReferenceGrantAuthorizesMatchingKindAndBlocksKindMismatchSEC08(t *testi
 
 	sharedTarget := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 
 	// A ReferenceGrant that only allows core Service must NOT authorize an InferencePool backend (SEC-08).
@@ -222,7 +229,20 @@ func TestCacheTransformStripsHeavyFields(t *testing.T) {
 		},
 		Spec: appsv1.DeploymentSpec{
 			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Image: "img"}}},
+				Spec: corev1.PodSpec{
+					NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H800"},
+					Containers: []corev1.Container{{
+						Name:  "engine",
+						Image: "img",
+						Args:  []string{"--model=/models"},
+						Env:   []corev1.EnvVar{{Name: "HEAVY", Value: strings.Repeat("x", 1024)}},
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{
+								"nvidia.com/gpu": resource.MustParse("4"),
+							},
+						},
+					}},
+				},
 			},
 		},
 	}
@@ -242,7 +262,14 @@ func TestCacheTransformStripsHeavyFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := outDep.(*appsv1.Deployment)
-	if len(d.Spec.Template.Spec.Containers) != 0 || len(d.ManagedFields) != 0 ||
+	if len(d.Spec.Template.Spec.Containers) != 1 ||
+		d.Spec.Template.Spec.Containers[0].Name != "engine" ||
+		d.Spec.Template.Spec.Containers[0].Image != "" ||
+		len(d.Spec.Template.Spec.Containers[0].Env) != 0 ||
+		len(d.Spec.Template.Spec.Containers[0].Args) != 0 ||
+		d.Spec.Template.Spec.Containers[0].Resources.Limits["nvidia.com/gpu"] != resource.MustParse("4") ||
+		d.Spec.Template.Spec.NodeSelector["nvidia.com/gpu.product"] != "NVIDIA-H800" ||
+		len(d.ManagedFields) != 0 ||
 		d.Annotations[lastAppliedConfigAnnotation] != "" || d.Annotations["keep"] != "yes" {
 		t.Fatalf("unexpected transformed Deployment: %+v", d)
 	}
@@ -279,11 +306,17 @@ func TestInferenceRouteWatchIndexAndSharedGateway(t *testing.T) {
 
 	targetSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "shared-llm", Namespace: "infer-shared"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
 	}
 	unrelatedSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "other-llm", Namespace: "infer-shared"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
 	}
 	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "tenant-route", Namespace: "tenant-a"},

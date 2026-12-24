@@ -1,5 +1,5 @@
 # Hardened SingleNode deployment with RollingUpdate bounds, PDB, NetworkPolicy,
-# remote storageUri, and KEDA scale-to-zero (HTTPScaledObject).
+# remote storageUri, safe PodSecurityContext, and KEDA scale-to-zero (HTTPScaledObject).
 # Multi-version canary traffic splitting is handled declaratively via InferenceRoute.
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
@@ -14,14 +14,18 @@ spec:
   modelSource:
     storageUri: hf://Qwen/Qwen3-8B
     fetcherImage: ghcr.io/example/storage-initializer:v1.0.0
-  topology:
-    mode: SingleNode
-    replicas: 2
-    tensorParallelSize: 1
-    resourcesPerWorker:
-      gpus: 1
-      cpu: "8"
-      memory: 32Gi
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+  roles:
+    - name: serving
+      workloadMode: SingleNode
+      replicas: 2
+      resources:
+        nvidia.com/gpu: "1"
+        cpu: "8"
+        memory: 32Gi
   rollout:
     maxSurge: 1
     maxUnavailable: 0

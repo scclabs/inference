@@ -39,7 +39,7 @@ const (
 )
 
 // PodHealthSummary aggregates structured root-cause diagnosis, preemption signals,
-// unschedulable queue signals, and isolated pod counts across all workload Pods.
+// unschedulable queue signals, worker counts, cold-start step, and isolated pod counts.
 type PodHealthSummary struct {
 	FailureCategory      string
 	FailureMessage       string
@@ -47,12 +47,16 @@ type PodHealthSummary struct {
 	Unschedulable        bool
 	UnschedulableMessage string
 	IsolatedPods         int32
+	StartingStep         string
+	WorkerSummary        *v1.WorkerSummary
 }
 
 // DiagnoseServicePods inspects workload Pods for container failure root causes,
-// Kubernetes DisruptionTarget preemption signals, and hardware fault isolation labels.
+// Kubernetes DisruptionTarget preemption signals, worker counts, starting step,
+// and hardware fault isolation labels.
 func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 	var summary PodHealthSummary
+	var ws v1.WorkerSummary
 	for i := range pods {
 		pod := &pods[i]
 		if !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
@@ -66,11 +70,23 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 				summary.Preempting = true
 			}
 		}
-		// Skip container crash/OOM diagnosis on intentionally terminating Pods
-		// (scale-down, TTL auto-stop, rolling updates) so SIGKILL (exit 137) during
-		// graceful shutdown is never misclassified as OOMKilled.
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
+		}
+		ws.Total++
+		switch pod.Status.Phase {
+		case corev1.PodPending:
+			ws.Pending++
+		case corev1.PodRunning:
+			ws.Running++
+			if isPodReady(pod) {
+				ws.Ready++
+			}
+		case corev1.PodFailed:
+			ws.Failed++
+		}
+		if step := derivePodStartingStep(pod); step != "" {
+			summary.StartingStep = mergeStartingStep(summary.StartingStep, step)
 		}
 		if !summary.Unschedulable {
 			if unsched, msg := podUnschedulable(pod); unsched {
@@ -86,7 +102,87 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 			summary.FailureMessage = msg
 		}
 	}
+	if ws.Total > 0 {
+		summary.WorkerSummary = &ws
+	}
 	return summary
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func derivePodStartingStep(pod *corev1.Pod) string {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		return ""
+	}
+	if pod.Status.Phase == corev1.PodRunning && isPodReady(pod) {
+		return ""
+	}
+	if pod.Spec.NodeName == "" {
+		return v1.StepAllocatingResources
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if w := cs.State.Waiting; w != nil {
+			if isImagePullReason(w.Reason) || w.Reason == "PullImage" {
+				return v1.StepPullingImage
+			}
+			if w.Reason == "ContainerCreating" || w.Reason == "PodInitializing" {
+				return v1.StepMountingStorage
+			}
+		}
+		if cs.State.Running != nil && !cs.Ready {
+			return v1.StepStartingContainers
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if w := cs.State.Waiting; w != nil {
+			if isImagePullReason(w.Reason) || w.Reason == "PullImage" {
+				return v1.StepPullingImage
+			}
+			if w.Reason == "ContainerCreating" {
+				return v1.StepMountingStorage
+			}
+			if w.Reason == "PodInitializing" {
+				return v1.StepStartingContainers
+			}
+		}
+	}
+	return v1.StepStartingContainers
+}
+
+func startingStepRank(step string) int {
+	switch step {
+	case v1.StepAllocatingResources:
+		return 1
+	case v1.StepPullingImage:
+		return 2
+	case v1.StepMountingStorage:
+		return 3
+	case v1.StepStartingContainers:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func mergeStartingStep(cur, next string) string {
+	if cur == "" {
+		return next
+	}
+	if next == "" {
+		return cur
+	}
+	// Report the earliest blocking step across pods (e.g. AllocatingResources < PullingImage < StartingContainers).
+	if startingStepRank(next) < startingStepRank(cur) {
+		return next
+	}
+	return cur
 }
 
 func diagnosePodContainers(pod *corev1.Pod) (string, string) {

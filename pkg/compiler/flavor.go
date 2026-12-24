@@ -22,7 +22,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	apiresource "k8s.io/apimachinery/pkg/api/resource"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
@@ -31,13 +30,14 @@ import (
 // template resolved from a ClusterInferenceFlavor (or an external spi.FlavorResolver).
 // It is expanded strictly in memory onto RolePlans without mutating user CRD specs.
 type FlavorSpec struct {
-	CPU           string
-	Memory        string
-	ShmRatio      string
-	Accelerator   *v1.AcceleratorSpec
-	NetworkDevice *v1.NetworkDeviceSpec
-	NodeSelector  map[string]string
-	Tolerations   []corev1.Toleration
+	Resources                 corev1.ResourceList
+	ResourceClaimTemplateName string
+	ShmRatio                  string
+	RDMAMode                  string
+	PodAnnotations            map[string]string
+	EnvOverrides              map[string]string
+	NodeSelector              map[string]string
+	Tolerations               []corev1.Toleration
 }
 
 // FlavorFromClusterInferenceFlavor converts a built-in ClusterInferenceFlavor into
@@ -47,20 +47,24 @@ func FlavorFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (FlavorSpec,
 		return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor is required")
 	}
 	spec := FlavorSpec{
-		CPU:          strings.TrimSpace(f.Spec.CPU),
-		Memory:       strings.TrimSpace(f.Spec.Memory),
-		ShmRatio:     strings.TrimSpace(f.Spec.ShmRatio),
-		NodeSelector: maps.Clone(f.Spec.NodeSelector),
-		Tolerations:  dedupeTolerations(f.Spec.Tolerations),
+		ResourceClaimTemplateName: strings.TrimSpace(f.Spec.ResourceClaimTemplateName),
+		ShmRatio:                  strings.TrimSpace(f.Spec.ShmRatio),
+		RDMAMode:                  strings.TrimSpace(f.Spec.RDMAMode),
+		PodAnnotations:            maps.Clone(f.Spec.PodAnnotations),
+		EnvOverrides:              maps.Clone(f.Spec.EnvOverrides),
+		NodeSelector:              maps.Clone(f.Spec.NodeSelector),
+		Tolerations:               dedupeTolerations(f.Spec.Tolerations),
 	}
-	if spec.CPU != "" {
-		if q, err := apiresource.ParseQuantity(spec.CPU); err != nil || q.Sign() <= 0 {
-			return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.cpu %q", f.Name, f.Spec.CPU)
-		}
-	}
-	if spec.Memory != "" {
-		if q, err := apiresource.ParseQuantity(spec.Memory); err != nil || q.Sign() <= 0 {
-			return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.memory %q", f.Name, f.Spec.Memory)
+	if len(f.Spec.Resources) > 0 {
+		spec.Resources = make(corev1.ResourceList, len(f.Spec.Resources))
+		for k, q := range f.Spec.Resources {
+			if strings.HasPrefix(strings.ToLower(string(k)), "hugepages-") {
+				return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor %s cannot request hugepages resource %q", f.Name, k)
+			}
+			if q.Sign() <= 0 {
+				return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor %s resource %q must be > 0", f.Name, k)
+			}
+			spec.Resources[k] = q.DeepCopy()
 		}
 	}
 	if spec.ShmRatio != "" {
@@ -69,86 +73,49 @@ func FlavorFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (FlavorSpec,
 				f.Name, f.Spec.ShmRatio, err)
 		}
 	}
-	if f.Spec.Accelerator != nil {
-		spec.Accelerator = f.Spec.Accelerator.DeepCopy()
-	}
-	if f.Spec.NetworkDevice != nil {
-		spec.NetworkDevice = f.Spec.NetworkDevice.DeepCopy()
+	if spec.RDMAMode != "" {
+		switch spec.RDMAMode {
+		case v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
+		default:
+			return FlavorSpec{}, fmt.Errorf("ClusterInferenceFlavor %s has invalid spec.rdmaMode %q",
+				f.Name, f.Spec.RDMAMode)
+		}
 	}
 	return spec, nil
 }
 
-// mergeWorkerResourcesWithFlavor combines a cluster FlavorSpec with per-role WorkerResources
-// in memory without mutating either input. Flavor defines compute/accelerator/fabric baseline;
-// explicit user overrides win on network annotations/envOverrides while preserving security invariants.
-func mergeWorkerResourcesWithFlavor(base v1.WorkerResources, flavor *FlavorSpec) v1.WorkerResources {
-	out := *base.DeepCopy()
-	if flavor == nil {
-		return out
-	}
-	if flavor.CPU != "" {
-		out.CPU = flavor.CPU
-	}
-	if flavor.Memory != "" {
-		out.Memory = flavor.Memory
-	}
-	if flavor.ShmRatio != "" {
-		out.ShmRatio = flavor.ShmRatio
-	}
-	if flavor.Accelerator != nil {
-		out.Accelerator = flavor.Accelerator.DeepCopy()
-	}
-	if flavor.NetworkDevice != nil {
-		if out.NetworkDevice == nil {
-			out.NetworkDevice = flavor.NetworkDevice.DeepCopy()
-		} else {
-			nd := out.NetworkDevice.DeepCopy()
-			// Cluster flavor defines authoritative fabric resource, count, mode, and CNI annotations
-			// so tenant specs cannot inflate fabric quotas or hijack flavor-curated Multus networks.
-			if flavor.NetworkDevice.ResourceName != "" {
-				nd.ResourceName = flavor.NetworkDevice.ResourceName
-			}
-			if flavor.NetworkDevice.Count > 0 {
-				nd.Count = flavor.NetworkDevice.Count
-			}
-			if flavor.NetworkDevice.Mode != "" {
-				nd.Mode = flavor.NetworkDevice.Mode
-			}
-			nd.Annotations = mergeStringMaps(nd.Annotations, flavor.NetworkDevice.Annotations)
-			nd.EnvOverrides = mergeStringMaps(flavor.NetworkDevice.EnvOverrides, nd.EnvOverrides)
-			out.NetworkDevice = nd
-		}
-	}
-	return out
-}
-
-// mergeRoleNodeSelector applies precedence:
-// user explicit spec.scheduling.nodeSelector > effective role/top flavor nodeSelector > accelerator product label.
-func mergeRoleNodeSelector(
-	userSelector map[string]string,
+func mergeRoleResourcesWithFlavor(
+	specRes corev1.ResourceList,
+	roleRes corev1.ResourceList,
 	flavor *FlavorSpec,
-	res v1.WorkerResources,
-) map[string]string {
-	var out map[string]string
-	if flavor != nil && len(flavor.NodeSelector) > 0 {
-		out = maps.Clone(flavor.NodeSelector)
+) corev1.ResourceList {
+	out := make(corev1.ResourceList, len(specRes)+len(roleRes)+4)
+	for k, q := range specRes {
+		out[k] = q.DeepCopy()
 	}
-	if len(userSelector) > 0 {
-		if out == nil {
-			out = make(map[string]string, len(userSelector))
+	for k, q := range roleRes {
+		out[k] = q.DeepCopy()
+	}
+	if flavor != nil {
+		// Prevent cross-key accelerator or fabric smuggling when a cluster-managed flavor
+		// governs the device class (e.g. flavor declares nvidia.com/gpu while tenant adds amd.com/gpu).
+		flavorAccName, _ := PrimaryAccelerator(flavor.Resources)
+		if flavorAccName != "" || flavor.ResourceClaimTemplateName != "" {
+			for k := range out {
+				if IsAcceleratorResourceName(string(k)) {
+					delete(out, k)
+				}
+			}
 		}
-		maps.Copy(out, userSelector)
-	}
-	if res.Accelerator != nil {
-		key := strings.TrimSpace(res.Accelerator.ProductLabelKey)
-		val := strings.TrimSpace(res.Accelerator.ProductLabelValue)
-		if key != "" && val != "" {
-			if out == nil {
-				out = map[string]string{}
+		if flavorFabName, _ := PrimaryFabric(flavor.Resources); flavorFabName != "" {
+			for k := range out {
+				if IsFabricResourceName(string(k)) {
+					delete(out, k)
+				}
 			}
-			if _, explicit := out[key]; !explicit {
-				out[key] = val
-			}
+		}
+		for k, q := range flavor.Resources {
+			out[k] = q.DeepCopy()
 		}
 	}
 	if len(out) == 0 {
@@ -157,14 +124,50 @@ func mergeRoleNodeSelector(
 	return out
 }
 
-func mergeRoleTolerations(userTols []corev1.Toleration, flavor *FlavorSpec) []corev1.Toleration {
-	merged := dedupeTolerations(userTols)
+// mergeRoleNodeSelector applies precedence:
+// role explicit nodeSelector > spec.scheduling.nodeSelector > effective role/top flavor nodeSelector.
+func mergeRoleNodeSelector(
+	specSelector map[string]string,
+	roleSelector map[string]string,
+	flavor *FlavorSpec,
+) map[string]string {
+	var out map[string]string
+	apply := func(m map[string]string) {
+		if len(m) == 0 {
+			return
+		}
+		if out == nil {
+			out = make(map[string]string, len(m))
+		}
+		maps.Copy(out, m)
+	}
 	if flavor != nil {
-		for i := range flavor.Tolerations {
-			if !containsToleration(merged, &flavor.Tolerations[i]) {
-				merged = append(merged, *flavor.Tolerations[i].DeepCopy())
+		apply(flavor.NodeSelector)
+	}
+	apply(specSelector)
+	apply(roleSelector)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeRoleTolerations(
+	specTols []corev1.Toleration,
+	roleTols []corev1.Toleration,
+	flavor *FlavorSpec,
+) []corev1.Toleration {
+	merged := dedupeTolerations(specTols)
+	appendUnique := func(src []corev1.Toleration) {
+		for i := range src {
+			if !containsToleration(merged, &src[i]) {
+				merged = append(merged, *src[i].DeepCopy())
 			}
 		}
+	}
+	appendUnique(roleTols)
+	if flavor != nil {
+		appendUnique(flavor.Tolerations)
 	}
 	if len(merged) == 0 {
 		return nil

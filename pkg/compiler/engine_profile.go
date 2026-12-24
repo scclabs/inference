@@ -48,14 +48,15 @@ type EngineCapabilities struct {
 	ExpertParallel       bool
 }
 
-// EngineRenderContext supplies resolved topology and model inputs to an EngineProfile.
+// EngineRenderContext supplies resolved role and model inputs to an EngineProfile.
 type EngineRenderContext struct {
-	Service     *v1.InferenceDeployment
-	ModelPath   string
-	ServingPort int32
-	TP          int32
-	PP          int32
-	Role        MultiNodeRole
+	Service        *v1.InferenceDeployment
+	ModelPath      string
+	ServingPort    int32
+	TP             int32
+	PP             int32
+	ExpertParallel bool
+	Role           MultiNodeRole
 }
 
 // EngineProfile describes how a concrete inference engine maps InferenceDeployment fields
@@ -72,7 +73,7 @@ type EngineProfile struct {
 	DefaultKVCachePromQL  func(svcName, namespace string) string
 	DefaultActivityPromQL func(window string) string
 	Capabilities          EngineCapabilities
-	// Custom indicates user-supplied command/args mode where capability checks are skipped.
+	// Custom indicates user-supplied command/args/script mode where capability checks are skipped.
 	Custom bool
 }
 
@@ -224,16 +225,17 @@ func normalizeEngineName(name string) string {
 
 // ValidateEngineProfileCapabilities ensures that high-level engine/cache fields are not
 // silently ignored when the selected EngineProfile does not support them and the user
-// has not explicitly overridden spec.engine.args.
+// has not explicitly overridden spec.engine.args or spec.engine.script.
 func ValidateEngineProfileCapabilities(svc *v1.InferenceDeployment, reg *EngineProfileRegistry) error {
-	if svc == nil || len(svc.Spec.Engine.Args) > 0 {
+	if svc == nil || len(svc.Spec.Engine.Args) > 0 || strings.TrimSpace(svc.Spec.Engine.Script) != "" {
 		return nil
 	}
 	profile, ok := resolveEngineProfile(svc, reg)
 	if !ok {
-		if len(svc.Spec.Engine.Command) == 0 && len(svc.Spec.Engine.Args) == 0 {
+		if len(svc.Spec.Engine.Command) == 0 && len(svc.Spec.Engine.Args) == 0 &&
+			strings.TrimSpace(svc.Spec.Engine.Script) == "" {
 			return fmt.Errorf(
-				"spec.engine.type %q is not a registered EngineProfile; register it or specify explicit command/args",
+				"spec.engine.type %q is not a registered EngineProfile; register it or specify explicit command/args/script",
 				svc.Spec.Engine.Type)
 		}
 		return nil
@@ -260,8 +262,11 @@ func ValidateEngineProfileCapabilities(svc *v1.InferenceDeployment, reg *EngineP
 	if svc.Spec.RoutingAndCache.CPUOffloadGiB > 0 && !caps.CPUOffload {
 		return fmt.Errorf("spec.routingAndCache.cpuOffloadGiB is not supported by engine profile %q", profile.Name)
 	}
-	if svc.Spec.Topology.ExpertParallel && !caps.ExpertParallel {
-		return fmt.Errorf("spec.topology.expertParallel is not supported by engine profile %q", profile.Name)
+	for i, r := range svc.Spec.Roles {
+		if r.Parallelism != nil && r.Parallelism.ExpertParallel && !caps.ExpertParallel {
+			return fmt.Errorf("spec.roles[%d].parallelism.expertParallel is not supported by engine profile %q",
+				i, profile.Name)
+		}
 	}
 	return nil
 }
@@ -275,7 +280,7 @@ func buildVLLMCommonArgs(ctx EngineRenderContext) []string {
 		"--tensor-parallel-size=" + strconv.Itoa(int(ctx.TP)),
 		"--pipeline-parallel-size=" + strconv.Itoa(int(ctx.PP)),
 	}
-	if svc.Spec.Topology.ExpertParallel {
+	if ctx.ExpertParallel {
 		args = append(args, "--enable-expert-parallel")
 	}
 	if svc.Spec.Engine.MaxModelLen > 0 {

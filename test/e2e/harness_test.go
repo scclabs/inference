@@ -189,6 +189,7 @@ allowTenantHostNetwork: false
 allowCustomPrometheusAddress: false
 allowCustomMetricQueries: false
 requireSecretMountLabel: true
+requireNonRoot: true
 enforceCSIDriverAllowlist: true
 allowedEngineImagePrefixes: "vllm/,lmsysorg/,ghcr.io/trusted/,nvcr.io/"
 allowedSidecarImagePrefixes: "ghcr.io/trusted/,ghcr.io/llm-d/"

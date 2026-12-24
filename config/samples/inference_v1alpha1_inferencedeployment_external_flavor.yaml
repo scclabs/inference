@@ -18,5 +18,7 @@ spec:
       apiGroup: registry.example.com
       kind: ClusterModel
       name: qwen3-32b-instruct-bf16
-  topology:
-    mode: SingleNode
+  roles:
+    - name: serving
+      workloadMode: SingleNode
+      replicas: 1

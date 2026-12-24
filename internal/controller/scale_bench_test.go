@@ -107,6 +107,7 @@ func makeBenchInferenceDeployments(n int) []client.Object {
 			Spec: v1.InferenceDeploymentSpec{
 				FlavorRef: &v1.TypedObjectRef{Name: flavor},
 				Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+				Roles:     []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			},
 		}
 	}

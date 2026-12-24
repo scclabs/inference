@@ -39,6 +39,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -75,7 +76,7 @@ func TestE2E_ConcurrentMutationsAndConflictConvergence(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("burst-%d", idx), Namespace: ns},
 				Spec: v1.InferenceDeploymentSpec{
 					Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-					Topology:        v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 1},
+					Roles:           []v1.RoleSpec{{Name: "serving", WorkloadMode: v1.RoleWorkloadSingleNode, Replicas: 1}},
 					RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 				},
 			}
@@ -112,7 +113,7 @@ func TestE2E_ConcurrentMutationsAndConflictConvergence(t *testing.T) {
 					}
 					cur.Annotations[v1.AnnotationLastActiveAt] = time.Now().UTC().Format(time.RFC3339)
 					if worker%2 == 0 {
-						cur.Spec.Topology.Replicas = int32(1 + (iter % 3))
+						cur.Spec.Roles[0].Replicas = int32(1 + (iter % 3))
 					}
 					if err := sharedSuite.cl.Update(ctx, &cur); err == nil || !apierrors.IsConflict(err) {
 						break
@@ -129,7 +130,7 @@ func TestE2E_ConcurrentMutationsAndConflictConvergence(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, hotKey, &cur); err != nil {
 			return err
 		}
-		cur.Spec.Topology.Replicas = 3
+		cur.Spec.Roles[0].Replicas = 3
 		cur.Spec.Engine.Image = "vllm/vllm-openai:v0.9.4"
 		return sharedSuite.cl.Update(ctx, &cur)
 	})
@@ -160,10 +161,20 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 	ctx := context.Background()
 	ns := sharedSuite.newNamespace(t, "prune")
 
-	// Pre-create an UNOWNED foreign Deployment with colliding name "<name>-pd-router".
+	// Pre-create an UNOWNED foreign Deployment with colliding name "<name>-router" and
+	// matching deployment labels (but NO OwnerReference) to verify orphan pruning never deletes foreign objects.
 	const name = "full-prune"
+	foreignRouterName := compiler.RoleDeploymentName(name, "router", false)
 	foreignRouter := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: compiler.PDRouterName(name), Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      foreignRouterName,
+			Namespace: ns,
+			Labels: map[string]string{
+				"foreign":          "yes",
+				v1.LabelManagedBy:  v1.ManagedBy,
+				v1.LabelDeployment: name,
+			},
+		},
 		Spec: appsv1.DeploymentSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"foreign": "yes"}},
 			Template: corev1.PodTemplateSpec{
@@ -181,7 +192,8 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-			Topology:        v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 1},
+			Roles:           []v1.RoleSpec{{Name: "serving", WorkloadMode: v1.RoleWorkloadSingleNode, Replicas: 1}},
+			Ports:           []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, AppProtocol: "http", Expose: true}},
 			Discovery:       &v1.InferDiscoverySpec{HeadlessService: true},
 			Availability:    &v1.InferAvailabilitySpec{PDB: &v1.InferPDBSpec{Enabled: true, MinAvailable: "1"}},
 			NetworkPolicy:   &v1.InferNetworkPolicySpec{Enabled: true},
@@ -204,6 +216,7 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 	}
 	key := types.NamespacedName{Namespace: ns, Name: name}
 	eppKey := types.NamespacedName{Namespace: ns, Name: compiler.EPPName(name)}
+	metricsSvcName := compiler.ExposedPortServiceName(name, "serving", true, "metrics")
 
 	// 1. Verify every child resource is created AND carries controller OwnerReference.
 	eventually(t, defaultE2ETimeout, "all optional feature resources created with OwnerReferences", func() error {
@@ -221,10 +234,15 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 			return err
 		}
 		assertOwnedBy(t, &eppDep, owner.UID, owner.Name)
+		var metricsSvc corev1.Service
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: metricsSvcName}, &metricsSvc); err != nil {
+			return err
+		}
+		assertOwnedBy(t, &metricsSvc, owner.UID, owner.Name)
 		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.WorkersHeadlessServiceName(name)}, &corev1.Service{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(name, "serving")}, &policyv1.PodDisruptionBudget{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(name, "serving", true)}, &policyv1.PodDisruptionBudget{}); err != nil {
 			return err
 		}
 		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(name)}, &networkingv1.NetworkPolicy{}); err != nil {
@@ -262,6 +280,7 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 		cur.Spec.RoutingAndCache.EPPMode = v1.EPPModeDisabled
 		cur.Spec.RoutingAndCache.Priority = nil
 		cur.Spec.Expose.Enabled = false
+		cur.Spec.Ports = nil
 		cur.Spec.Discovery.HeadlessService = false
 		cur.Spec.Availability.PDB.Enabled = false
 		cur.Spec.NetworkPolicy.Enabled = false
@@ -277,8 +296,9 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 			mustBeNotFound(ctx, sharedSuite.cl, &corev1.ServiceAccount{}, ns, compiler.EPPName(name)),
 			mustBeNotFound(ctx, sharedSuite.cl, &rbacv1.Role{}, ns, compiler.EPPName(name)),
 			mustBeNotFound(ctx, sharedSuite.cl, &rbacv1.RoleBinding{}, ns, compiler.EPPName(name)),
+			mustBeNotFound(ctx, sharedSuite.cl, &corev1.Service{}, ns, metricsSvcName),
 			mustBeNotFound(ctx, sharedSuite.cl, &corev1.Service{}, ns, compiler.WorkersHeadlessServiceName(name)),
-			mustBeNotFound(ctx, sharedSuite.cl, &policyv1.PodDisruptionBudget{}, ns, compiler.PDBName(name, "serving")),
+			mustBeNotFound(ctx, sharedSuite.cl, &policyv1.PodDisruptionBudget{}, ns, compiler.PDBName(name, "serving", true)),
 			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, compiler.NetworkPolicyName(name)),
 			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, compiler.EPPNetworkPolicyName(name)),
 			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferencePoolGVK, ns, compiler.InferencePoolName(name)),
@@ -305,8 +325,8 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 
 	// 3. Verify the UNOWNED foreign Deployment was NEVER touched!
 	var stillForeign appsv1.Deployment
-	if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDRouterName(name)}, &stillForeign); err != nil {
-		t.Fatalf("unowned foreign Deployment %s was wrongly deleted: %v", compiler.PDRouterName(name), err)
+	if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: foreignRouterName}, &stillForeign); err != nil {
+		t.Fatalf("unowned foreign Deployment %s was wrongly deleted: %v", foreignRouterName, err)
 	}
 
 	// 4. Delete parent InferenceDeployment -> verify zero metric residue!
@@ -433,8 +453,11 @@ func TestE2E_DependencyTimeoutDisconnectAndRecovery(t *testing.T) {
 				return compiler.FlavorSpec{}, "", errors.New("external flavor API connection refused")
 			}
 			return compiler.FlavorSpec{
-				CPU: "16", Memory: "64Gi",
-				Accelerator: &v1.AcceleratorSpec{ResourceName: "nvidia.com/gpu", Count: 1},
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:                    resource.MustParse("16"),
+					corev1.ResourceMemory:                 resource.MustParse("64Gi"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+				},
 			}, "rv-ok", nil
 		},
 	}
@@ -473,6 +496,7 @@ func TestE2E_DependencyTimeoutDisconnectAndRecovery(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "idle-probe-svc", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: &idleSec},
 		},
@@ -569,6 +593,7 @@ func TestE2E_DependencyTimeoutDisconnectAndRecovery(t *testing.T) {
 				ExternalRef: &v1.ExternalModelRef{APIGroup: "registry.example.com", Kind: "ExtModel", Name: "m1"},
 			},
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -594,7 +619,7 @@ func TestE2E_DependencyTimeoutDisconnectAndRecovery(t *testing.T) {
 		if err := cl.Get(ctx, spiKey, &cur); err != nil {
 			return err
 		}
-		cur.Spec.Topology.Replicas = 1
+		cur.Spec.Roles[0].Replicas = 1
 		if cur.Annotations == nil {
 			cur.Annotations = map[string]string{}
 		}
@@ -629,7 +654,7 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "survive-crash", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-			Topology:        v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 2},
+			Roles:           []v1.RoleSpec{{Name: "serving", WorkloadMode: v1.RoleWorkloadSingleNode, Replicas: 2}},
 			NetworkPolicy:   &v1.InferNetworkPolicySpec{Enabled: true},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
@@ -638,6 +663,7 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "deleted-offline", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -849,6 +875,7 @@ func TestE2E_HorizontalShardingAndCrossShardRoute(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+				Roles:           []v1.RoleSpec{{Name: "serving"}},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			},
 		}

@@ -153,7 +153,6 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 			t.Fatalf("get minimal InferenceDeployment: %v", err)
 		}
 		want := map[string]string{
-			"spec.desiredState":              "Running",
 			"spec.engine.type":               "vllm",
 			"spec.scheduling.capacityPolicy": "Guaranteed",
 		}
@@ -168,11 +167,18 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 				t.Errorf("%s = %q, want default %q", path, got, value)
 			}
 		}
+		roles, found, err := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		if err != nil || !found || len(roles) != 1 {
+			t.Fatalf("expected 1 role on minimal InferenceDeployment, got found=%v len=%d err=%v", found, len(roles), err)
+		}
+		r0, _ := roles[0].(map[string]any)
+		if r0["kind"] != "Serving" || r0["workloadMode"] != "Auto" || r0["replicas"] != int64(1) {
+			t.Errorf("unexpected role defaults: %+v", r0)
+		}
 	})
 
-	// Negative controls: the same client must reject objects that violate the schema,
-	// otherwise the positive results above would prove nothing.
-	t.Run("rejects InferenceDeployment without engine.image", func(t *testing.T) {
+	// Negative controls: the same client must reject objects that violate the CRD CEL & schema rules.
+	t.Run("rejects InferenceDeployment without engine.image or role.image", func(t *testing.T) {
 		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
 		obj.SetName("invalid-no-image")
 		if err := unstructured.SetNestedField(obj.Object, map[string]any{}, "spec", "engine"); err != nil {
@@ -180,7 +186,33 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 		}
 		err := c.Create(ctx, obj)
 		if !apierrors.IsInvalid(err) {
-			t.Fatalf("expected Invalid error for missing engine.image, got: %v", err)
+			t.Fatalf("expected Invalid error for missing image, got: %v", err)
+		}
+	})
+
+	t.Run("rejects InferenceDeployment with reserved podLabel prefix", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-reserved-label")
+		if err := unstructured.SetNestedStringMap(obj.Object, map[string]string{
+			"inference.scclabs.dev/serving": "true",
+		}, "spec", "podLabels"); err != nil {
+			t.Fatalf("set podLabels: %v", err)
+		}
+		err := c.Create(ctx, obj)
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for reserved podLabel prefix, got: %v", err)
+		}
+	})
+
+	t.Run("rejects InferenceDeployment with empty roles", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-no-roles")
+		if err := unstructured.SetNestedSlice(obj.Object, []any{}, "spec", "roles"); err != nil {
+			t.Fatalf("set roles: %v", err)
+		}
+		err := c.Create(ctx, obj)
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for empty roles, got: %v", err)
 		}
 	})
 

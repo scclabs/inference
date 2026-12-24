@@ -23,10 +23,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
+
+func testResourceList(kv ...string) corev1.ResourceList {
+	out := make(corev1.ResourceList, len(kv)/2)
+	for i := 0; i+1 < len(kv); i += 2 {
+		out[corev1.ResourceName(kv[i])] = resource.MustParse(kv[i+1])
+	}
+	return out
+}
 
 func testCompileDeployments(t *testing.T, svc *v1.InferenceDeployment, mount ModelMountSpec, opts RenderOptions) []*appsv1.Deployment {
 	t.Helper()
@@ -58,11 +67,11 @@ func testCompileLWS(t *testing.T, svc *v1.InferenceDeployment, mount ModelMountS
 }
 
 func testRenderServingService(svc *v1.InferenceDeployment) *corev1.Service {
-	return renderServingService(svc, RevisionHash(svc), RenderOptions{})
+	return renderServingService(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
 }
 
 func testRenderInferencePool(svc *v1.InferenceDeployment, mode v1.EPPMode) *unstructured.Unstructured {
-	return renderInferencePool(svc, mode)
+	return renderInferencePool(svc, BuildRolePlans(svc), mode)
 }
 
 func testRenderNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPolicy {

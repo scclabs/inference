@@ -23,8 +23,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -130,11 +132,14 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 					Type:  v1.EngineVLLM,
 					Image: testEngineImage,
 				},
-				Topology: v1.InferTopologySpec{
-					Mode:               v1.TopologySingleNode,
-					Replicas:           1,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1))},
-				},
+				Roles: []v1.RoleSpec{{
+					Name:     "serving",
+					Kind:     v1.RoleKindServing,
+					Replicas: 1,
+					Resources: corev1.ResourceList{
+						"nvidia.com/gpu": resource.MustParse("1"),
+					},
+				}},
 				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 2},
 			},
 		}

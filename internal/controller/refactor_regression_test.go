@@ -57,6 +57,7 @@ func TestHeartbeatIsolationFromFingerprintAndRouteWatch(t *testing.T) {
 		},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -117,6 +118,7 @@ func TestDriftHealForcesReapplyEvenWhenSpecHashMatchesRACE02(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "drift-svc", Namespace: "team-a", UID: "uid-drift", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -162,10 +164,9 @@ func TestDisaggregatedPerRoleReadinessAndScaledToZeroReadySinceAndPreemptionEven
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Topology: v1.InferTopologySpec{
-				Mode:        v1.TopologyDisaggregated,
-				PrefillPool: &v1.InferDisaggRoleSpec{Replicas: 2},
-				DecodePool:  &v1.InferDisaggRoleSpec{Replicas: 2},
+			Roles: []v1.RoleSpec{
+				{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
+				{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 2},
 			},
 		},
 	}
@@ -204,6 +205,7 @@ func TestDisaggregatedPerRoleReadinessAndScaledToZeroReadySinceAndPreemptionEven
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-err04", Namespace: "ai", UID: "uid-s2z", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Autoscaling:     &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
 		},
@@ -227,6 +229,7 @@ func TestDisaggregatedPerRoleReadinessAndScaledToZeroReadySinceAndPreemptionEven
 		ObjectMeta: metav1.ObjectMeta{Name: "spot-err06", Namespace: "ai", UID: "uid-spot", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Scheduling:      v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
 		},
@@ -306,6 +309,7 @@ func TestEPPModeDedicatedToDisabledPrunesAllEPPResources(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "epp-prune", Namespace: "ai", UID: "uid-epp", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDedicated},
 		},
 	}
@@ -364,8 +368,8 @@ func TestKEDAAutoscaledReplicasPreservedAcrossUpdatesAndStopResumeRACE03(t *test
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "keda-svc", Namespace: "ai", UID: "uid-keda", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState:    v1.DesiredStateRunning,
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Autoscaling: &v1.AutoscalingSpec{
 				MinReplicas:                &minRep,
@@ -418,7 +422,7 @@ func TestKEDAAutoscaledReplicasPreservedAcrossUpdatesAndStopResumeRACE03(t *test
 
 	// 4. Stop -> scales down to 0 cleanly; Resume -> restores minReplicas=2 cleanly.
 	_ = cl.Get(ctx, req.NamespacedName, &cur)
-	cur.Spec.DesiredState = v1.DesiredStateStopped
+	cur.Spec.Suspend = true
 	cur.Generation = 3
 	_ = cl.Update(ctx, &cur)
 	if _, err := r.Reconcile(ctx, req); err != nil {
@@ -430,7 +434,7 @@ func TestKEDAAutoscaledReplicasPreservedAcrossUpdatesAndStopResumeRACE03(t *test
 	}
 
 	_ = cl.Get(ctx, req.NamespacedName, &cur)
-	cur.Spec.DesiredState = v1.DesiredStateRunning
+	cur.Spec.Suspend = false
 	cur.Generation = 4
 	_ = cl.Update(ctx, &cur)
 	if _, err := r.Reconcile(ctx, req); err != nil {

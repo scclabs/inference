@@ -53,14 +53,13 @@ var _ = Describe("Recommended features envtest", func() {
 		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: v1.InferenceDeploymentSpec{
-				DesiredState: v1.DesiredStateRunning,
-				ModelSource:  v1.ModelSource{StorageURI: "s3://bucket/qwen"},
-				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
-				Topology:     v1.InferTopologySpec{Mode: v1.TopologySingleNode, Replicas: 2},
+				ModelSource: v1.ModelSource{StorageURI: "s3://bucket/qwen"},
+				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
+				Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
 				Availability: &v1.InferAvailabilitySpec{
 					PDB: &v1.InferPDBSpec{Enabled: true, MinAvailable: "1"},
 				},
-				ExtraPorts: []v1.InferPort{{Name: "nixl", Port: 29500}},
+				Ports: []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
 				NetworkPolicy: &v1.InferNetworkPolicySpec{
 					Enabled:                  true,
 					AllowedIngressNamespaces: []string{"gateway-ns"},
@@ -86,7 +85,7 @@ var _ = Describe("Recommended features envtest", func() {
 
 		Eventually(func(g Gomega) {
 			var pdb policyv1.PodDisruptionBudget
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving")}, &pdb)).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving", true)}, &pdb)).To(Succeed())
 			var np networkingv1.NetworkPolicy
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np)).To(Succeed())
 			var eppNP networkingv1.NetworkPolicy
@@ -108,7 +107,7 @@ var _ = Describe("Recommended features envtest", func() {
 
 		Eventually(func(g Gomega) {
 			var pdb policyv1.PodDisruptionBudget
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving")}, &pdb))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving", true)}, &pdb))).To(BeTrue())
 			var np networkingv1.NetworkPolicy
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np))).To(BeTrue())
 			var eppNP networkingv1.NetworkPolicy
@@ -122,10 +121,10 @@ var _ = Describe("Recommended features envtest", func() {
 		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 			Spec: v1.InferenceDeploymentSpec{
-				DesiredState: v1.DesiredStateRunning,
-				ModelSource:  v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models"}},
-				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
-				Autoscaling:  &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
+				ModelSource: v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models"}},
+				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
+				Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
@@ -148,15 +147,20 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{Name: "h800-8x"},
 			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+			Roles:     []v1.RoleSpec{{Name: "serving"}},
 		},
 	}
 	if err := (&InferenceDeploymentDefaulter{}).Default(ctx, svc); err != nil {
 		t.Fatalf("Default: %v", err)
 	}
-	if svc.Spec.DesiredState != v1.DesiredStateRunning ||
+	if svc.Spec.Suspend ||
 		svc.Spec.Engine.Type != v1.EngineVLLM ||
 		svc.Spec.Scheduling.CapacityPolicy != v1.CapacityPolicyGuaranteed ||
-		svc.Spec.Topology.ResourcesPerWorker.GPUs != nil {
+		svc.Spec.Roles[0].Kind != v1.RoleKindServing ||
+		svc.Spec.Roles[0].WorkloadMode != v1.RoleWorkloadAuto ||
+		svc.Spec.Roles[0].Replicas != 1 ||
+		len(svc.Spec.Resources) != 0 ||
+		len(svc.Spec.Roles[0].Resources) != 0 {
 		t.Errorf("unexpected defaulted svc: %+v", svc.Spec)
 	}
 

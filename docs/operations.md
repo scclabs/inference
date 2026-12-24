@@ -6,9 +6,12 @@
 kubectl get cif,ideploy,iroute -A
 kubectl get ideploy <name> -o jsonpath='{.status}' | jq .
 kubectl get ideploy <name> -o jsonpath='{.status.roles}' | jq .
+kubectl get ideploy <name> -o jsonpath='{.status.endpoints}' | jq .
+kubectl get ideploy <name> -o jsonpath='{.status.workerSummary}' | jq .
 kubectl get podgroups.scheduling.volcano.sh -A
 kubectl get inferencepools.inference.networking.k8s.io -A
 kubectl get httproutes.gateway.networking.k8s.io -A
+kubectl get events --field-selector reason=SuspectedNodeFault -A
 ```
 
 > Manager 默认输出生产 JSON 结构化采样日志（本地调试可传 `--zap-devel=true`）。
@@ -30,17 +33,19 @@ kubectl get httproutes.gateway.networking.k8s.io -A
 
 | 现象 | 排查方向 |
 | --- | --- |
-| `phase=Queued`（`Ready=False / Unschedulable`） | 节点资源不足或 Gang `PodGroup` 尚未成组就绪，查看 `status.roles[]` 与 Pod 调度事件 |
+| `phase=Queued`（`Ready=False / Unschedulable`） | 节点资源不足或 Gang `PodGroup` 尚未成组就绪，查看 `status.workerSummary`、`status.roles[]` 与 Pod 调度事件 |
+| `phase=Starting` 且停留在某个 `status.startingStep` | 按细分阶段定位：`AllocatingResources`（等待调度/配额）、`PullingImage`（拉取镜像慢或受限）、`MountingStorage`（等待 PVC/CSI/Model 初始化挂载）、`StartingContainers`（原生 Sidecar `readyCheck` 或主引擎加载权重中） |
 | `phase=Degraded` 且 `status.failureDiagnosis` 非空 | 查看 `WorkloadDiagnosis` Condition（区分 `OOMKilled`、`ImagePullFailure`、`InitContainerFailed`、`EngineCrash`） |
 | `phase=Preempting` | Pod 收到 `DisruptionTarget` 或 Spot 节点出现抢占/不可调度污点；配置 `InferenceRoute.spec.fallbackDeploymentRef` 后自动 100% 切流 |
-| `HardwareHealth=False` 且 `status.isolatedPods > 0` | 宿主机触发 GPU/RDMA 故障 Condition 或坏卡污点，算子已自动摘除故障 Pod 流量（开启 `autoEvict` 时自动重建） |
-| `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 或真实闲置 `idleStopSeconds` 停机；外部网关心跳可通过注解 `inference.scclabs.dev/last-active-at` 续期（不触发子对象重写），或开启 `--enable-prometheus-activity-probe` |
+| `HardwareHealth=False` 且 `status.isolatedPods > 0` | 宿主机触发 GPU/RDMA 故障 Condition 或坏卡污点，算子已自动摘除故障 Pod 流量并向 `Node` 发射标准 `SuspectedNodeFault` Warning Event（开启 `autoEvict` 时自动重建） |
+| `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 或真实闲置 `idleStopSeconds` 停机（或在用户主动设置 `spec.suspend=true` 后停止）；外部网关心跳可通过注解 `inference.scclabs.dev/last-active-at` 续期（不触发子对象重写），或开启 `--enable-prometheus-activity-probe` |
+| `status.resolvedTotalGPUs` 或 `status.roles[].gpuType` 与预期不符 | 控制器直接从已渲染/经外部 Webhook 变更后的 `Deployment`/`LWS` 模板回读 `resources` 与 `nodeSelector`；检查 `flavorRef`、角色 `resources` 或外部 Mutating Webhook 注入结果 |
 | `InferencePoolReady=True`（`EPPDisabled`）或 `InferencePoolReady=False`（`InferencePoolCRDAbsent`） | `eppMode=Disabled` 时上报 `InferencePoolReady=True (EPPDisabled)` 并直连主 `Service`；未安装 GAIE CRD 时上报 `InferencePoolReady=False (InferencePoolCRDAbsent)` |
 | `ExposeReady=False` 或 `InferenceRoute Ready=False`（`GatewayRefRequired`） | 既未在 CR 中配置 `gatewayRef.name` 也未在 Manager 配置 `--default-gateway-name` |
 | `InferenceRoute` `phase=Degraded`（`NoAvailableBackends`）或 `BackendsReady=False`（`BackendsMissing`） | 所引用的全部主后端 `InferenceDeployment` 均不存在时进入 `Degraded / NoAvailableBackends`；部分后端缺失时上报 `BackendsReady=False / BackendsMissing` |
 | `ExposureConflict=True`（`DuplicateSingleServiceExposure`） | `InferenceRoute` 引用的后端 `InferenceDeployment` 同时开启了重叠网关与模型名的 `spec.expose`；请关闭单池 `spec.expose` 交由 `InferenceRoute` 统一接管 |
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装对应 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
 | `AutoscalingReady=False`（`KEDACRDAbsent` / `KEDAHTTPAddOnCRDAbsent`） | 集群未安装 KEDA `ScaledObject` 或 HTTP Add-on `HTTPScaledObject` CRD，算子不会回退到无效的 CPU HPA |
-| `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable`） | 检查 `spec.flavorRef` 对应的 `ClusterInferenceFlavor` 是否存在，或外部 `apiGroup/kind`（错误消息含 `UnsupportedFlavorKind`）是否已通过 `pkg/spi` 注册自定义 `FlavorResolver` |
+| `phase=Degraded` 且 `FlavorReady=False`（`FlavorUnavailable`） | 检查 `spec.flavorRef` / `roles[].flavorRef` 对应的 `ClusterInferenceFlavor` 是否存在，或外部 `apiGroup/kind` 是否已通过 `pkg/spi` 注册自定义 `FlavorResolver` |
 | `phase=Degraded` 且 `CacheReady=False`（`ModelSourceUnavailable` / `UnsupportedModelKind`） | 检查自定义 `ModelSourceResolver` 或改用内置 `modelSource.{ociImage,pvc,storageUri}` |
 | `CrossNamespaceDenied` | 在目标对象加 `inference.scclabs.dev/allow-cross-namespace: "true"` 或配置目标命名空间、且 `to[].kind` 与实际后端类型匹配的 Gateway API `ReferenceGrant` |

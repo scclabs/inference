@@ -65,6 +65,13 @@ func recordEvent(rec events.EventRecorder, obj runtime.Object, eventType, reason
 	rec.Eventf(obj, nil, eventType, reason, action, "%s", message)
 }
 
+func recordRelatedEvent(rec events.EventRecorder, obj, related runtime.Object, eventType, reason, action, message string) {
+	if rec == nil || obj == nil {
+		return
+	}
+	rec.Eventf(obj, related, eventType, reason, action, "%s", message)
+}
+
 func controllerOptions(maxConcurrent int) ctrlcontroller.Options {
 	if maxConcurrent <= 0 {
 		return ctrlcontroller.Options{}

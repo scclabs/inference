@@ -23,8 +23,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -39,14 +41,18 @@ var _ = Describe("Model source gate", func() {
 		return &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: missingNS},
 			Spec: v1.InferenceDeploymentSpec{
-				DesiredState: v1.DesiredStateRunning,
-				ModelSource:  src,
-				Engine:       v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
-				Topology: v1.InferTopologySpec{
-					Mode:               v1.TopologySingleNode,
-					Replicas:           1,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1)), CPU: "4", Memory: "16Gi"},
-				},
+				ModelSource: src,
+				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+				Roles: []v1.RoleSpec{{
+					Name:     "serving",
+					Kind:     v1.RoleKindServing,
+					Replicas: 1,
+					Resources: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("4"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						"nvidia.com/gpu":      resource.MustParse("1"),
+					},
+				}},
 			},
 		}
 	}

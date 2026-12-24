@@ -18,6 +18,7 @@ package compiler
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,7 +32,7 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-// LeaderWorkerSetName returns the MultiNode workload name for svc.
+// LeaderWorkerSetName returns the primary MultiNode workload name for svc.
 func LeaderWorkerSetName(svcName string) string {
 	return svcName + "-lws"
 }
@@ -52,7 +53,7 @@ func renderWorkloadsFromPlans(
 	for _, rp := range plans {
 		omitReplicas := enableKEDA && rp.Autoscaling != nil && existingAutoscaled[rp.WorkloadName]
 		if !rp.IsEngineWorker {
-			deps = append(deps, renderPDRouterDeployment(svc, rp, rev, opts))
+			deps = append(deps, renderRouterDeployment(svc, rp, plans, rev, opts, omitReplicas))
 			continue
 		}
 		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
@@ -75,37 +76,75 @@ func renderWorkloadsFromPlans(
 	return deps, lwsList, nil
 }
 
-func renderPDRouterDeployment(
+func renderRouterDeployment(
 	svc *v1.InferenceDeployment,
 	rp RolePlan,
+	allPlans []RolePlan,
 	rev string,
 	opts RenderOptions,
+	omitReplicas bool,
 ) *appsv1.Deployment {
-	routerCfg := svc.Spec.Topology.DisaggregatedRouter
-	replicas := rp.DesiredReplicas
-	img := strings.TrimSpace(routerCfg.Image)
+	var replicasPtr *int32
+	if !omitReplicas {
+		r := rp.DesiredReplicas
+		replicasPtr = &r
+	}
+	img := rp.Image
 	if img == "" {
 		img = svc.Spec.Engine.Image
 	}
 	port := EffectiveServingPort(svc)
-	labels := workloadLabelsWithOptions(svc, rolePDRouter, rev, opts)
-	labels[v1.LabelServing] = v1.LabelServingValue
+	baseLabels := workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts)
+	baseLabels[v1.LabelServing] = v1.LabelServingValue
 
-	prefillURL := fmt.Sprintf("http://%s.%s.svc:%d", PrefillServiceName(svc.Name), svc.Namespace, port)
-	decodeURL := fmt.Sprintf("http://%s.%s.svc:%d", DecodeServiceName(svc.Name), svc.Namespace, port)
-	env := []corev1.EnvVar{
-		{Name: envInferenceName, Value: svc.Name},
-		{Name: envInferenceNamespace, Value: svc.Namespace},
-		{Name: envInferenceRole, Value: rolePDRouter},
-		{Name: envInferenceServingPort, Value: strconv.Itoa(int(port))},
-		{Name: "PREFILL_SERVICE_URL", Value: prefillURL},
-		{Name: "DECODE_SERVICE_URL", Value: decodeURL},
+	podLabels := maps.Clone(rp.PodLabels)
+	if podLabels == nil {
+		podLabels = make(map[string]string, len(baseLabels))
 	}
-	if svc.Spec.Topology.KVTransferBackend != "" {
-		env = append(env, corev1.EnvVar{
-			Name:  "KV_TRANSFER_BACKEND",
-			Value: svc.Spec.Topology.KVTransferBackend,
-		})
+	maps.Copy(podLabels, baseLabels)
+
+	env := make([]corev1.EnvVar, 0, len(rp.Env)+10)
+	userNames := make(map[string]struct{}, len(rp.Env))
+	for _, ev := range rp.Env {
+		userNames[ev.Name] = struct{}{}
+		env = append(env, ev)
+	}
+	addDefaultEnv := func(name, val string) {
+		if _, exists := userNames[name]; !exists {
+			userNames[name] = struct{}{}
+			env = append(env, corev1.EnvVar{Name: name, Value: val})
+		}
+	}
+	addDefaultEnv(envInferenceName, svc.Name)
+	addDefaultEnv(envInferenceNamespace, svc.Namespace)
+	addDefaultEnv(envInferenceRole, rp.Role)
+	addDefaultEnv(envInferenceRoleKind, strings.ToLower(string(rp.Kind)))
+	addDefaultEnv(envInferenceServingPort, strconv.Itoa(int(port)))
+
+	var prefillURL, decodeURL string
+	for _, peer := range allPlans {
+		if !peer.IsEngineWorker {
+			continue
+		}
+		url := fmt.Sprintf("http://%s.%s.svc:%d", peer.ServiceName, svc.Namespace, port)
+		if peer.Kind == v1.RoleKindPrefill && prefillURL == "" {
+			prefillURL = url
+		}
+		if peer.Kind == v1.RoleKindDecode && decodeURL == "" {
+			decodeURL = url
+		}
+		envPrefix := strings.ToUpper(strings.ReplaceAll(peer.Role, "-", "_"))
+		addDefaultEnv(envPrefix+"_SERVICE_URL", url)
+	}
+	if prefillURL != "" {
+		addDefaultEnv("PREFILL_SERVICE_URL", prefillURL)
+	}
+	if decodeURL != "" {
+		addDefaultEnv("DECODE_SERVICE_URL", decodeURL)
+	}
+	if svc.Spec.KVTransferBackend != "" {
+		addDefaultEnv("KV_TRANSFER_BACKEND", svc.Spec.KVTransferBackend)
+		addDefaultEnv(envInferenceKVTransferBackend, svc.Spec.KVTransferBackend)
 	}
 
 	res := corev1.ResourceRequirements{
@@ -118,25 +157,37 @@ func renderPDRouterDeployment(
 			corev1.ResourceMemory: resource.MustParse("1Gi"),
 		},
 	}
-	if routerCfg.Resources != nil {
-		res = *routerCfg.Resources.DeepCopy()
+	if len(rp.Resources) > 0 {
+		req := make(corev1.ResourceList, len(rp.Resources))
+		lim := make(corev1.ResourceList, len(rp.Resources))
+		for k, q := range rp.Resources {
+			req[k] = q.DeepCopy()
+			lim[k] = q.DeepCopy()
+		}
+		res = corev1.ResourceRequirements{Requests: req, Limits: lim}
+	}
+
+	cmd, args := resolveExecSpec(rp.Command, rp.Args, rp.Script)
+	if rp.Script == "" && len(rp.ExtraArgs) > 0 {
+		args = append(args, rp.ExtraArgs...)
 	}
 
 	readiness, startup, liveness := engineHTTPProbesWithRegistry(svc, opts.EngineProfiles)
+	ports := buildWorkerContainerPorts(svc, rp)
 	container := corev1.Container{
-		Name:           "pd-router",
-		Image:          img,
-		Args:           slices.Clone(routerCfg.ExtraArgs),
-		Env:            env,
-		Resources:      res,
-		ReadinessProbe: readiness,
-		StartupProbe:   startup,
-		LivenessProbe:  liveness,
-		Ports: []corev1.ContainerPort{{
-			Name:          portNameHTTP,
-			ContainerPort: port,
-			Protocol:      corev1.ProtocolTCP,
-		}},
+		Name:            rp.Role,
+		Image:           img,
+		ImagePullPolicy: svc.Spec.Engine.ImagePullPolicy,
+		Command:         cmd,
+		Args:            args,
+		WorkingDir:      rp.WorkingDir,
+		Env:             env,
+		EnvFrom:         slices.Clone(rp.EnvFrom),
+		Resources:       res,
+		ReadinessProbe:  readiness,
+		StartupProbe:    startup,
+		LivenessProbe:   liveness,
+		Ports:           ports,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
@@ -150,33 +201,42 @@ func renderPDRouterDeployment(
 		AutomountServiceAccountToken:  new(false),
 		ImagePullSecrets:              svc.Spec.Engine.ImagePullSecrets,
 		TerminationGracePeriodSeconds: resolveTerminationGracePeriod(svc),
-		SecurityContext: &corev1.PodSecurityContext{
-			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		},
-		Containers: []corev1.Container{container},
+		SecurityContext:               buildPodSecurityContext(svc.Spec.SecurityContext),
+		Containers:                    []corev1.Container{container},
+	}
+	if len(rp.NodeSelector) > 0 {
+		podSpec.NodeSelector = rp.NodeSelector
+	}
+	if len(rp.Tolerations) > 0 {
+		podSpec.Tolerations = rp.Tolerations
 	}
 	if svc.Spec.Scheduling.PriorityClassName != "" {
 		podSpec.PriorityClassName = svc.Spec.Scheduling.PriorityClassName
 	}
 
+	annotations := mergeStringMaps(
+		rp.PodAnnotations,
+		propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes),
+	)
+
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      PDRouterName(svc.Name),
+			Name:      rp.WorkloadName,
 			Namespace: svc.Namespace,
-			Labels:    labels,
+			Labels:    baseLabels,
 		},
 		Spec: appsv1.DeploymentSpec{
-			Replicas: &replicas,
+			Replicas: replicasPtr,
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					v1.LabelDeployment: svc.Name,
-					v1.LabelRole:       rolePDRouter,
+					v1.LabelRole:       rp.Role,
 				},
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      labels,
-					Annotations: propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes),
+					Labels:      podLabels,
+					Annotations: annotations,
 				},
 				Spec: podSpec,
 			},
@@ -192,13 +252,10 @@ func renderRoleDeployment(
 	opts RenderOptions,
 	omitReplicas bool,
 ) (*appsv1.Deployment, error) {
-	labels := workloadLabelsWithOptions(svc, rp.Role, rev, opts)
+	labels := workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts)
 	podTemplate, err := buildWorkerPodTemplate(svc, rp, mount, "", rev, opts)
 	if err != nil {
 		return nil, err
-	}
-	if rp.Role != roleServing {
-		podTemplate.Labels[v1.LabelRole] = rp.Role
 	}
 
 	var replicasPtr *int32
@@ -264,7 +321,7 @@ func renderRoleLeaderWorkerSet(
 	if err != nil {
 		return nil, err
 	}
-	// Only strip HTTP serving probes from the headless engine container; preserve user sidecar probes.
+	// Only strip HTTP serving probes from the headless engine container; preserve native sidecar startupProbes.
 	for i := range workerTmpl.Spec.Containers {
 		if workerTmpl.Spec.Containers[i].Name == containerNameEngine {
 			workerTmpl.Spec.Containers[i].ReadinessProbe = nil
@@ -287,7 +344,7 @@ func renderRoleLeaderWorkerSet(
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      rp.WorkloadName,
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, rp.Role, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts),
 		},
 		Spec: LeaderWorkerSetSpec{
 			Replicas: replicasPtr,

@@ -30,11 +30,7 @@ import (
 func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 	t.Run("SEC-01 blocks explicit tenant HostNetwork even when flavorRef is attached", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
-			ResourceName: "rdma/hca",
-			Count:        1,
-			Mode:         v1.RDMAModeHostNetwork,
-		}
+		svc.Spec.RDMAMode = v1.RDMAModeHostNetwork
 		policy := SecurityPolicy{DenyTenantHostNetwork: true}
 		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to reject direct tenant HostNetwork")
@@ -44,17 +40,21 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to still reject explicit tenant HostNetwork when flavorRef is set")
 		}
-		// When tenant leaves networkDevice unset, cluster-curated flavor expands HostNetwork cleanly in memory.
-		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = nil
+		svc.Spec.RDMAMode = ""
+		svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
+		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
+			t.Fatal("expected DenyTenantHostNetwork to reject role-level HostNetwork even when flavorRef is set")
+		}
+		// When tenant leaves rdmaMode unset, cluster-curated flavor expands HostNetwork cleanly in memory.
+		svc.Spec.Roles[0].RDMAMode = ""
 		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err != nil {
 			t.Fatalf("expected clean spec with flavorRef to pass HostNetwork policy, got: %v", err)
 		}
 		plan, err := Compile(svc, CompileInput{
 			Flavors: map[string]FlavorSpec{
 				"h800-8x-rdma": {
-					NetworkDevice: &v1.NetworkDeviceSpec{
-						ResourceName: "rdma/hca", Count: 1, Mode: v1.RDMAModeHostNetwork,
-					},
+					Resources: testResourceList("rdma/hca", "1"),
+					RDMAMode:  v1.RDMAModeHostNetwork,
 				},
 			},
 			IncludeWorkloads: true,
@@ -219,7 +219,7 @@ func TestRenderHTTPRouteDefaultGatewaySectionNameAndBackendKindFallback(t *testi
 		ObjectMeta: metav1.ObjectMeta{Name: "infra-llm-route", Namespace: "infra-llm"},
 		Spec: v1.InferenceRouteSpec{
 			ModelNames: []string{"infra-llm/qwen4-35b-a3b"},
-			Hostnames:  []string{"qwen4.infra-llm.dev1.bz1.paratera.com"},
+			Hostnames:  []string{"qwen4.infra-llm.example.com"},
 			Backends: []v1.RouteBackend{
 				{DeploymentRef: v1.ObjectRef{Name: "svc-auto"}, Weight: 80},
 				{DeploymentRef: v1.ObjectRef{Name: "svc-explicit-pool"}, BackendKind: v1.RouteBackendInferencePool, Weight: 20},

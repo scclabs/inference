@@ -18,46 +18,69 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // ClusterInferenceFlavorSpec defines a cluster-administrator-curated compute,
 // accelerator, high-speed fabric, and placement profile expanded read-only into
-// referencing InferenceDeployments in memory.
+// referencing InferenceDeployments in memory using Kubernetes-native ResourceList.
+// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="spec.resources entries must be > 0 and cannot request hugepages-*"
+// +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('leaderworkerset.x-k8s.io/'))",message="spec.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, or leaderworkerset.x-k8s.io/ prefixes"
 type ClusterInferenceFlavorSpec struct {
-	// Accelerator specifies the per-worker accelerator shape (GPU/NPU/TPU or DRA claim).
+	// Resources declares per-worker Kubernetes-native compute, accelerator, and fabric
+	// resources (e.g. cpu, memory, nvidia.com/gpu, amd.com/gpu, rdma/hca, vpc.amazonaws.com/efa).
+	// +kubebuilder:validation:MaxProperties=12
 	// +optional
-	Accelerator *AcceleratorSpec `json:"accelerator,omitempty"`
-	// NetworkDevice specifies the per-worker high-speed fabric shape (IB, Multus, HostNetwork, EFA).
+	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
+
+	// ResourceClaimTemplateName optionally wires a Kubernetes DRA ResourceClaimTemplate
+	// onto worker Pods as an alternative to extended accelerator keys in resources.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
-	NetworkDevice *NetworkDeviceSpec `json:"networkDevice,omitempty"`
-	// CPU specifies the per-worker CPU request/limit quantity (e.g. "16").
-	// +optional
-	CPU string `json:"cpu,omitempty"`
-	// Memory specifies the per-worker memory request/limit quantity (e.g. "128Gi").
-	// +optional
-	Memory string `json:"memory,omitempty"`
+	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
+
 	// ShmRatio sets /dev/shm size relative to Memory (default "0.5").
 	// +optional
 	ShmRatio string `json:"shmRatio,omitempty"`
-	// NodeSelector constrains worker Pods to matching nodes.
+
+	// RDMAMode selects how high-speed fabric attaches to worker Pods: IB (default), Multus, or HostNetwork.
+	// Admin-curated cluster flavors may grant HostNetwork even when tenant HostNetwork is denied.
+	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+	// +optional
+	RDMAMode string `json:"rdmaMode,omitempty"`
+
+	// PodAnnotations attaches flavor-curated annotations (e.g. Multus CNI networks) onto worker Pods.
+	// +kubebuilder:validation:MaxProperties=32
+	// +optional
+	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
+
+	// EnvOverrides injects fabric-specific environment variables (e.g. NCCL_IB_DISABLE, FI_PROVIDER).
+	// +kubebuilder:validation:MaxProperties=32
+	// +optional
+	EnvOverrides map[string]string `json:"envOverrides,omitempty"`
+
+	// NodeSelector constrains worker Pods to matching nodes (e.g. nvidia.com/gpu.product).
+	// +kubebuilder:validation:MaxProperties=32
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
 	// Tolerations allow worker Pods to schedule onto tainted accelerator nodes.
+	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster,shortName=cif
-// +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.spec.cpu`
-// +kubebuilder:printcolumn:name="Memory",type=string,JSONPath=`.spec.memory`
-// +kubebuilder:printcolumn:name="Accel",type=integer,JSONPath=`.spec.accelerator.count`
+// +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.spec.resources.cpu`
+// +kubebuilder:printcolumn:name="Memory",type=string,JSONPath=`.spec.resources.memory`
+// +kubebuilder:printcolumn:name="RDMA",type=string,JSONPath=`.spec.rdmaMode`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // ClusterInferenceFlavor is a built-in cluster-scoped read-only compute flavor
-// referenced by InferenceDeployment.spec.flavorRef.
+// referenced by InferenceDeployment.spec.flavorRef or spec.roles[].flavorRef.
 type ClusterInferenceFlavor struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

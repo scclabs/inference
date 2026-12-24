@@ -44,8 +44,8 @@ func TestInferenceDeploymentExposeReconcileAndPrune(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "single-expose", Namespace: "ai", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			Engine:       v1.InferEngineSpec{Image: testEngineImage},
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			Expose: &v1.InferExposeSpec{
 				Enabled:    true,
 				ModelNames: []string{"qwen3-8b"},
@@ -134,6 +134,7 @@ func TestInferenceRouteGatewayRefRequiredAndDuplicateExposureConflict(t *testing
 		Spec: v1.InferenceDeploymentSpec{
 			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
 			Engine:     v1.InferEngineSpec{Image: testEngineImage},
+			Roles:      []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
 			Expose: &v1.InferExposeSpec{
 				Enabled:    true,
 				ModelNames: []string{"lora-a", "lora-c"},
@@ -143,8 +144,11 @@ func TestInferenceRouteGatewayRefRequiredAndDuplicateExposureConflict(t *testing
 	}
 	guaranteedBackup := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-guaranteed", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
 	}
 	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-multi", Namespace: "ai", Generation: 1},

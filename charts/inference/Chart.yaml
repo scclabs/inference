@@ -5,8 +5,8 @@ home: https://github.com/scclabs/inference
 sources:
   - https://github.com/scclabs/inference
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 keywords:
   - kubernetes
   - operator

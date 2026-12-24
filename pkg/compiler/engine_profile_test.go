@@ -53,36 +53,28 @@ func TestHeterogeneousAMDAndEFAWithCustomTRTLLMProfile(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "amd-trt-svc", Namespace: "ai"},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			ModelSource:  v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models-pvc"}, MountPath: "/models"},
+			ModelSource: v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models-pvc"}, MountPath: "/models"},
 			Engine: v1.InferEngineSpec{
 				Type:        v1.EngineType("trtllm"),
 				Image:       "ghcr.io/example/trtllm:v1",
 				MaxModelLen: 16384,
 			},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologySingleNode,
-				Replicas:           2,
-				TensorParallelSize: 4,
-				ResourcesPerWorker: v1.WorkerResources{
-					CPU:    "32",
-					Memory: "256Gi",
-					Accelerator: &v1.AcceleratorSpec{
-						ResourceName:      "amd.com/gpu",
-						Count:             4,
-						ProductLabelKey:   "amd.com/gpu.product",
-						ProductLabelValue: "MI300X",
-					},
-					NetworkDevice: &v1.NetworkDeviceSpec{
-						ResourceName: "vpc.amazonaws.com/efa",
-						Count:        2,
-						Mode:         v1.RDMAModeIB,
-						EnvOverrides: map[string]string{
-							"FI_PROVIDER": "efa",
-						},
-					},
-				},
-			},
+			Roles: []v1.RoleSpec{{
+				Name:         roleServing,
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadSingleNode,
+				Replicas:     2,
+				Parallelism:  &v1.ParallelismSpec{TP: 4},
+				RDMAMode:     v1.RDMAModeIB,
+				Resources: testResourceList(
+					"cpu", "32",
+					"memory", "256Gi",
+					"amd.com/gpu", "4",
+					"vpc.amazonaws.com/efa", "2",
+				),
+				NodeSelector: map[string]string{"amd.com/gpu.product": "MI300X"},
+				Env:          []corev1.EnvVar{{Name: "FI_PROVIDER", Value: "efa"}},
+			}},
 			Scheduling: v1.InferSchedulingSpec{
 				GangScheduling: &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano"},
 			},
@@ -182,11 +174,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 
 	t.Run("DRA ResourceClaimTemplateName wires podSpec.resourceClaims instead of extended resource", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.ResourcesPerWorker.Accelerator = &v1.AcceleratorSpec{
-			ResourceName:              "nvidia.com/gpu",
-			Count:                     8,
-			ResourceClaimTemplateName: "nvl72-gpu-claim-tpl",
-		}
+		svc.Spec.Roles[0].ResourceClaimTemplateName = "nvl72-gpu-claim-tpl"
 		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 		podSpec := dep.Spec.Template.Spec
 		if len(podSpec.ResourceClaims) != 1 || *podSpec.ResourceClaims[0].ResourceClaimTemplateName != "nvl72-gpu-claim-tpl" {
@@ -225,15 +213,16 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("DenyTenantHostNetwork blocks networkDevice.mode=HostNetwork", func(t *testing.T) {
+	t.Run("DenyTenantHostNetwork blocks spec and role rdmaMode=HostNetwork", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
-			ResourceName: "rdma/hca",
-			Count:        1,
-			Mode:         v1.RDMAModeHostNetwork,
-		}
+		svc.Spec.RDMAMode = v1.RDMAModeHostNetwork
 		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{DenyTenantHostNetwork: true}, nil); err == nil {
-			t.Fatal("expected DenyTenantHostNetwork to block networkDevice.mode=HostNetwork")
+			t.Fatal("expected DenyTenantHostNetwork to block spec.rdmaMode=HostNetwork")
+		}
+		svc.Spec.RDMAMode = ""
+		svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
+		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{DenyTenantHostNetwork: true}, nil); err == nil {
+			t.Fatal("expected DenyTenantHostNetwork to block role.rdmaMode=HostNetwork")
 		}
 	})
 }

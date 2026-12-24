@@ -11,21 +11,20 @@ spec:
     pvc:
       claimName: models-pvc
       subPath: deepseek-v3-bf16
-  topology:
-    mode: MultiNode
-    replicas: 1
-    tensorParallelSize: 8
-    pipelineParallelSize: 2
-    resourcesPerWorker:
-      accelerator:
-        resourceName: nvidia.com/gpu
-        count: 8
-        productLabelKey: nvidia.com/gpu.product
-        productLabelValue: NVIDIA-H800-80GB
-      networkDevice:
-        resourceName: rdma/hca
-        count: 1
-        mode: IB
-      cpu: "64"
-      memory: 1024Gi
+  roles:
+    - name: serving
+      workloadMode: MultiNode
+      replicas: 1
+      parallelism:
+        tp: 8
+        pp: 2
+      rdma: true
+      rdmaMode: IB
       shmRatio: "0.5"
+      resources:
+        nvidia.com/gpu: "8"
+        rdma/hca: "1"
+        cpu: "64"
+        memory: 1024Gi
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H800-80GB

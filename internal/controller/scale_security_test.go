@@ -103,6 +103,7 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{StorageURI: "s3://bucket/m", FetcherImage: "evil.io/steal:latest"},
 			Engine:      v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+			Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 		},
 	}
 	if _, err := v.ValidateCreate(ctx, svc); err == nil {

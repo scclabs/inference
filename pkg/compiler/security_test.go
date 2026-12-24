@@ -125,7 +125,10 @@ func TestValidateInferenceDeploymentRejectsPathTraversalAndBadUtilization(t *tes
 			name: "extra volume subPath traversal",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Volumes = []v1.InferVolume{{
-					Name: "v", ClaimName: "c", MountPath: "/data", SubPath: "../escape",
+					Name:                  "v",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"},
+					MountPath:             "/data",
+					SubPath:               "../escape",
 				}}
 			},
 		},
@@ -133,7 +136,9 @@ func TestValidateInferenceDeploymentRejectsPathTraversalAndBadUtilization(t *tes
 			name: "extra volume mountPath /etc",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Volumes = []v1.InferVolume{{
-					Name: "v", ClaimName: "c", MountPath: "/etc",
+					Name:                  "v",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"},
+					MountPath:             "/etc",
 				}}
 			},
 		},
@@ -181,7 +186,7 @@ func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
 		{Name: "INFERENCE_KV_TRANSFER_BACKEND", Value: "spoofed"},
 		{Name: "HF_HOME", Value: "/models/.hf"},
 	}
-	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
+	svc.Spec.KVTransferBackend = "nixl-rdma"
 
 	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 	podSpec := dep.Spec.Template.Spec

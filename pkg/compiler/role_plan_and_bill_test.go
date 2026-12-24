@@ -32,41 +32,35 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	prefillFlavor := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-l20-8x"},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU:    "32",
-			Memory: "256Gi",
-			Accelerator: &v1.AcceleratorSpec{
-				ResourceName:      "nvidia.com/gpu",
-				Count:             8,
-				ProductLabelKey:   "nvidia.com/gpu.product",
-				ProductLabelValue: "NVIDIA-L20",
+			Resources: testResourceList(
+				"cpu", "32",
+				"memory", "256Gi",
+				"nvidia.com/gpu", "8",
+				"rdma/hca", "1",
+			),
+			RDMAMode: v1.RDMAModeIB,
+			NodeSelector: map[string]string{
+				"pool":                   "prefill-l20",
+				"nvidia.com/gpu.product": "NVIDIA-L20",
 			},
-			NetworkDevice: &v1.NetworkDeviceSpec{
-				ResourceName: "rdma/hca",
-				Count:        1,
-				Mode:         v1.RDMAModeIB,
-			},
-			NodeSelector: map[string]string{"pool": "prefill-l20"},
-			Tolerations:  []corev1.Toleration{{Key: "l20", Operator: corev1.TolerationOpExists}},
+			Tolerations: []corev1.Toleration{{Key: "l20", Operator: corev1.TolerationOpExists}},
 		},
 	}
 	decodeFlavor := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "amd-mi300x-8x"},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU:    "64",
-			Memory: "512Gi",
-			Accelerator: &v1.AcceleratorSpec{
-				ResourceName:      "amd.com/gpu",
-				Count:             8,
-				ProductLabelKey:   "amd.com/gpu.product",
-				ProductLabelValue: "MI300X",
+			Resources: testResourceList(
+				"cpu", "64",
+				"memory", "512Gi",
+				"amd.com/gpu", "8",
+				"rdma/hca", "2",
+			),
+			RDMAMode: v1.RDMAModeIB,
+			NodeSelector: map[string]string{
+				"pool":                "decode-mi300x",
+				"amd.com/gpu.product": "MI300X",
 			},
-			NetworkDevice: &v1.NetworkDeviceSpec{
-				ResourceName: "rdma/hca",
-				Count:        2,
-				Mode:         v1.RDMAModeIB,
-			},
-			NodeSelector: map[string]string{"pool": "decode-mi300x"},
-			Tolerations:  []corev1.Toleration{{Key: "mi300x", Operator: corev1.TolerationOpExists}},
+			Tolerations: []corev1.Toleration{{Key: "mi300x", Operator: corev1.TolerationOpExists}},
 		},
 	}
 
@@ -90,32 +84,35 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 					{Name: "ROLE_OVERRIDE", Value: "base"},
 				},
 			},
-			ModelSource: ModelSourceFixture("models-pvc", "deepseek-v3"),
-			Discovery:   &v1.InferDiscoverySpec{HeadlessService: true},
-			Topology: v1.InferTopologySpec{
-				Mode:              v1.TopologyDisaggregated,
-				KVTransferBackend: "nixl-rdma",
-				PrefillPool: &v1.InferDisaggRoleSpec{
-					Replicas:           1,
-					TensorParallelSize: 8,
-					FlavorRef:          &v1.TypedObjectRef{Name: "gpu-l20-8x"},
-					ExtraArgs:          []string{"--disaggregation-mode=prefill"},
-					Env:                []corev1.EnvVar{{Name: "ROLE_OVERRIDE", Value: "prefill-val"}},
+			ModelSource:       ModelSourceFixture("models-pvc", "deepseek-v3"),
+			Discovery:         &v1.InferDiscoverySpec{HeadlessService: true},
+			KVTransferBackend: "nixl-rdma",
+			Roles: []v1.RoleSpec{
+				{
+					Name:        "prefill",
+					Kind:        v1.RoleKindPrefill,
+					Replicas:    1,
+					Parallelism: &v1.ParallelismSpec{TP: 8},
+					FlavorRef:   &v1.TypedObjectRef{Name: "gpu-l20-8x"},
+					ExtraArgs:   []string{"--disaggregation-mode=prefill"},
+					Env:         []corev1.EnvVar{{Name: "ROLE_OVERRIDE", Value: "prefill-val"}},
 				},
-				DecodePool: &v1.InferDisaggRoleSpec{
-					Replicas:             2,
-					TensorParallelSize:   8,
-					PipelineParallelSize: 2, // 16 accelerators > 8 per node -> 2-node LeaderWorkerSet!
-					FlavorRef:            &v1.TypedObjectRef{Name: "amd-mi300x-8x"},
-					ExtraArgs:            []string{"--disaggregation-mode=decode"},
-					Env:                  []corev1.EnvVar{{Name: "ROLE_OVERRIDE", Value: "decode-val"}},
+				{
+					Name:        "decode",
+					Kind:        v1.RoleKindDecode,
+					Replicas:    2,
+					Parallelism: &v1.ParallelismSpec{TP: 8, PP: 2}, // 16 accelerators > 8 per node -> 2-node LeaderWorkerSet!
+					FlavorRef:   &v1.TypedObjectRef{Name: "amd-mi300x-8x"},
+					ExtraArgs:   []string{"--disaggregation-mode=decode"},
+					Env:         []corev1.EnvVar{{Name: "ROLE_OVERRIDE", Value: "decode-val"}},
 					Autoscaling: &v1.AutoscalingSpec{
 						MaxReplicas:                4,
 						ScaleUpQueueDepthThreshold: 10,
 					},
 				},
-				DisaggregatedRouter: &v1.InferDisaggRouterSpec{
-					Enabled:  new(true),
+				{
+					Name:     "pd-router",
+					Kind:     v1.RoleKindRouter,
 					Replicas: 2,
 				},
 			},
@@ -244,7 +241,7 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 
 func TestCalculateResourceBillStoppedAndEngineDescriptors(t *testing.T) {
 	dep := baseService()
-	dep.Spec.DesiredState = v1.DesiredStateStopped
+	dep.Spec.Suspend = true
 	bill, err := CalculateResourceBill(dep, nil)
 	if err != nil {
 		t.Fatalf("CalculateResourceBill stopped: %v", err)
@@ -266,27 +263,32 @@ func TestCalculateResourceBillStoppedAndEngineDescriptors(t *testing.T) {
 		t.Fatalf("unexpected descriptors: %v", names)
 	}
 
-	// Regression: top-level flavorRef propagates cleanly into Disaggregated pools purely in memory
+	// Regression: top-level flavorRef propagates cleanly into Disaggregated roles purely in memory
 	// without mutating openapiDefaulted.Spec.
 	openapiDefaulted := &v1.InferenceDeployment{
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{Name: "gpu-2x"},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologyDisaggregated,
-				ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1)), CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
-				PrefillPool: &v1.InferDisaggRoleSpec{
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1)), CPU: "8", Memory: "32Gi", ShmRatio: "0.5"},
-				},
-			},
+			Resources: testResourceList("cpu", "8", "memory", "32Gi", "nvidia.com/gpu", "1"),
+			Roles: []v1.RoleSpec{{
+				Name:      "prefill",
+				Kind:      v1.RoleKindPrefill,
+				Resources: testResourceList("cpu", "8", "memory", "32Gi", "nvidia.com/gpu", "1"),
+			}},
 		},
 	}
 	plans := BuildRolePlansWithFlavors(openapiDefaulted, map[string]FlavorSpec{
-		"gpu-2x": {CPU: "16", Memory: "64Gi", Accelerator: &v1.AcceleratorSpec{Count: 2}},
+		"gpu-2x": {Resources: testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2")},
 	}, false)
-	if len(plans) != 1 || plans[0].Resources.CPU != "16" || ResolveAccelerator(plans[0].Resources).Count != 2 {
-		t.Fatalf("expected OpenAPI-defaulted PrefillPool to inherit top-level flavor in memory, got %+v", plans)
+	if len(plans) != 1 {
+		t.Fatalf("expected 1 plan, got %d", len(plans))
 	}
-	if openapiDefaulted.Spec.Topology.PrefillPool.ResourcesPerWorker.CPU != "8" {
+	cpuQty := plans[0].Resources[corev1.ResourceCPU]
+	_, accCount := PrimaryAccelerator(plans[0].Resources)
+	if cpuQty.Value() != 16 || accCount != 2 {
+		t.Fatalf("expected prefill role to inherit top-level flavor in memory, got cpu=%s acc=%d", cpuQty.String(), accCount)
+	}
+	origCPU := openapiDefaulted.Spec.Roles[0].Resources[corev1.ResourceCPU]
+	if origCPU.Value() != 8 {
 		t.Fatal("BuildRolePlansWithFlavors must never mutate input InferenceDeployment spec")
 	}
 }

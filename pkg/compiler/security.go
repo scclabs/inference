@@ -84,9 +84,11 @@ type SecurityPolicy struct {
 	// be granted via read-only expansion of a cluster-scoped flavor AFTER policy validation.
 	DenyTenantHostNetwork bool
 	// RequireSecretMountLabel requires Secrets referenced by credentialsSecretRef,
-	// volumes[].secretName, volumes[].csi.nodePublishSecretRef, or container env/envFrom
+	// volumes[].secret.secretName, volumes[].csi.nodePublishSecretRef, or container env/envFrom
 	// to carry inference.scclabs.dev/allow-mount=true.
 	RequireSecretMountLabel bool
+	// RequireNonRoot rejects spec.securityContext.runAsNonRoot=false or runAsUser=0.
+	RequireNonRoot bool
 }
 
 // ValidateInferenceDeploymentWithOptions validates structural, SecurityPolicy, and EngineProfile
@@ -112,7 +114,24 @@ func ValidateInferenceDeploymentWithOptions(
 	if err := validateSecurityVolumes(svc, policy); err != nil {
 		return err
 	}
+	if err := validateSecurityContextPolicy(svc, policy); err != nil {
+		return err
+	}
 	return validateSecurityHostNetwork(svc, policy)
+}
+
+func validateSecurityContextPolicy(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
+	if !policy.RequireNonRoot || svc.Spec.SecurityContext == nil {
+		return nil
+	}
+	sc := svc.Spec.SecurityContext
+	if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
+		return fmt.Errorf("spec.securityContext.runAsNonRoot=false is forbidden by cluster security policy")
+	}
+	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
+		return fmt.Errorf("spec.securityContext.runAsUser=0 is forbidden by cluster security policy")
+	}
+	return nil
 }
 
 func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
@@ -121,10 +140,10 @@ func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) 
 			!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
 			return fmt.Errorf("spec.engine.image %q is not in allowed engine image prefixes", img)
 		}
-		if r := svc.Spec.Topology.DisaggregatedRouter; r != nil {
+		for i, r := range svc.Spec.Roles {
 			if img := strings.TrimSpace(r.Image); img != "" &&
 				!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
-				return fmt.Errorf("spec.topology.disaggregatedRouter.image %q is not in allowed engine image prefixes", img)
+				return fmt.Errorf("spec.roles[%d].image %q is not in allowed engine image prefixes", i, img)
 			}
 		}
 		if img := strings.TrimSpace(svc.Spec.ModelSource.OCIImage); img != "" &&
@@ -150,9 +169,9 @@ func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) 
 			}
 		}
 		for i, sc := range svc.Spec.Sidecars {
-			img := strings.TrimSpace(sc.Container.Image)
+			img := strings.TrimSpace(sc.Image)
 			if img != "" && !matchesAnyImagePrefix(img, policy.AllowedSidecarImagePrefixes) {
-				return fmt.Errorf("spec.sidecars[%d].container.image %q is not in allowed sidecar image prefixes", i, img)
+				return fmt.Errorf("spec.sidecars[%d].image %q is not in allowed sidecar image prefixes", i, img)
 			}
 		}
 	}
@@ -164,23 +183,21 @@ func validateSecurityAutoscaling(
 	policy SecurityPolicy,
 	reg *EngineProfileRegistry,
 ) error {
-	specs := []struct {
+	specs := make([]struct {
 		path string
 		spec *v1.AutoscalingSpec
-	}{
-		{"spec.autoscaling", svc.Spec.Autoscaling},
-	}
-	if svc.Spec.Topology.PrefillPool != nil {
-		specs = append(specs, struct {
-			path string
-			spec *v1.AutoscalingSpec
-		}{"spec.topology.prefillPool.autoscaling", svc.Spec.Topology.PrefillPool.Autoscaling})
-	}
-	if svc.Spec.Topology.DecodePool != nil {
-		specs = append(specs, struct {
-			path string
-			spec *v1.AutoscalingSpec
-		}{"spec.topology.decodePool.autoscaling", svc.Spec.Topology.DecodePool.Autoscaling})
+	}, 0, 1+len(svc.Spec.Roles))
+	specs = append(specs, struct {
+		path string
+		spec *v1.AutoscalingSpec
+	}{"spec.autoscaling", svc.Spec.Autoscaling})
+	for i := range svc.Spec.Roles {
+		if svc.Spec.Roles[i].Autoscaling != nil {
+			specs = append(specs, struct {
+				path string
+				spec *v1.AutoscalingSpec
+			}{fmt.Sprintf("spec.roles[%d].autoscaling", i), svc.Spec.Roles[i].Autoscaling})
+		}
 	}
 
 	profile, hasProfile := resolveEngineProfile(svc, reg)
@@ -246,25 +263,16 @@ func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPol
 	if !policy.DenyTenantHostNetwork {
 		return nil
 	}
-	checkRes := func(path string, res v1.WorkerResources) error {
-		if res.NetworkDevice != nil && strings.EqualFold(strings.TrimSpace(res.NetworkDevice.Mode), v1.RDMAModeHostNetwork) {
+	if strings.EqualFold(strings.TrimSpace(svc.Spec.RDMAMode), v1.RDMAModeHostNetwork) {
+		return fmt.Errorf(
+			"spec.rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
+			v1.RDMAModeHostNetwork)
+	}
+	for i, r := range svc.Spec.Roles {
+		if strings.EqualFold(strings.TrimSpace(r.RDMAMode), v1.RDMAModeHostNetwork) {
 			return fmt.Errorf(
-				"%s.networkDevice.mode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
-				path, v1.RDMAModeHostNetwork)
-		}
-		return nil
-	}
-	if err := checkRes("spec.topology.resourcesPerWorker", svc.Spec.Topology.ResourcesPerWorker); err != nil {
-		return err
-	}
-	if p := svc.Spec.Topology.PrefillPool; p != nil {
-		if err := checkRes("spec.topology.prefillPool.resourcesPerWorker", p.ResourcesPerWorker); err != nil {
-			return err
-		}
-	}
-	if d := svc.Spec.Topology.DecodePool; d != nil {
-		if err := checkRes("spec.topology.decodePool.resourcesPerWorker", d.ResourcesPerWorker); err != nil {
-			return err
+				"spec.roles[%d].rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
+				i, v1.RDMAModeHostNetwork)
 		}
 	}
 	return nil
@@ -282,7 +290,7 @@ func ValidateHTTPURLNoSSRF(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != portNameHTTP && u.Scheme != "https" {
 		return fmt.Errorf("scheme must be http or https, got %q", u.Scheme)
 	}
 	if u.User != nil {
@@ -628,7 +636,7 @@ func isPromIdentPart(ch byte) bool {
 }
 
 // SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc,
-// including credentialsSecretRef, volumes[].secretName, volumes[].csi.nodePublishSecretRef,
+// including credentialsSecretRef, volumes[].secret.secretName, volumes[].csi.nodePublishSecretRef,
 // engine.imagePullSecrets, and container env/envFrom secret references.
 func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	if svc == nil {
@@ -645,42 +653,34 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 		add(ips.Name)
 	}
 	for _, vol := range svc.Spec.Volumes {
-		add(vol.SecretName)
+		if vol.Secret != nil {
+			add(vol.Secret.SecretName)
+		}
 		if vol.CSI != nil && vol.CSI.NodePublishSecretRef != nil {
 			add(vol.CSI.NodePublishSecretRef.Name)
 		}
 	}
-	collectContainerSecrets := func(c corev1.Container) {
-		for _, ef := range c.EnvFrom {
+	collectEnvAndFrom := func(envs []corev1.EnvVar, envFrom []corev1.EnvFromSource) {
+		for _, ef := range envFrom {
 			if ef.SecretRef != nil {
 				add(ef.SecretRef.Name)
 			}
 		}
-		for _, ev := range c.Env {
-			if ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil {
-				add(ev.ValueFrom.SecretKeyRef.Name)
-			}
-		}
-	}
-	for _, c := range svc.Spec.InitContainers {
-		collectContainerSecrets(c)
-	}
-	for _, sc := range svc.Spec.Sidecars {
-		collectContainerSecrets(sc.Container)
-	}
-	collectEnvSecrets := func(envs []corev1.EnvVar) {
 		for _, ev := range envs {
 			if ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil {
 				add(ev.ValueFrom.SecretKeyRef.Name)
 			}
 		}
 	}
-	collectEnvSecrets(svc.Spec.Engine.Env)
-	if p := svc.Spec.Topology.PrefillPool; p != nil {
-		collectEnvSecrets(p.Env)
+	collectEnvAndFrom(svc.Spec.Engine.Env, svc.Spec.Engine.EnvFrom)
+	for i := range svc.Spec.Roles {
+		collectEnvAndFrom(svc.Spec.Roles[i].Env, svc.Spec.Roles[i].EnvFrom)
 	}
-	if d := svc.Spec.Topology.DecodePool; d != nil {
-		collectEnvSecrets(d.Env)
+	for i := range svc.Spec.InitContainers {
+		collectEnvAndFrom(svc.Spec.InitContainers[i].Env, svc.Spec.InitContainers[i].EnvFrom)
+	}
+	for i := range svc.Spec.Sidecars {
+		collectEnvAndFrom(svc.Spec.Sidecars[i].Env, svc.Spec.Sidecars[i].EnvFrom)
 	}
 	return out
 }

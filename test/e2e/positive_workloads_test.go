@@ -55,22 +55,19 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 	sharedSuite.createClusterFlavor(t, &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: flavorName},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU:      "24",
-			Memory:   "96Gi",
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:                    resource.MustParse("24"),
+				corev1.ResourceMemory:                 resource.MustParse("96Gi"),
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("2"),
+				corev1.ResourceName("rdma/hca"):       resource.MustParse("1"),
+			},
 			ShmRatio: "0.25",
-			Accelerator: &v1.AcceleratorSpec{
-				ResourceName:      "nvidia.com/gpu",
-				Count:             2,
-				ProductLabelKey:   "nvidia.com/gpu.product",
-				ProductLabelValue: "NVIDIA-H800",
+			RDMAMode: v1.RDMAModeHostNetwork, // Admin-curated flavor granting HostNetwork.
+			NodeSelector: map[string]string{
+				"pool":                   "flavor-pool",
+				"nvidia.com/gpu.product": "NVIDIA-H800",
 			},
-			NetworkDevice: &v1.NetworkDeviceSpec{
-				ResourceName: "rdma/hca",
-				Count:        1,
-				Mode:         v1.RDMAModeHostNetwork, // Admin-curated flavor granting HostNetwork.
-			},
-			NodeSelector: map[string]string{"pool": "flavor-pool"},
-			Tolerations:  []corev1.Toleration{{Key: "gpu-pool", Operator: corev1.TolerationOpExists}},
+			Tolerations: []corev1.Toleration{{Key: "gpu-pool", Operator: corev1.TolerationOpExists}},
 		},
 	})
 
@@ -81,10 +78,12 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "qwen-full",
 			Namespace: ns,
-			Labels:    map[string]string{"kueue.x-k8s.io/priority-class": "high"},
+			Labels: map[string]string{
+				"kueue.x-k8s.io/priority-class": "high",
+				v1.LabelQueueName:               "prod-queue",
+			},
 		},
 		Spec: v1.InferenceDeploymentSpec{
-			QueueName: "prod-queue",
 			FlavorRef: &v1.TypedObjectRef{Name: flavorName},
 			ModelSource: v1.ModelSource{
 				OCIImage:           "ghcr.io/trusted/qwen3-8b:fp8",
@@ -95,11 +94,19 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 				Image:       e2eEngineImage,
 				ServingPort: 8000,
 			},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologySingleNode,
-				Replicas:           2,
-				TensorParallelSize: 2,
-			},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadSingleNode,
+				Replicas:     2,
+				Parallelism:  &v1.ParallelismSpec{TP: 2},
+			}},
+			Ports: []v1.ContainerPortSpec{{
+				Name:          "metrics",
+				ContainerPort: 9091,
+				AppProtocol:   "http",
+				Expose:        true,
+			}},
 			Scheduling: v1.InferSchedulingSpec{
 				// Explicit user nodeSelector must win over flavor nodeSelector (ERR-03).
 				NodeSelector: map[string]string{"pool": "user-override"},
@@ -145,6 +152,7 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		t.Fatalf("create InferenceDeployment: %v", err)
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
+	metricsSvcName := compiler.ExposedPortServiceName(svc.Name, "serving", true, "metrics")
 
 	// Verify all rendered Kubernetes objects exist and match contracts.
 	var dep appsv1.Deployment
@@ -155,6 +163,9 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, key, &corev1.Service{}); err != nil {
 			return err
 		}
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: metricsSvcName}, &corev1.Service{}); err != nil {
+			return err
+		}
 		eppKey := types.NamespacedName{Namespace: ns, Name: compiler.EPPName(svc.Name)}
 		for _, obj := range []client.Object{
 			&appsv1.Deployment{}, &corev1.Service{}, &corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{},
@@ -163,7 +174,7 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 				return err
 			}
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(svc.Name, "serving")}, &policyv1.PodDisruptionBudget{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(svc.Name, "serving", true)}, &policyv1.PodDisruptionBudget{}); err != nil {
 			return err
 		}
 		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(svc.Name)}, &networkingv1.NetworkPolicy{}); err != nil {
@@ -229,20 +240,46 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		t.Fatalf("expected 2 split KEDA cron triggers for overnight window, got %d (%+v)", cronCount, triggers)
 	}
 
-	// Verify stored user spec was NEVER mutated by flavor expansion.
+	// Verify stored user spec was NEVER mutated by flavor expansion, and status.endpoints reports exposed ports.
 	var storedSvc v1.InferenceDeployment
 	if err := sharedSuite.cl.Get(ctx, key, &storedSvc); err != nil {
 		t.Fatal(err)
 	}
-	if storedSvc.Spec.Topology.ResourcesPerWorker.CPU != "8" || storedSvc.Status.Flavor != flavorName {
-		t.Errorf("user spec mutated or status.flavor missing: cpu=%q status.flavor=%q",
-			storedSvc.Spec.Topology.ResourcesPerWorker.CPU, storedSvc.Status.Flavor)
+	if len(storedSvc.Spec.Resources) != 0 || len(storedSvc.Spec.Roles[0].Resources) != 0 ||
+		storedSvc.Spec.RDMAMode != "" || storedSvc.Status.Flavor != flavorName {
+		t.Errorf("user spec mutated or status.flavor missing: spec.resources=%+v role.resources=%+v rdmaMode=%q status.flavor=%q",
+			storedSvc.Spec.Resources, storedSvc.Spec.Roles[0].Resources, storedSvc.Spec.RDMAMode, storedSvc.Status.Flavor)
 	}
+	wantMetricsURL := fmt.Sprintf("http://%s.%s.svc:9091", metricsSvcName, ns)
+	eventually(t, defaultE2ETimeout, "status.endpoints reports http, epp, and exposed metrics port", func() error {
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
+			return err
+		}
+		var hasHTTP, hasEPP, hasMetrics bool
+		for _, ep := range cur.Status.Endpoints {
+			switch ep.Name {
+			case "http":
+				hasHTTP = ep.ServiceName == svc.Name && ep.Port == 8000
+			case "epp":
+				hasEPP = ep.ServiceName == compiler.EPPName(svc.Name)
+			case "metrics":
+				hasMetrics = ep.ServiceName == metricsSvcName && ep.URL == wantMetricsURL
+			}
+		}
+		if !hasHTTP || !hasEPP || !hasMetrics {
+			return fmt.Errorf("status.endpoints=%+v (want http, epp, metrics=%s)", cur.Status.Endpoints, wantMetricsURL)
+		}
+		return nil
+	})
 
-	// State flow 1: Volcano PodGroup Pending -> Phase=Queued.
+	// State flow 1: Volcano PodGroup carries queue from kueue.x-k8s.io/queue-name label; Pending -> Phase=Queued.
 	pg, err := getUnstructured(ctx, sharedSuite.cl, compiler.VolcanoPodGroupGVK, ns, compiler.PodGroupName(svc.Name))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if q, _, _ := unstructured.NestedString(pg.Object, "spec", "queue"); q != "prod-queue" {
+		t.Errorf("PodGroup spec.queue = %q, want prod-queue", q)
 	}
 	_ = unstructured.SetNestedField(pg.Object, "Pending", "status", "phase")
 	if err := sharedSuite.cl.Status().Update(ctx, pg); err != nil {
@@ -259,11 +296,93 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		return nil
 	})
 
-	// State flow 2: PodGroup Running, Deployment partially updated -> Phase=Updating.
+	// State flow 1b: PodGroup Running with one PullingImage Pod + one Ready Pod -> Phase=Starting, StartingStep=PullingImage, WorkerSummary populated.
 	_ = unstructured.SetNestedField(pg.Object, "Running", "status", "phase")
 	if err := sharedSuite.cl.Status().Update(ctx, pg); err != nil {
 		t.Fatalf("update PodGroup status Running: %v", err)
 	}
+	pod0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-full-0",
+			Namespace: ns,
+			Labels: map[string]string{
+				v1.LabelManagedBy:  v1.ManagedBy,
+				v1.LabelDeployment: svc.Name,
+				v1.LabelRole:       "serving",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "sim-node-0",
+			Containers: []corev1.Container{{Name: "engine", Image: e2eEngineImage}},
+		},
+	}
+	if err := sharedSuite.cl.Create(ctx, pod0); err != nil {
+		t.Fatalf("create pod0: %v", err)
+	}
+	pod0.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  "engine",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PullImage"}},
+		}},
+	}
+	if err := sharedSuite.cl.Status().Update(ctx, pod0); err != nil {
+		t.Fatalf("update pod0 status: %v", err)
+	}
+	pod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-full-1",
+			Namespace: ns,
+			Labels: map[string]string{
+				v1.LabelManagedBy:  v1.ManagedBy,
+				v1.LabelDeployment: svc.Name,
+				v1.LabelRole:       "serving",
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "sim-node-1",
+			Containers: []corev1.Container{{Name: "engine", Image: e2eEngineImage}},
+		},
+	}
+	if err := sharedSuite.cl.Create(ctx, pod1); err != nil {
+		t.Fatalf("create pod1: %v", err)
+	}
+	pod1.Status = corev1.PodStatus{
+		Phase:      corev1.PodRunning,
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+	}
+	if err := sharedSuite.cl.Status().Update(ctx, pod1); err != nil {
+		t.Fatalf("update pod1 status: %v", err)
+	}
+	eventually(t, defaultE2ETimeout, "StartingStep and WorkerSummary observed from workload Pods", func() error {
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
+			return err
+		}
+		if cur.Status.Phase != v1.DeploymentPhaseStarting || cur.Status.StartingStep != v1.StepPullingImage {
+			return fmt.Errorf("phase=%q startingStep=%q, want Starting/%s", cur.Status.Phase, cur.Status.StartingStep, v1.StepPullingImage)
+		}
+		ws := cur.Status.WorkerSummary
+		if ws == nil || ws.Total != 2 || ws.Pending != 1 || ws.Running != 1 || ws.Ready != 1 {
+			return fmt.Errorf("workerSummary=%+v, want total=2 pending=1 running=1 ready=1", ws)
+		}
+		return nil
+	})
+
+	// Transition pod0 to Running+Ready before rollout/Ready assertions.
+	eventually(t, defaultE2ETimeout, "mark pod0 Running+Ready", func() error {
+		var p corev1.Pod
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: pod0.Name}, &p); err != nil {
+			return err
+		}
+		p.Status = corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		}
+		return sharedSuite.cl.Status().Update(ctx, &p)
+	})
+
+	// State flow 2: Deployment partially updated -> Phase=Updating.
 	eventually(t, defaultE2ETimeout, "update Deployment status to rolling out", func() error {
 		var d appsv1.Deployment
 		if err := sharedSuite.cl.Get(ctx, key, &d); err != nil {
@@ -285,7 +404,7 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		return nil
 	})
 
-	// State flow 3: Deployment fully ready -> Phase=Ready + ReadySince + Prometheus /metrics!
+	// State flow 3: Deployment fully ready -> Phase=Ready + ReadySince + ResolvedTotalGPUs + WorkerSummary + Prometheus /metrics!
 	eventually(t, defaultE2ETimeout, "update Deployment status to Ready", func() error {
 		var d appsv1.Deployment
 		if err := sharedSuite.cl.Get(ctx, key, &d); err != nil {
@@ -296,13 +415,23 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		d.Status.UpdatedReplicas = 2
 		return sharedSuite.cl.Status().Update(ctx, &d)
 	})
-	eventually(t, defaultE2ETimeout, "Phase transitions to Ready with metrics", func() error {
+	eventually(t, defaultE2ETimeout, "Phase transitions to Ready with status summaries and metrics", func() error {
 		var cur v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
 		if cur.Status.Phase != v1.DeploymentPhaseReady || cur.Status.ReadySince == nil || cur.Status.ReadyReplicas != 2 {
 			return fmt.Errorf("status=%+v", cur.Status)
+		}
+		if cur.Status.ResolvedTotalGPUs != 4 {
+			return fmt.Errorf("resolvedTotalGPUs=%d, want 4", cur.Status.ResolvedTotalGPUs)
+		}
+		if len(cur.Status.Roles) != 1 || cur.Status.Roles[0].GPUType != "NVIDIA-H800" || cur.Status.Roles[0].GPUs != 2 {
+			return fmt.Errorf("roles=%+v, want GPUType=NVIDIA-H800 GPUs=2", cur.Status.Roles)
+		}
+		ws := cur.Status.WorkerSummary
+		if ws == nil || ws.Total != 2 || ws.Running != 2 || ws.Ready != 2 {
+			return fmt.Errorf("workerSummary=%+v, want total=2 running=2 ready=2", ws)
 		}
 		val, ok := sharedSuite.metricValue(t, "inference_deployments_by_phase", map[string]string{
 			"namespace": ns, "phase": "Ready", "engine": "vllm",
@@ -313,21 +442,22 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		return nil
 	})
 
-	// State flow 4: DesiredState=Stopped -> Phase=Stopped, replicas=0, PodGroup & ScaledObject & PDB & NetPol pruned.
-	eventually(t, defaultE2ETimeout, "set DesiredState=Stopped", func() error {
+	// State flow 4: Suspend=true -> Phase=Stopped, replicas=0, PodGroup & ScaledObject & endpoints pruned;
+	// then Suspend=false -> resumes replicas=2 and restores ScaledObject & PodGroup & endpoints!
+	eventually(t, defaultE2ETimeout, "set Suspend=true", func() error {
 		var cur v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		cur.Spec.DesiredState = v1.DesiredStateStopped
+		cur.Spec.Suspend = true
 		return sharedSuite.cl.Update(ctx, &cur)
 	})
-	eventually(t, defaultE2ETimeout, "Stopped phase and stopped-state pruning", func() error {
+	eventually(t, defaultE2ETimeout, "Stopped phase and suspended-state pruning", func() error {
 		var cur v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		if cur.Status.Phase != v1.DeploymentPhaseStopped || cur.Status.DesiredReplicas != 0 {
+		if cur.Status.Phase != v1.DeploymentPhaseStopped || cur.Status.DesiredReplicas != 0 || len(cur.Status.Endpoints) != 0 {
 			return fmt.Errorf("status=%+v", cur.Status)
 		}
 		var d appsv1.Deployment
@@ -342,17 +472,50 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		}
 		return mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.VolcanoPodGroupGVK, ns, compiler.PodGroupName(svc.Name))
 	})
+	eventually(t, defaultE2ETimeout, "set Suspend=false to resume", func() error {
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
+			return err
+		}
+		cur.Spec.Suspend = false
+		return sharedSuite.cl.Update(ctx, &cur)
+	})
+	eventually(t, defaultE2ETimeout, "resumed deployment restores replicas=2, PodGroup, ScaledObject, and endpoints", func() error {
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
+			return err
+		}
+		if cur.Status.Phase == v1.DeploymentPhaseStopped || len(cur.Status.Endpoints) == 0 {
+			return fmt.Errorf("still stopped or endpoints empty: phase=%q endpoints=%+v", cur.Status.Phase, cur.Status.Endpoints)
+		}
+		var d appsv1.Deployment
+		if err := sharedSuite.cl.Get(ctx, key, &d); err != nil {
+			return err
+		}
+		if d.Spec.Replicas == nil || *d.Spec.Replicas != 2 {
+			return fmt.Errorf("deployment replicas=%v after resume, want 2", d.Spec.Replicas)
+		}
+		if _, err := getUnstructured(ctx, sharedSuite.cl, compiler.ScaledObjectGVK, ns, svc.Name+"-keda"); err != nil {
+			return err
+		}
+		_, err := getUnstructured(ctx, sharedSuite.cl, compiler.VolcanoPodGroupGVK, ns, compiler.PodGroupName(svc.Name))
+		return err
+	})
 
-	// Also verify explicit gpus=0 CPU-only deployment allocates zero GPU requests.
+	// Also verify CPU-only deployment (omitting accelerator keys) allocates zero GPU requests.
 	cpuSvc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "cpu-only", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Image: e2eEngineImage},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologyAuto,
-				TensorParallelSize: 1,
-				ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(0)), CPU: "4", Memory: "8Gi"},
-			},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				WorkloadMode: v1.RoleWorkloadAuto,
+				Parallelism:  &v1.ParallelismSpec{TP: 1},
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("4"),
+					corev1.ResourceMemory: resource.MustParse("8Gi"),
+				},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -367,6 +530,13 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 		if _, hasGPU := d.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceName("nvidia.com/gpu")]; hasGPU {
 			return fmt.Errorf("cpu-only deployment requested nvidia.com/gpu")
 		}
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cpu-only"}, &cur); err != nil {
+			return err
+		}
+		if cur.Status.ResolvedTotalGPUs != 0 {
+			return fmt.Errorf("cpu-only resolvedTotalGPUs=%d, want 0", cur.Status.ResolvedTotalGPUs)
+		}
 		return nil
 	})
 }
@@ -378,22 +548,34 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 	ns := sharedSuite.newNamespace(t, "multinode")
 
 	svc := &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "deepseek-mn", Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "deepseek-mn",
+			Namespace: ns,
+			Labels:    map[string]string{v1.LabelQueueName: "mn-queue"},
+		},
 		Spec: v1.InferenceDeploymentSpec{
-			QueueName: "mn-queue",
-			Engine:    v1.InferEngineSpec{Type: v1.EngineSGLang, Image: e2eSGLangImage},
-			Topology: v1.InferTopologySpec{
-				Mode:                 v1.TopologyMultiNode,
-				Replicas:             2,
-				TensorParallelSize:   8,
-				PipelineParallelSize: 2,
-				ResourcesPerWorker: v1.WorkerResources{
-					GPUs: new(int32(8)), CPU: "32", Memory: "128Gi",
-					NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1, Mode: v1.RDMAModeIB},
+			Engine: v1.InferEngineSpec{Type: v1.EngineSGLang, Image: e2eSGLangImage},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadMultiNode,
+				Replicas:     2,
+				Parallelism:  &v1.ParallelismSpec{TP: 8, PP: 2},
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:                    resource.MustParse("32"),
+					corev1.ResourceMemory:                 resource.MustParse("128Gi"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
+					corev1.ResourceName("rdma/hca"):       resource.MustParse("1"),
 				},
-			},
-			ExtraPorts: []v1.InferPort{{Name: "nixl", Port: 29500}},
-			Discovery:  &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
+				RDMAMode: v1.RDMAModeIB,
+			}},
+			Ports: []v1.ContainerPortSpec{{
+				Name:          "nixl",
+				ContainerPort: 29500,
+				Expose:        true,
+				ExposeTarget:  v1.PortExposeTargetAll,
+			}},
+			Discovery: &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
 			Scheduling: v1.InferSchedulingSpec{
 				GangScheduling: &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano"},
 			},
@@ -405,9 +587,10 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
 	lwsName := compiler.LeaderWorkerSetName(svc.Name)
+	nixlSvcName := compiler.ExposedPortServiceName(svc.Name, "serving", true, "nixl")
 
 	var lws *unstructured.Unstructured
-	eventually(t, defaultE2ETimeout, "LWS + headless Service + PodGroup created", func() error {
+	eventually(t, defaultE2ETimeout, "LWS + headless Service + exposed port Service + PodGroup created", func() error {
 		var err error
 		lws, err = getUnstructured(ctx, sharedSuite.cl, compiler.LeaderWorkerSetGVK, ns, lwsName)
 		if err != nil {
@@ -420,14 +603,22 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 		if wSvc.Spec.ClusterIP != corev1.ClusterIPNone || !wSvc.Spec.PublishNotReadyAddresses {
 			return fmt.Errorf("unexpected headless service: %+v", wSvc.Spec)
 		}
+		var nixlSvc corev1.Service
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: nixlSvcName}, &nixlSvc); err != nil {
+			return err
+		}
+		if _, leaderOnly := nixlSvc.Spec.Selector[v1.LabelLWSNode]; leaderOnly {
+			return fmt.Errorf("exposeTarget=All service should not filter on %s: %+v", v1.LabelLWSNode, nixlSvc.Spec.Selector)
+		}
 		pg, err := getUnstructured(ctx, sharedSuite.cl, compiler.VolcanoPodGroupGVK, ns, compiler.PodGroupName(svc.Name))
 		if err != nil {
 			return err
 		}
+		q, _, _ := unstructured.NestedString(pg.Object, "spec", "queue")
 		minMember, _, _ := unstructured.NestedInt64(pg.Object, "spec", "minMember")
 		minRes, _, _ := unstructured.NestedStringMap(pg.Object, "spec", "minResources")
-		if minMember != 4 || minRes["rdma/hca"] != "4" || minRes["nvidia.com/gpu"] != "32" {
-			return fmt.Errorf("unexpected PodGroup minMember=%d minRes=%+v", minMember, minRes)
+		if q != "mn-queue" || minMember != 4 || minRes["rdma/hca"] != "4" || minRes["nvidia.com/gpu"] != "32" {
+			return fmt.Errorf("unexpected PodGroup queue=%q minMember=%d minRes=%+v", q, minMember, minRes)
 		}
 		return nil
 	})
@@ -457,13 +648,28 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 		_ = unstructured.SetNestedField(curLWS.Object, int64(2), "status", "readyReplicas")
 		return sharedSuite.cl.Status().Update(ctx, curLWS)
 	})
-	eventually(t, defaultE2ETimeout, "MultiNode 2/2 groups -> Ready 4/4", func() error {
+	eventually(t, defaultE2ETimeout, "MultiNode 2/2 groups -> Ready 4/4 with ResolvedTotalGPUs and endpoints", func() error {
 		var cur v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
 		if cur.Status.Phase != v1.DeploymentPhaseReady || cur.Status.ReadyReplicas != 4 || cur.Status.ReadySince == nil {
 			return fmt.Errorf("status=%+v", cur.Status)
+		}
+		if cur.Status.ResolvedTotalGPUs != 32 {
+			return fmt.Errorf("resolvedTotalGPUs=%d, want 32", cur.Status.ResolvedTotalGPUs)
+		}
+		var hasWorkers, hasNixl bool
+		for _, ep := range cur.Status.Endpoints {
+			if ep.Name == "workers" && ep.ServiceName == compiler.WorkersHeadlessServiceName(svc.Name) {
+				hasWorkers = true
+			}
+			if ep.Name == "nixl" && ep.ServiceName == nixlSvcName {
+				hasNixl = true
+			}
+		}
+		if !hasWorkers || !hasNixl {
+			return fmt.Errorf("endpoints=%+v missing workers or nixl", cur.Status.Endpoints)
 		}
 		return nil
 	})
@@ -481,35 +687,50 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 	sharedSuite.createClusterFlavor(t, &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: prefillFlavor},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU: "16", Memory: "64Gi",
-			Accelerator: &v1.AcceleratorSpec{ResourceName: "nvidia.com/gpu", Count: 4},
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:                    resource.MustParse("16"),
+				corev1.ResourceMemory:                 resource.MustParse("64Gi"),
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("4"),
+			},
 		},
 	})
 	sharedSuite.createClusterFlavor(t, &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: decodeFlavor},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU: "32", Memory: "128Gi",
-			Accelerator: &v1.AcceleratorSpec{ResourceName: "amd.com/gpu", Count: 4},
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:                 resource.MustParse("32"),
+				corev1.ResourceMemory:              resource.MustParse("128Gi"),
+				corev1.ResourceName("amd.com/gpu"): resource.MustParse("4"),
+			},
 		},
 	})
 
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "hetero-pd", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine: v1.InferEngineSpec{Type: v1.EngineSGLang, Image: e2eSGLangImage},
-			Topology: v1.InferTopologySpec{
-				Mode:              v1.TopologyDisaggregated,
-				KVTransferBackend: "nixl-rdma",
-				PrefillPool: &v1.InferDisaggRoleSpec{
-					Replicas: 2, TensorParallelSize: 4,
-					FlavorRef: &v1.TypedObjectRef{Name: prefillFlavor},
+			Engine:            v1.InferEngineSpec{Type: v1.EngineSGLang, Image: e2eSGLangImage},
+			KVTransferBackend: "nixl-rdma",
+			Roles: []v1.RoleSpec{
+				{
+					Name:        "prefill",
+					Kind:        v1.RoleKindPrefill,
+					Replicas:    2,
+					Parallelism: &v1.ParallelismSpec{TP: 4},
+					FlavorRef:   &v1.TypedObjectRef{Name: prefillFlavor},
 				},
-				DecodePool: &v1.InferDisaggRoleSpec{
-					Replicas: 1, TensorParallelSize: 4, PipelineParallelSize: 2, // 8 > 4 -> 2-node LWS!
+				{
+					Name:        "decode",
+					Kind:        v1.RoleKindDecode,
+					Replicas:    1,
+					Parallelism: &v1.ParallelismSpec{TP: 4, PP: 2}, // 8 > 4 -> 2-node LWS!
 					FlavorRef:   &v1.TypedObjectRef{Name: decodeFlavor},
 					Autoscaling: &v1.AutoscalingSpec{MaxReplicas: 4, ScaleUpQueueDepthThreshold: 10},
 				},
-				DisaggregatedRouter: &v1.InferDisaggRouterSpec{Enabled: new(true), Replicas: 1},
+				{
+					Name:     "router",
+					Kind:     v1.RoleKindRouter,
+					Replicas: 1,
+				},
 			},
 			NetworkPolicy: &v1.InferNetworkPolicySpec{
 				Enabled:                  true,
@@ -522,9 +743,9 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 		t.Fatalf("create Disaggregated InferenceDeployment: %v", err)
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
-	prefillKey := types.NamespacedName{Namespace: ns, Name: "hetero-pd-prefill"}
-	decodeLWSName := "hetero-pd-decode-lws"
-	routerKey := types.NamespacedName{Namespace: ns, Name: "hetero-pd-pd-router"}
+	prefillKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(svc.Name, "prefill", false)}
+	decodeLWSName := compiler.RoleLeaderWorkerSetName(svc.Name, "decode", false)
+	routerKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(svc.Name, "router", false)}
 
 	// Wait for heterogeneous workloads, KEDA ScaledObject targeting Decode LWS, and worker+EPP NetworkPolicies.
 	eventually(t, defaultE2ETimeout, "heterogeneous P/D resources created", func() error {
@@ -612,6 +833,9 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 		if cur.Status.Phase != v1.DeploymentPhaseReady {
 			return fmt.Errorf("phase=%q, want Ready (roles=%+v)", cur.Status.Phase, cur.Status.Roles)
 		}
+		if cur.Status.ResolvedTotalGPUs != 16 {
+			return fmt.Errorf("resolvedTotalGPUs=%d, want 16", cur.Status.ResolvedTotalGPUs)
+		}
 		return nil
 	})
 }
@@ -628,6 +852,7 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "keda-race03", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Autoscaling: &v1.AutoscalingSpec{
 				MinReplicas:                &minRep,
@@ -687,16 +912,16 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 		return nil
 	})
 
-	// 4. Stop -> scales to 0; Resume -> restores minReplicas=2 cleanly without SSA dropping replicas to 1!
-	eventually(t, defaultE2ETimeout, "stop deployment", func() error {
+	// 4. Suspend=true -> scales to 0; Suspend=false -> restores minReplicas=2 cleanly without SSA dropping replicas to 1!
+	eventually(t, defaultE2ETimeout, "suspend deployment", func() error {
 		var cur v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		cur.Spec.DesiredState = v1.DesiredStateStopped
+		cur.Spec.Suspend = true
 		return sharedSuite.cl.Update(ctx, &cur)
 	})
-	eventually(t, defaultE2ETimeout, "deployment scaled to 0 when stopped", func() error {
+	eventually(t, defaultE2ETimeout, "deployment scaled to 0 when suspended", func() error {
 		var d appsv1.Deployment
 		if err := sharedSuite.cl.Get(ctx, key, &d); err != nil {
 			return err
@@ -711,7 +936,7 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		cur.Spec.DesiredState = v1.DesiredStateRunning
+		cur.Spec.Suspend = false
 		return sharedSuite.cl.Update(ctx, &cur)
 	})
 	eventually(t, defaultE2ETimeout, "deployment resumed to minReplicas=2", func() error {
@@ -731,6 +956,7 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-svc", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Autoscaling: &v1.AutoscalingSpec{
 				MinReplicas:        &zero,
@@ -772,6 +998,7 @@ func TestE2E_InferenceRouteCanaryMirrorFailoverAndCrossNamespace(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+				Roles:           []v1.RoleSpec{{Name: "serving"}},
 				Scheduling:      v1.InferSchedulingSpec{CapacityPolicy: policy},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDedicated},
 			},
@@ -926,13 +1153,13 @@ func TestE2E_InferenceRouteCanaryMirrorFailoverAndCrossNamespace(t *testing.T) {
 		return nil
 	})
 
-	// 4. Stop shadow-v2 -> RequestMirror filter automatically omitted!
-	eventually(t, defaultE2ETimeout, "stop shadow-v2", func() error {
+	// 4. Suspend shadow-v2 -> RequestMirror filter automatically omitted!
+	eventually(t, defaultE2ETimeout, "suspend shadow-v2", func() error {
 		var s v1.InferenceDeployment
 		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: nsA, Name: "shadow-v2"}, &s); err != nil {
 			return err
 		}
-		s.Spec.DesiredState = v1.DesiredStateStopped
+		s.Spec.Suspend = true
 		return sharedSuite.cl.Update(ctx, &s)
 	})
 	eventually(t, defaultE2ETimeout, "Stopped mirror omitted from HTTPRoute", func() error {
@@ -1045,6 +1272,7 @@ func TestE2E_HardwareFaultHealingPodDiagnosisAndHeartbeatIsolation(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{Name: "heal-svc", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Lifecycle: &v1.InferLifecycleSpec{
 				IdleStopSeconds: new(int64(3600)),

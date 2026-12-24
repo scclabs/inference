@@ -21,7 +21,9 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -69,16 +71,18 @@ func TestWarmupGateAndRunningReWarming(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "warmup-llm", Namespace: "default", UID: "uid-warm", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
 			ModelSource: v1.ModelSource{
 				ExternalRef: &v1.ExternalModelRef{APIGroup: "registry.example.com", Kind: "ClusterModel", Name: "qwen"},
 			},
 			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologySingleNode,
-				Replicas:           2,
-				ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(1))},
-			},
+			Roles: []v1.RoleSpec{{
+				Name:     "serving",
+				Kind:     v1.RoleKindServing,
+				Replicas: 2,
+				Resources: corev1.ResourceList{
+					"nvidia.com/gpu": resource.MustParse("1"),
+				},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -138,7 +142,7 @@ func TestWarmupGateAndRunningReWarming(t *testing.T) {
 
 	// 3. Cache starts re-warming while running -> scale update still reconciles existing Deployment.
 	resolver.ready = false
-	cur.Spec.Topology.Replicas = 3
+	cur.Spec.Roles[0].Replicas = 3
 	cur.Generation = 2
 	_ = cl.Update(ctx, &cur)
 	if _, err := r.Reconcile(ctx, req); err != nil {

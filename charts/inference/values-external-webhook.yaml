@@ -1,0 +1,8 @@
+# External Mutating Webhook overlay:
+# Disables default CPU/memory injection when roles leave resources empty so an external
+# cluster Mutating Webhook can expand custom podLabels cleanly while inference reads back
+# final effective resources & GPU models into status.roles[] and status.resolvedTotalGPUs.
+omitDefaultResources: true
+defaultShmSize: "8Gi"
+features:
+  preStopMode: "exec"

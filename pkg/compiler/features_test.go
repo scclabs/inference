@@ -60,9 +60,11 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		t.Errorf("preStop = %+v, want native Sleep(20)", lc)
 	}
 
-	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2}
-	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 2}
+	svc.Spec.Autoscaling = nil
+	svc.Spec.Roles = []v1.RoleSpec{
+		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
+		{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 2},
+	}
 	if got := RenderPodDisruptionBudgets(svc); len(got) != 2 {
 		t.Errorf("disaggregated pdbs = %d, want 2", len(got))
 	}
@@ -271,19 +273,25 @@ func TestF11SGLangMultiNodeAndDisaggregatedAutoscaling(t *testing.T) {
 	}
 
 	disagg := baseService()
-	disagg.Spec.Topology.Mode = v1.TopologyDisaggregated
-	disagg.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
-		Replicas: 1,
-		Autoscaling: &v1.AutoscalingSpec{
-			MaxReplicas:                4,
-			ScaleUpQueueDepthThreshold: 8,
+	disagg.Spec.Autoscaling = nil
+	disagg.Spec.Roles = []v1.RoleSpec{
+		{
+			Name:     "prefill",
+			Kind:     v1.RoleKindPrefill,
+			Replicas: 1,
+			Autoscaling: &v1.AutoscalingSpec{
+				MaxReplicas:                4,
+				ScaleUpQueueDepthThreshold: 8,
+			},
 		},
-	}
-	disagg.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-		Replicas: 2,
-		Autoscaling: &v1.AutoscalingSpec{
-			MaxReplicas:                    8,
-			ScaleUpKVCacheThresholdPercent: 85,
+		{
+			Name:     "decode",
+			Kind:     v1.RoleKindDecode,
+			Replicas: 2,
+			Autoscaling: &v1.AutoscalingSpec{
+				MaxReplicas:                    8,
+				ScaleUpKVCacheThresholdPercent: 85,
+			},
 		},
 	}
 	sos := renderScaledObjectsFromPlans(disagg, BuildRolePlans(disagg), DefaultPrometheusAddress, nil, false)

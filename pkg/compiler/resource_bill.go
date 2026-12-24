@@ -31,6 +31,7 @@ import (
 // footprint of one RolePlan.
 type RoleResourceBill struct {
 	Role                 string              `json:"role"`
+	Kind                 v1.RoleKind         `json:"kind,omitempty"`
 	EffectiveTopology    v1.TopologyMode     `json:"effectiveTopology"`
 	WorkloadKind         string              `json:"workloadKind"`
 	WorkloadName         string              `json:"workloadName"`
@@ -75,10 +76,7 @@ func CalculateResourceBill(
 		return ServiceResourceBill{}, err
 	}
 	plans := BuildRolePlansWithFlavors(dep, resolvedFlavors, false)
-	effTopo := EffectiveTopology(dep.Spec.Topology)
-	if len(plans) == 1 && plans[0].Role == roleServing {
-		effTopo = plans[0].EffectiveTopology
-	}
+	effTopo := EffectiveTopologyFromPlans(dep, plans)
 	out := ServiceResourceBill{
 		EffectiveTopology:     effTopo,
 		Roles:                 make([]RoleResourceBill, 0, len(plans)),
@@ -144,15 +142,18 @@ func buildRoleResourceBillForService(svc *v1.InferenceDeployment, rp RolePlan) R
 	effectiveCPU := rb.CPUPerPod.MilliValue()
 	effectiveMem := rb.MemoryPerPod.Value()
 	for _, sc := range svc.Spec.Sidecars {
-		if !sidecarMatchesRole(sc.TargetRoles, rp.Role, "") {
+		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, "") {
 			continue
 		}
-		cCPU, cMem := containerComputeRequest(sc.Container.Resources)
+		cCPU, cMem := resourceListCompute(sc.Resources)
 		effectiveCPU += cCPU
 		effectiveMem += cMem
 	}
 	for _, ic := range svc.Spec.InitContainers {
-		cCPU, cMem := containerComputeRequest(ic.Resources)
+		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, "") {
+			continue
+		}
+		cCPU, cMem := resourceListCompute(ic.Resources)
 		if cCPU > effectiveCPU {
 			effectiveCPU = cCPU
 		}
@@ -165,15 +166,11 @@ func buildRoleResourceBillForService(svc *v1.InferenceDeployment, rp RolePlan) R
 	return rb
 }
 
-func containerComputeRequest(res corev1.ResourceRequirements) (milliCPU, memBytes int64) {
-	if q, ok := res.Requests[corev1.ResourceCPU]; ok && q.Sign() > 0 {
-		milliCPU = q.MilliValue()
-	} else if q, ok := res.Limits[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+func resourceListCompute(res corev1.ResourceList) (milliCPU, memBytes int64) {
+	if q, ok := res[corev1.ResourceCPU]; ok && q.Sign() > 0 {
 		milliCPU = q.MilliValue()
 	}
-	if q, ok := res.Requests[corev1.ResourceMemory]; ok && q.Sign() > 0 {
-		memBytes = q.Value()
-	} else if q, ok := res.Limits[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+	if q, ok := res[corev1.ResourceMemory]; ok && q.Sign() > 0 {
 		memBytes = q.Value()
 	}
 	return milliCPU, memBytes
@@ -182,6 +179,7 @@ func containerComputeRequest(res corev1.ResourceRequirements) (milliCPU, memByte
 func buildRoleResourceBill(rp RolePlan) RoleResourceBill {
 	rb := RoleResourceBill{
 		Role:              rp.Role,
+		Kind:              rp.Kind,
 		EffectiveTopology: rp.EffectiveTopology,
 		WorkloadKind:      rp.WorkloadKind,
 		WorkloadName:      rp.WorkloadName,
@@ -194,31 +192,36 @@ func buildRoleResourceBill(rp RolePlan) RoleResourceBill {
 	if !rp.IsEngineWorker {
 		cpuQty := resource.MustParse("250m")
 		memQty := resource.MustParse("256Mi")
-		if rp.RouterResources != nil {
-			if c, ok := rp.RouterResources.Requests[corev1.ResourceCPU]; ok {
-				cpuQty = c.DeepCopy()
-			} else if c, ok := rp.RouterResources.Limits[corev1.ResourceCPU]; ok {
-				cpuQty = c.DeepCopy()
-			}
-			if m, ok := rp.RouterResources.Requests[corev1.ResourceMemory]; ok {
-				memQty = m.DeepCopy()
-			} else if m, ok := rp.RouterResources.Limits[corev1.ResourceMemory]; ok {
-				memQty = m.DeepCopy()
-			}
+		if q, ok := rp.Resources[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+			cpuQty = q.DeepCopy()
+		}
+		if q, ok := rp.Resources[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+			memQty = q.DeepCopy()
 		}
 		rb.CPUPerPod = cpuQty
 		rb.MemoryPerPod = memQty
 		return rb
 	}
 
-	rb.CPUPerPod = parseQty(rp.Resources.CPU, "8")
-	rb.MemoryPerPod = parseQty(rp.Resources.Memory, "32Gi")
-	acc := ResolveAccelerator(rp.Resources)
-	if acc.Count > 0 && acc.ResourceClaimTemplateName == "" {
-		rb.AcceleratorName = acc.ResourceName
-		rb.AcceleratorsPerPod = acc.Count
+	cpuQty := defaultCPUQty.DeepCopy()
+	if q, ok := rp.Resources[corev1.ResourceCPU]; ok && q.Sign() > 0 {
+		cpuQty = q.DeepCopy()
 	}
-	netDev := ResolveNetworkDevice(rp.Resources, rp.ForceRDMA, "")
+	memQty := defaultMemQty.DeepCopy()
+	if q, ok := rp.Resources[corev1.ResourceMemory]; ok && q.Sign() > 0 {
+		memQty = q.DeepCopy()
+	}
+	rb.CPUPerPod = cpuQty
+	rb.MemoryPerPod = memQty
+
+	if rp.ResourceClaimTemplateName == "" {
+		accName, accCount := PrimaryAccelerator(rp.Resources)
+		if accCount > 0 && accName != "" {
+			rb.AcceleratorName = accName
+			rb.AcceleratorsPerPod = accCount
+		}
+	}
+	netDev := ResolveRoleFabric(rp, "")
 	if netDev.Enabled {
 		rb.NetworkDeviceName = netDev.ResourceName
 		rb.NetworkDevicesPerPod = netDev.Count
@@ -240,13 +243,8 @@ func validateFlavorMapCoverage(dep *v1.InferenceDeployment, flavors map[string]F
 	if err := check("spec.flavorRef", dep.Spec.FlavorRef); err != nil {
 		return err
 	}
-	if p := dep.Spec.Topology.PrefillPool; p != nil {
-		if err := check("spec.topology.prefillPool.flavorRef", p.FlavorRef); err != nil {
-			return err
-		}
-	}
-	if d := dep.Spec.Topology.DecodePool; d != nil {
-		if err := check("spec.topology.decodePool.flavorRef", d.FlavorRef); err != nil {
+	for i, r := range dep.Spec.Roles {
+		if err := check(fmt.Sprintf("spec.roles[%d].flavorRef", i), r.FlavorRef); err != nil {
 			return err
 		}
 	}

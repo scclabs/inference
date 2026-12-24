@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -62,12 +63,11 @@ const (
 	DefaultTerminationGracePeriodSeconds = int64(120)
 	// DefaultPreStopSleepSeconds gives EndpointSlices and EPP time to remove the endpoint.
 	DefaultPreStopSleepSeconds = int32(15)
+	// DefaultFallbackShmSize is used when default worker memory is omitted (external webhook mode).
+	DefaultFallbackShmSize = "8Gi"
 
-	roleServing  = "serving"
-	rolePrefill  = "prefill"
-	roleDecode   = "decode"
-	rolePDRouter = "pd-router"
-	roleEPP      = "epp"
+	roleServing = "serving"
+	roleEPP     = "epp"
 
 	gpuResourceKey  = corev1.ResourceName("nvidia.com/gpu")
 	rdmaResourceKey = corev1.ResourceName("rdma/hca")
@@ -79,6 +79,8 @@ const (
 	rayWorkerScript       = "ray start --address=$(LWS_LEADER_ADDRESS):" + rayPort + " --block"
 )
 
+const kueueLabelPrefix = "kueue.x-k8s.io/"
+
 var (
 	defaultCPUQty        = resource.MustParse("8")
 	defaultMemQty        = resource.MustParse("32Gi")
@@ -86,13 +88,15 @@ var (
 	defaultFetcherMemReq = resource.MustParse("256Mi")
 	defaultFetcherCPULim = resource.MustParse("2")
 	defaultFetcherMemLim = resource.MustParse("2Gi")
+	defaultAuxCPU        = resource.MustParse("500m")
+	defaultAuxMem        = resource.MustParse("1Gi")
 
 	// DefaultPropagateLabelPrefixes defines the default label prefixes copied from
 	// InferenceDeployment metadata onto rendered workloads.
-	DefaultPropagateLabelPrefixes = []string{"kueue.x-k8s.io/"}
+	DefaultPropagateLabelPrefixes = []string{kueueLabelPrefix}
 	// DefaultPropagateAnnotationPrefixes defines the default annotation prefixes copied from
 	// InferenceDeployment metadata onto rendered workload Pod templates.
-	DefaultPropagateAnnotationPrefixes = []string{"kueue.x-k8s.io/"}
+	DefaultPropagateAnnotationPrefixes = []string{kueueLabelPrefix}
 	// DefaultSpotTolerationKey is the default preemptible node taint key tolerated when capacityPolicy=Preemptible.
 	DefaultSpotTolerationKey = "cloud.kubernetes.io/spot"
 )
@@ -108,7 +112,7 @@ type RenderOptions struct {
 	TenantLabelKey string
 	// SpotTolerationKey optionally overrides the taint key tolerated when capacityPolicy=Preemptible.
 	SpotTolerationKey string
-	// DefaultRDMAMode selects the RDMA mode used when WorkerResources.NetworkDevice.Mode is empty.
+	// DefaultRDMAMode selects the RDMA mode used when spec/role rdmaMode is empty.
 	// Defaults to IB (secure by default: requests rdma/hca without enabling hostNetwork).
 	DefaultRDMAMode string
 	// DefaultStorageInitializerImage configures the initContainer image used for
@@ -122,43 +126,17 @@ type RenderOptions struct {
 	EngineProfiles *EngineProfileRegistry
 	// UseExecPreStop falls back from Kubernetes native LifecycleHandler.Sleep to
 	// /bin/sh -c "sleep <N>" for K8s 1.28-1.29 clusters or clusters with legacy Pod
-	// mutating webhooks (e.g. older HAMi builds) that strip SleepAction from Pods.
+	// mutating webhooks that strip SleepAction from Pods.
 	UseExecPreStop bool
-}
-
-// ResolvedAccelerator holds normalized vendor-neutral accelerator requirements.
-type ResolvedAccelerator struct {
-	ResourceName              corev1.ResourceName
-	Count                     int32
-	ProductLabelKey           string
-	ProductLabelValue         string
-	ResourceClaimTemplateName string
-}
-
-// ResolveAccelerator normalizes WorkerResources into a generic accelerator descriptor,
-// preferring spec.accelerator over the gpus shorthand.
-func ResolveAccelerator(res v1.WorkerResources) ResolvedAccelerator {
-	if acc := res.Accelerator; acc != nil {
-		resName := strings.TrimSpace(acc.ResourceName)
-		if resName == "" {
-			resName = string(gpuResourceKey)
-		}
-		return ResolvedAccelerator{
-			ResourceName:              corev1.ResourceName(resName),
-			Count:                     max(acc.Count, 0),
-			ProductLabelKey:           strings.TrimSpace(acc.ProductLabelKey),
-			ProductLabelValue:         strings.TrimSpace(acc.ProductLabelValue),
-			ResourceClaimTemplateName: strings.TrimSpace(acc.ResourceClaimTemplateName),
-		}
-	}
-	var count int32
-	if res.GPUs != nil {
-		count = max(*res.GPUs, 0)
-	}
-	return ResolvedAccelerator{
-		ResourceName: gpuResourceKey,
-		Count:        count,
-	}
+	// OmitDefaultResources disables automatic 8 CPU / 32Gi memory fallback when a role
+	// omits CPU/memory (intended for external Mutating Webhook expansion overlays).
+	OmitDefaultResources bool
+	// DefaultWorkerCPU optionally overrides the default worker CPU quantity (default "8").
+	DefaultWorkerCPU string
+	// DefaultWorkerMemory optionally overrides the default worker Memory quantity (default "32Gi").
+	DefaultWorkerMemory string
+	// DefaultShmSize sets fallback /dev/shm sizeLimit when memory is omitted (default "8Gi").
+	DefaultShmSize string
 }
 
 // ResolvedNetworkDevice holds normalized vendor-neutral high-speed fabric requirements.
@@ -167,53 +145,121 @@ type ResolvedNetworkDevice struct {
 	ResourceName corev1.ResourceName
 	Count        int32
 	Mode         string
-	Annotations  map[string]string
 	EnvOverrides map[string]string
 }
 
-// ResolveNetworkDevice normalizes WorkerResources into a generic high-speed fabric descriptor.
-func ResolveNetworkDevice(res v1.WorkerResources, forceFabric bool, defaultMode string) ResolvedNetworkDevice {
+// IsAcceleratorResourceName reports whether a Kubernetes resource name represents an AI accelerator.
+func IsAcceleratorResourceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"nvidia.com/", "amd.com/", "habana.ai/", "huawei.com/", "intel.com/gpu",
+		"google.com/tpu", "aws.amazon.com/neuron", "cambricon.com/", "iluvatar.ai/", "metax-tech.com/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(lower, "/gpu") || strings.HasSuffix(lower, "/npu") || strings.HasSuffix(lower, "/tpu")
+}
+
+// IsFabricResourceName reports whether a Kubernetes resource name represents a high-speed fabric device.
+func IsFabricResourceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, "rdma/") ||
+		strings.HasPrefix(lower, "vpc.amazonaws.com/efa") ||
+		strings.HasSuffix(lower, "/rdma") ||
+		strings.HasSuffix(lower, "/hca") ||
+		strings.HasSuffix(lower, "/efa") ||
+		strings.HasSuffix(lower, "/roce")
+}
+
+// PrimaryAccelerator returns the deterministic primary accelerator resource name and integer count in res.
+func PrimaryAccelerator(res corev1.ResourceList) (corev1.ResourceName, int32) {
+	if len(res) == 0 {
+		return "", 0
+	}
+	names := make([]string, 0, len(res))
+	for k := range res {
+		if IsAcceleratorResourceName(string(k)) {
+			names = append(names, string(k))
+		}
+	}
+	if len(names) == 0 {
+		return "", 0
+	}
+	slices.Sort(names)
+	var total int64
+	primary := corev1.ResourceName(names[0])
+	for _, n := range names {
+		q := res[corev1.ResourceName(n)]
+		if v := q.Value(); v > 0 {
+			total += v
+		}
+	}
+	return primary, clampInt32(total)
+}
+
+// PrimaryFabric returns the deterministic primary high-speed fabric device resource name and count in res.
+func PrimaryFabric(res corev1.ResourceList) (corev1.ResourceName, int32) {
+	if len(res) == 0 {
+		return "", 0
+	}
+	names := make([]string, 0, len(res))
+	for k := range res {
+		if IsFabricResourceName(string(k)) {
+			names = append(names, string(k))
+		}
+	}
+	if len(names) == 0 {
+		return "", 0
+	}
+	slices.Sort(names)
+	primary := corev1.ResourceName(names[0])
+	q := res[primary]
+	return primary, clampInt32(max(q.Value(), 0))
+}
+
+// ResolveRoleFabric normalizes a RolePlan's high-speed fabric configuration.
+func ResolveRoleFabric(rp RolePlan, defaultRDMAMode string) ResolvedNetworkDevice {
 	resolveMode := func(raw string) string {
 		m := strings.TrimSpace(raw)
 		if m == "" {
-			m = strings.TrimSpace(defaultMode)
+			m = strings.TrimSpace(defaultRDMAMode)
 		}
 		if m == "" {
 			m = v1.RDMAModeIB
 		}
 		return m
 	}
-	if nd := res.NetworkDevice; nd != nil {
-		resName := strings.TrimSpace(nd.ResourceName)
-		if resName == "" {
-			resName = string(rdmaResourceKey)
-		}
-		accCount := ResolveAccelerator(res).Count
-		enabled := nd.Count > 0 || (forceFabric && accCount >= 8)
-		count := nd.Count
-		if enabled && count == 0 {
-			count = 1
-		}
-		return ResolvedNetworkDevice{
-			Enabled:      enabled,
-			ResourceName: corev1.ResourceName(resName),
-			Count:        count,
-			Mode:         resolveMode(nd.Mode),
-			Annotations:  nd.Annotations,
-			EnvOverrides: nd.EnvOverrides,
-		}
+
+	if rp.RDMAExplicit != nil && !*rp.RDMAExplicit {
+		return ResolvedNetworkDevice{Enabled: false, Mode: resolveMode(rp.RDMAMode)}
 	}
-	accCount := ResolveAccelerator(res).Count
-	enabled := forceFabric && accCount >= 8
-	var count int32
-	if enabled {
-		count = 1
+	fabricName, fabricCount := PrimaryFabric(rp.Resources)
+	_, accCount := PrimaryAccelerator(rp.Resources)
+	explicitTrue := rp.RDMAExplicit != nil && *rp.RDMAExplicit
+	enabled := fabricCount > 0 || explicitTrue || (rp.ForceRDMA && accCount >= 8)
+	if !enabled {
+		return ResolvedNetworkDevice{Enabled: false, Mode: resolveMode(rp.RDMAMode)}
+	}
+	if fabricName == "" {
+		fabricName = rdmaResourceKey
+	}
+	if fabricCount == 0 {
+		fabricCount = 1
 	}
 	return ResolvedNetworkDevice{
-		Enabled:      enabled,
-		ResourceName: rdmaResourceKey,
-		Count:        count,
-		Mode:         resolveMode(""),
+		Enabled:      true,
+		ResourceName: fabricName,
+		Count:        fabricCount,
+		Mode:         resolveMode(rp.RDMAMode),
+		EnvOverrides: rp.FlavorEnvOverrides,
 	}
 }
 
@@ -225,26 +271,9 @@ func EffectiveServingPort(svc *v1.InferenceDeployment) int32 {
 	return DefaultServingPort
 }
 
-// IsWorkloadRole reports whether a Pod role belongs to an inference workload (not EPP).
+// IsWorkloadRole reports whether a Pod role label belongs to an inference workload (not EPP).
 func IsWorkloadRole(role string) bool {
-	switch role {
-	case roleServing, rolePrefill, roleDecode, rolePDRouter:
-		return true
-	}
-	return false
-}
-
-// IsDisaggregatedRouterEnabled reports whether Disaggregated topology deploys a
-// dedicated P/D router Deployment fronted by the primary Service.
-func IsDisaggregatedRouterEnabled(svc *v1.InferenceDeployment) bool {
-	if svc == nil || svc.Spec.Topology.Mode != v1.TopologyDisaggregated {
-		return false
-	}
-	r := svc.Spec.Topology.DisaggregatedRouter
-	if r == nil {
-		return false
-	}
-	return r.Enabled == nil || *r.Enabled
+	return role != "" && role != roleEPP
 }
 
 // ModelMountSpec describes the resolved storage location of model weights.
@@ -271,32 +300,44 @@ func RevisionHash(svc *v1.InferenceDeployment) string {
 		_, _ = h.Write(strconv.AppendInt(numBuf[:0], v, 10))
 		_, _ = h.Write([]byte{'|'})
 	}
+	writeStrList := func(items []string) {
+		for _, item := range items {
+			_, _ = h.Write([]byte(item))
+			_, _ = h.Write([]byte{'\x1f'})
+		}
+		_, _ = h.Write([]byte{'|'})
+	}
+	writeRes := func(res corev1.ResourceList) {
+		if len(res) == 0 {
+			writePipe("")
+			return
+		}
+		keys := make([]string, 0, len(res))
+		for k := range res {
+			keys = append(keys, string(k))
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			q := res[corev1.ResourceName(k)]
+			writePipe(k + "=" + q.String())
+		}
+	}
+
 	writePipe(svc.Spec.Engine.Image)
 	writePipe(string(svc.Spec.Engine.Type))
-	for _, c := range svc.Spec.Engine.Command {
-		_, _ = h.Write([]byte(c))
-		_, _ = h.Write([]byte{'\x1f'})
-	}
-	_, _ = h.Write([]byte{'|'})
-	for _, a := range svc.Spec.Engine.Args {
-		_, _ = h.Write([]byte(a))
-		_, _ = h.Write([]byte{'\x1f'})
-	}
-	_, _ = h.Write([]byte{'|'})
+	writePipe(string(svc.Spec.Engine.ImagePullPolicy))
+	writeStrList(svc.Spec.Engine.Command)
+	writeStrList(svc.Spec.Engine.Args)
+	writePipe(svc.Spec.Engine.Script)
 	writePipe(svc.Spec.Engine.WorkingDir)
-	for _, arg := range svc.Spec.Engine.ExtraArgs {
-		_, _ = h.Write([]byte(arg))
-		_, _ = h.Write([]byte{' '})
-	}
-	_, _ = h.Write([]byte{'|'})
+	writeStrList(svc.Spec.Engine.ExtraArgs)
 	writeInt(int64(EffectiveServingPort(svc)))
-	writeInt(int64(svc.Spec.Topology.TensorParallelSize))
-	writeInt(int64(svc.Spec.Topology.PipelineParallelSize))
 	writeInt(int64(svc.Spec.Engine.MaxModelLen))
 	writePipe(svc.Spec.Engine.GPUMemoryUtilization)
-	if svc.Spec.Topology.ExpertParallel {
-		writePipe("ep")
-	}
+	writePipe(svc.Spec.KVTransferBackend)
+	writePipe(svc.Spec.RDMAMode)
+	writePipe(svc.Spec.ResourceClaimTemplateName)
+	writeRes(svc.Spec.Resources)
 	if svc.Spec.FlavorRef != nil {
 		writePipe(svc.Spec.FlavorRef.APIGroup + "/" + svc.Spec.FlavorRef.Kind + "/" + svc.Spec.FlavorRef.Name)
 	}
@@ -304,10 +345,14 @@ func RevisionHash(svc *v1.InferenceDeployment) string {
 		writePipe(ev.Name + "=" + ev.Value)
 	}
 	for _, c := range svc.Spec.InitContainers {
-		writePipe("init:" + c.Name + ":" + c.Image)
+		writePipe("init:" + c.Name + ":" + c.Image + ":" + c.Script)
+		writeStrList(c.Command)
+		writeStrList(c.Args)
 	}
 	for _, sc := range svc.Spec.Sidecars {
-		writePipe("sidecar:" + sc.Container.Name + ":" + sc.Container.Image)
+		writePipe("sidecar:" + sc.Name + ":" + sc.Image + ":" + sc.Script)
+		writeStrList(sc.Command)
+		writeStrList(sc.Args)
 	}
 	for _, vol := range svc.Spec.Volumes {
 		writePipe("vol:" + vol.Name + ":" + vol.MountPath + ":" + vol.SubPath)
@@ -316,38 +361,37 @@ func RevisionHash(svc *v1.InferenceDeployment) string {
 	if ms.PVC != nil {
 		writePipe(ms.PVC.ClaimName + ":" + ms.PVC.SubPath + ":" + ms.PVC.CheckpointSubPath)
 	}
-	if ms.SubPath != "" {
-		writePipe(ms.SubPath)
-	}
-	if ms.OCIImage != "" {
-		writePipe(ms.OCIImage)
-	}
-	if ms.StorageURI != "" {
-		writePipe(ms.StorageURI)
-	}
+	writePipe(ms.SubPath)
+	writePipe(ms.OCIImage)
+	writePipe(ms.StorageURI)
 	if ext := ms.ExternalRef; ext != nil {
 		writePipe(ext.APIGroup + "/" + ext.Kind + "/" + ext.Namespace + "/" + ext.Name + "@" + ext.Version)
 	}
-	writeRoleHash := func(tag string, pool *v1.InferDisaggRoleSpec) {
-		if pool == nil {
-			return
+	for i := range svc.Spec.Roles {
+		r := &svc.Spec.Roles[i]
+		writePipe("role:" + r.Name + ":" + string(r.EffectiveKind()) + ":" + string(r.WorkloadMode) + ":" + r.Image)
+		if r.Parallelism != nil {
+			writeInt(int64(r.Parallelism.TP))
+			writeInt(int64(r.Parallelism.PP))
+			if r.Parallelism.ExpertParallel {
+				writePipe("ep")
+			}
+			if r.Parallelism.GroupSize != nil {
+				writeInt(int64(*r.Parallelism.GroupSize))
+			}
 		}
-		if pool.FlavorRef == nil && len(pool.ExtraArgs) == 0 && len(pool.Env) == 0 {
-			return
+		if r.FlavorRef != nil {
+			writePipe(r.FlavorRef.APIGroup + "/" + r.FlavorRef.Kind + "/" + r.FlavorRef.Name)
 		}
-		writePipe(tag)
-		if pool.FlavorRef != nil {
-			writePipe(pool.FlavorRef.APIGroup + "/" + pool.FlavorRef.Kind + "/" + pool.FlavorRef.Name)
-		}
-		for _, a := range pool.ExtraArgs {
-			writePipe(a)
-		}
-		for _, ev := range pool.Env {
+		writeRes(r.Resources)
+		writeStrList(r.Command)
+		writeStrList(r.Args)
+		writePipe(r.Script)
+		writeStrList(r.ExtraArgs)
+		for _, ev := range r.Env {
 			writePipe(ev.Name + "=" + ev.Value)
 		}
 	}
-	writeRoleHash("prefill", svc.Spec.Topology.PrefillPool)
-	writeRoleHash("decode", svc.Spec.Topology.DecodePool)
 
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
@@ -370,6 +414,14 @@ func engineArgsForRole(
 ) []string {
 	if modelPath == "" {
 		modelPath = DefaultModelMountPath
+	}
+	if rp.Script != "" || (len(rp.Command) == 0 && len(rp.Args) == 0 && svc.Spec.Engine.Script != "") {
+		return nil
+	}
+	if len(rp.Args) > 0 {
+		out := make([]string, 0, len(rp.Args)+len(rp.ExtraArgs))
+		out = append(out, rp.Args...)
+		return append(out, rp.ExtraArgs...)
 	}
 	tp := max(rp.TP, 1)
 	pp := max(rp.PP, 1)
@@ -404,12 +456,13 @@ func engineArgsForRole(
 	var args []string
 	if profile.BuildArgs != nil {
 		args = profile.BuildArgs(EngineRenderContext{
-			Service:     svc,
-			ModelPath:   modelPath,
-			ServingPort: port,
-			TP:          tp,
-			PP:          pp,
-			Role:        mn,
+			Service:        svc,
+			ModelPath:      modelPath,
+			ServingPort:    port,
+			TP:             tp,
+			PP:             pp,
+			ExpertParallel: rp.ExpertParallel,
+			Role:           mn,
 		})
 	}
 	if len(args) == 0 && mn == MultiNodeRoleWorker && profile.BuildMultiNodeSpec != nil {
@@ -427,7 +480,7 @@ func rayLeaderScript(vllmArgs []string) (string, error) {
 		}
 		quoted[i] = shellQuote(arg)
 	}
-	// Note: backticks are intentionally used instead of $(...) because kubelet expands
+	// Backticks are intentionally used instead of $(...) because kubelet expands
 	// $(VAR) expressions anywhere in container args before invoking /bin/sh.
 	return strings.Join([]string{
 		"ray start --head --port=" + rayPort,
@@ -467,6 +520,16 @@ func applyMultiNodeCommand(
 	reg *EngineProfileRegistry,
 	container *corev1.Container,
 ) error {
+	if rp.Script != "" {
+		container.Command = []string{defaultShellBin, "-c"}
+		container.Args = []string{rp.Script}
+		return nil
+	}
+	if len(rp.Command) == 0 && len(rp.Args) == 0 && svc.Spec.Engine.Script != "" {
+		container.Command = []string{defaultShellBin, "-c"}
+		container.Args = []string{svc.Spec.Engine.Script}
+		return nil
+	}
 	profile, ok := resolveEngineProfile(svc, reg)
 	if !ok {
 		return nil
@@ -478,12 +541,13 @@ func applyMultiNodeCommand(
 		return nil
 	}
 	cmd, args, err := profile.BuildMultiNodeSpec(EngineRenderContext{
-		Service:     svc,
-		ModelPath:   modelPath,
-		ServingPort: EffectiveServingPort(svc),
-		TP:          rp.TP,
-		PP:          rp.PP,
-		Role:        mn,
+		Service:        svc,
+		ModelPath:      modelPath,
+		ServingPort:    EffectiveServingPort(svc),
+		TP:             rp.TP,
+		PP:             rp.PP,
+		ExpertParallel: rp.ExpertParallel,
+		Role:           mn,
 	}, container.Args)
 	if err != nil {
 		return err
@@ -503,47 +567,55 @@ func buildWorkerPodTemplate(
 	rev string,
 	opts RenderOptions,
 ) (corev1.PodTemplateSpec, error) {
-	labels := buildWorkerPodLabels(svc, rp.Role, rev, mn, opts)
-	cpuQty := parseQty(rp.Resources.CPU, "8")
-	memQty := parseQty(rp.Resources.Memory, "32Gi")
-	acc := ResolveAccelerator(rp.Resources)
-	netDev := ResolveNetworkDevice(rp.Resources, rp.ForceRDMA, opts.DefaultRDMAMode)
-	containerRes, podResourceClaims := buildWorkerResources(cpuQty, memQty, acc, netDev)
+	labels := buildWorkerPodLabels(svc, rp, rev, mn, opts)
+	netDev := ResolveRoleFabric(rp, opts.DefaultRDMAMode)
+	containerRes, podResourceClaims, memQty, hasMem := buildWorkerResources(rp, netDev, opts)
 
 	mountPath := mount.MountPath
 	if mountPath == "" {
 		mountPath = DefaultModelMountPath
 	}
 	volumes, mounts, initContainers, err := buildWorkerVolumesAndInits(
-		svc, memQty, rp.Resources.ShmRatio, mount, mountPath, opts,
+		svc, rp, memQty, hasMem, mount, mountPath, mn, opts,
 	)
 	if err != nil {
 		return corev1.PodTemplateSpec{}, err
 	}
-	sharedMounts := sharedAuxiliaryVolumeMounts(mounts)
-	ports := buildWorkerContainerPorts(svc)
+
+	ports := buildWorkerContainerPorts(svc, rp)
 	env := buildEngineEnvWithOptions(svc, rp, mountPath, EffectiveServingPort(svc), netDev, opts)
+	envFrom := mergeEnvFrom(svc.Spec.Engine.EnvFrom, rp.EnvFrom)
 	readiness, startup, liveness := engineHTTPProbesWithRegistry(svc, opts.EngineProfiles)
 
+	workingDir := rp.WorkingDir
+	if workingDir == "" {
+		workingDir = svc.Spec.Engine.WorkingDir
+	}
+
 	engineContainer := corev1.Container{
-		Name:           containerNameEngine,
-		Image:          svc.Spec.Engine.Image,
-		WorkingDir:     svc.Spec.Engine.WorkingDir,
-		Args:           engineArgsForRole(svc, rp, mountPath, mn, opts.EngineProfiles),
-		Ports:          ports,
-		Env:            env,
-		Resources:      containerRes,
-		VolumeMounts:   mounts,
-		ReadinessProbe: readiness,
-		StartupProbe:   startup,
-		LivenessProbe:  liveness,
+		Name:            containerNameEngine,
+		Image:           rp.Image,
+		ImagePullPolicy: svc.Spec.Engine.ImagePullPolicy,
+		WorkingDir:      workingDir,
+		Args:            engineArgsForRole(svc, rp, mountPath, mn, opts.EngineProfiles),
+		Ports:           ports,
+		Env:             env,
+		EnvFrom:         envFrom,
+		Resources:       containerRes,
+		VolumeMounts:    mounts,
+		ReadinessProbe:  readiness,
+		StartupProbe:    startup,
+		LivenessProbe:   liveness,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 		},
 	}
 	profile, hasProfile := resolveEngineProfile(svc, opts.EngineProfiles)
-	if len(svc.Spec.Engine.Command) > 0 && (mn == "" || !hasProfile || profile.BuildMultiNodeSpec == nil) {
+	switch {
+	case len(rp.Command) > 0:
+		engineContainer.Command = slices.Clone(rp.Command)
+	case len(svc.Spec.Engine.Command) > 0 && (mn == "" || !hasProfile || profile.BuildMultiNodeSpec == nil):
 		engineContainer.Command = slices.Clone(svc.Spec.Engine.Command)
 	}
 	if lifecycle := buildGracefulShutdownLifecycle(svc, opts); lifecycle != nil {
@@ -553,27 +625,15 @@ func buildWorkerPodTemplate(
 		return corev1.PodTemplateSpec{}, err
 	}
 
-	containers := make([]corev1.Container, 0, 1+len(svc.Spec.Sidecars))
-	containers = append(containers, engineContainer)
-	for _, sc := range svc.Spec.Sidecars {
-		if !sidecarMatchesRole(sc.TargetRoles, rp.Role, mn) {
-			continue
-		}
-		shareVol := sc.ShareModelVolume == nil || *sc.ShareModelVolume
-		containers = append(containers, hardenAuxiliaryContainer(sc.Container, sharedMounts, shareVol))
-	}
-
 	podSpec := corev1.PodSpec{
 		AutomountServiceAccountToken:  new(false),
 		ImagePullSecrets:              svc.Spec.Engine.ImagePullSecrets,
 		TerminationGracePeriodSeconds: resolveTerminationGracePeriod(svc),
-		SecurityContext: &corev1.PodSecurityContext{
-			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		},
-		InitContainers: initContainers,
-		Containers:     containers,
-		Volumes:        volumes,
-		ResourceClaims: podResourceClaims,
+		SecurityContext:               buildPodSecurityContext(svc.Spec.SecurityContext),
+		InitContainers:                initContainers,
+		Containers:                    []corev1.Container{engineContainer},
+		Volumes:                       volumes,
+		ResourceClaims:                podResourceClaims,
 	}
 	if netDev.Enabled && netDev.Mode == v1.RDMAModeHostNetwork {
 		podSpec.HostNetwork = true
@@ -581,10 +641,10 @@ func buildWorkerPodTemplate(
 	}
 	applyRoleSchedulingSpec(svc, rp, &podSpec, opts)
 
-	annotations := propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes)
-	if netDev.Enabled && netDev.Mode == v1.RDMAModeMultus {
-		annotations = mergeStringMaps(netDev.Annotations, annotations)
-	}
+	annotations := mergeStringMaps(
+		rp.PodAnnotations,
+		propagatedAnnotationsWithOptions(svc, opts.PropagateAnnotationPrefixes),
+	)
 
 	tmpl := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -597,26 +657,55 @@ func buildWorkerPodTemplate(
 	return tmpl, nil
 }
 
+func buildPodSecurityContext(sc *v1.PodSecurityContextSpec) *corev1.PodSecurityContext {
+	out := &corev1.PodSecurityContext{
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	if sc == nil {
+		return out
+	}
+	if sc.RunAsUser != nil {
+		v := *sc.RunAsUser
+		out.RunAsUser = &v
+	}
+	if sc.RunAsGroup != nil {
+		v := *sc.RunAsGroup
+		out.RunAsGroup = &v
+	}
+	if sc.FSGroup != nil {
+		v := *sc.FSGroup
+		out.FSGroup = &v
+	}
+	if sc.RunAsNonRoot != nil {
+		v := *sc.RunAsNonRoot
+		out.RunAsNonRoot = &v
+	}
+	return out
+}
+
 func buildWorkerPodLabels(
 	svc *v1.InferenceDeployment,
-	role, rev string,
+	rp RolePlan,
+	rev string,
 	mn MultiNodeRole,
 	opts RenderOptions,
 ) map[string]string {
-	labels := workloadLabelsWithOptions(svc, role, rev, opts)
-	if role != roleServing {
-		labels[v1.LabelRole] = role
+	// Start from custom podLabels so operator-owned labels always win and cannot be spoofed.
+	labels := maps.Clone(rp.PodLabels)
+	if labels == nil {
+		labels = make(map[string]string, 12)
 	}
-	switch role {
-	case rolePrefill:
+	maps.Copy(labels, workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts))
+	switch rp.Kind {
+	case v1.RoleKindPrefill:
 		labels[v1.LabelPDRole] = v1.LabelPDRolePrefill
-	case roleDecode:
+	case v1.RoleKindDecode:
 		labels[v1.LabelPDRole] = v1.LabelPDRoleDecode
 	}
-	if servesUserTraffic(svc, role) && mn != MultiNodeRoleWorker {
+	if rp.ServesTraffic && mn != MultiNodeRoleWorker {
 		labels[v1.LabelServing] = v1.LabelServingValue
 	}
-	if isEngineWorkerRole(role) {
+	if rp.IsEngineWorker {
 		labels[v1.LabelEngineWorker] = v1.LabelEngineWorkerValue
 	}
 	if mn != "" {
@@ -626,57 +715,94 @@ func buildWorkerPodLabels(
 }
 
 func buildWorkerResources(
-	cpuQty, memQty resource.Quantity,
-	acc ResolvedAccelerator,
+	rp RolePlan,
 	netDev ResolvedNetworkDevice,
-) (corev1.ResourceRequirements, []corev1.PodResourceClaim) {
-	limits := corev1.ResourceList{
-		corev1.ResourceCPU:    cpuQty.DeepCopy(),
-		corev1.ResourceMemory: memQty.DeepCopy(),
+	opts RenderOptions,
+) (corev1.ResourceRequirements, []corev1.PodResourceClaim, resource.Quantity, bool) {
+	limits := corev1.ResourceList{}
+	requests := corev1.ResourceList{}
+	for k, q := range rp.Resources {
+		if q.Sign() <= 0 {
+			continue
+		}
+		if rp.ResourceClaimTemplateName != "" && IsAcceleratorResourceName(string(k)) {
+			continue
+		}
+		limits[k] = q.DeepCopy()
+		requests[k] = q.DeepCopy()
 	}
-	requests := corev1.ResourceList{
-		corev1.ResourceCPU:    cpuQty.DeepCopy(),
-		corev1.ResourceMemory: memQty.DeepCopy(),
+
+	if !opts.OmitDefaultResources {
+		if _, hasCPU := requests[corev1.ResourceCPU]; !hasCPU {
+			q := parseQty(opts.DefaultWorkerCPU, "8")
+			limits[corev1.ResourceCPU] = q.DeepCopy()
+			requests[corev1.ResourceCPU] = q
+		}
+		if _, hasMem := requests[corev1.ResourceMemory]; !hasMem {
+			q := parseQty(opts.DefaultWorkerMemory, "32Gi")
+			limits[corev1.ResourceMemory] = q.DeepCopy()
+			requests[corev1.ResourceMemory] = q
+		}
 	}
-	if acc.Count > 0 && acc.ResourceClaimTemplateName == "" {
-		accQty := *resource.NewQuantity(int64(acc.Count), resource.DecimalSI)
-		limits[acc.ResourceName] = accQty
-		requests[acc.ResourceName] = accQty.DeepCopy()
+
+	if netDev.Enabled && netDev.ResourceName != "" && netDev.Count > 0 {
+		if _, exists := requests[netDev.ResourceName]; !exists {
+			netQty := *resource.NewQuantity(int64(netDev.Count), resource.DecimalSI)
+			limits[netDev.ResourceName] = netQty
+			requests[netDev.ResourceName] = netQty.DeepCopy()
+		}
 	}
-	if netDev.Enabled {
-		netQty := *resource.NewQuantity(int64(netDev.Count), resource.DecimalSI)
-		limits[netDev.ResourceName] = netQty
-		requests[netDev.ResourceName] = netQty.DeepCopy()
+
+	containerRes := corev1.ResourceRequirements{}
+	if len(requests) > 0 {
+		containerRes.Requests = requests
+		containerRes.Limits = limits
 	}
-	containerRes := corev1.ResourceRequirements{Requests: requests, Limits: limits}
+
 	var podResourceClaims []corev1.PodResourceClaim
-	if acc.ResourceClaimTemplateName != "" {
+	if rp.ResourceClaimTemplateName != "" {
 		const claimName = "accelerator"
-		tplName := acc.ResourceClaimTemplateName
+		tplName := rp.ResourceClaimTemplateName
 		podResourceClaims = append(podResourceClaims, corev1.PodResourceClaim{
 			Name:                      claimName,
 			ResourceClaimTemplateName: &tplName,
 		})
 		containerRes.Claims = append(containerRes.Claims, corev1.ResourceClaim{Name: claimName})
 	}
-	return containerRes, podResourceClaims
+
+	memQty, hasMem := requests[corev1.ResourceMemory]
+	return containerRes, podResourceClaims, memQty, hasMem
 }
 
 func buildWorkerVolumesAndInits(
 	svc *v1.InferenceDeployment,
+	rp RolePlan,
 	memQty resource.Quantity,
-	shmRatio string,
+	hasMem bool,
 	mount ModelMountSpec,
 	mountPath string,
+	mn MultiNodeRole,
 	opts RenderOptions,
 ) ([]corev1.Volume, []corev1.VolumeMount, []corev1.Container, error) {
-	shmBytes := int64(float64(memQty.Value()) * parseShmRatio(shmRatio))
+	var shmSizeLimit *resource.Quantity
+	if hasMem && memQty.Sign() > 0 {
+		shmBytes := int64(float64(memQty.Value()) * parseShmRatio(rp.ShmRatio))
+		shmSizeLimit = resource.NewQuantity(shmBytes, resource.BinarySI)
+	} else {
+		fallback := strings.TrimSpace(opts.DefaultShmSize)
+		if fallback == "" {
+			fallback = DefaultFallbackShmSize
+		}
+		q := parseQty(fallback, DefaultFallbackShmSize)
+		shmSizeLimit = &q
+	}
+
 	volumes := []corev1.Volume{{
 		Name: DefaultShmVolumeName,
 		VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{
 				Medium:    corev1.StorageMediumMemory,
-				SizeLimit: resource.NewQuantity(shmBytes, resource.BinarySI),
+				SizeLimit: shmSizeLimit,
 			},
 		},
 	}}
@@ -753,32 +879,143 @@ func buildWorkerVolumesAndInits(
 	}
 
 	for _, ev := range svc.Spec.Volumes {
+		if len(ev.Roles) > 0 && !slices.Contains(ev.Roles, rp.Role) {
+			continue
+		}
 		vol, vm := buildExtraVolume(ev)
 		volumes = append(volumes, vol)
 		mounts = append(mounts, vm)
 	}
 	sharedMounts := sharedAuxiliaryVolumeMounts(mounts)
+
 	for i := range svc.Spec.InitContainers {
-		initContainers = append(initContainers, hardenAuxiliaryContainer(svc.Spec.InitContainers[i], sharedMounts, true))
+		ic := &svc.Spec.InitContainers[i]
+		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, mn) {
+			continue
+		}
+		initContainers = append(initContainers, renderInitContainer(ic, sharedMounts))
+	}
+	for i := range svc.Spec.Sidecars {
+		sc := &svc.Spec.Sidecars[i]
+		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, mn) {
+			continue
+		}
+		initContainers = append(initContainers, renderNativeSidecar(sc, sharedMounts))
 	}
 	return volumes, mounts, initContainers, nil
 }
 
-func buildWorkerContainerPorts(svc *v1.InferenceDeployment) []corev1.ContainerPort {
+func renderInitContainer(ic *v1.InitContainerSpec, sharedMounts []corev1.VolumeMount) corev1.Container {
+	shareVol := ic.ShareModelVolume == nil || *ic.ShareModelVolume
+	cmd, args := resolveExecSpec(ic.Command, ic.Args, ic.Script)
+	c := corev1.Container{
+		Name:            ic.Name,
+		Image:           ic.Image,
+		Command:         cmd,
+		Args:            args,
+		Env:             slices.Clone(ic.Env),
+		EnvFrom:         slices.Clone(ic.EnvFrom),
+		Resources:       buildAuxResourceRequirements(ic.Resources),
+		SecurityContext: hardenedAuxSecurityContext(),
+	}
+	if shareVol && len(sharedMounts) > 0 {
+		c.VolumeMounts = slices.Clone(sharedMounts)
+	}
+	return c
+}
+
+func renderNativeSidecar(sc *v1.SidecarSpec, sharedMounts []corev1.VolumeMount) corev1.Container {
+	shareVol := sc.ShareModelVolume == nil || *sc.ShareModelVolume
+	cmd, args := resolveExecSpec(sc.Command, sc.Args, sc.Script)
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	c := corev1.Container{
+		Name:            sc.Name,
+		Image:           sc.Image,
+		Command:         cmd,
+		Args:            args,
+		Ports:           buildContainerPortsFromSpec(sc.Ports),
+		Env:             slices.Clone(sc.Env),
+		EnvFrom:         slices.Clone(sc.EnvFrom),
+		Resources:       buildAuxResourceRequirements(sc.Resources),
+		RestartPolicy:   &restartAlways,
+		StartupProbe:    buildReadyCheckProbe(sc.ReadyCheck),
+		SecurityContext: hardenedAuxSecurityContext(),
+	}
+	if shareVol && len(sharedMounts) > 0 {
+		c.VolumeMounts = slices.Clone(sharedMounts)
+	}
+	return c
+}
+
+func resolveExecSpec(command, args []string, script string) ([]string, []string) {
+	if script != "" {
+		return []string{defaultShellBin, "-c"}, []string{script}
+	}
+	return slices.Clone(command), slices.Clone(args)
+}
+
+func buildAuxResourceRequirements(res corev1.ResourceList) corev1.ResourceRequirements {
+	if len(res) == 0 {
+		return corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    defaultAuxCPU.DeepCopy(),
+				corev1.ResourceMemory: defaultAuxMem.DeepCopy(),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    defaultAuxCPU.DeepCopy(),
+				corev1.ResourceMemory: defaultAuxMem.DeepCopy(),
+			},
+		}
+	}
+	req := make(corev1.ResourceList, len(res))
+	lim := make(corev1.ResourceList, len(res))
+	for k, q := range res {
+		req[k] = q.DeepCopy()
+		lim[k] = q.DeepCopy()
+	}
+	return corev1.ResourceRequirements{Requests: req, Limits: lim}
+}
+
+func hardenedAuxSecurityContext() *corev1.SecurityContext {
+	defaultProcMount := corev1.DefaultProcMount
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: new(false),
+		Privileged:               new(false),
+		RunAsNonRoot:             new(true),
+		ProcMount:                &defaultProcMount,
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
+	}
+}
+
+func buildContainerPortsFromSpec(specs []v1.ContainerPortSpec) []corev1.ContainerPort {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]corev1.ContainerPort, 0, len(specs))
+	for _, p := range specs {
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		out = append(out, corev1.ContainerPort{
+			Name:          p.Name,
+			ContainerPort: p.ContainerPort,
+			Protocol:      proto,
+		})
+	}
+	return out
+}
+
+func buildWorkerContainerPorts(svc *v1.InferenceDeployment, rp RolePlan) []corev1.ContainerPort {
 	servingPort := EffectiveServingPort(svc)
-	ports := make([]corev1.ContainerPort, 0, 1+len(svc.Spec.ExtraPorts))
+	ports := make([]corev1.ContainerPort, 0, 1+len(rp.Ports))
 	ports = append(ports, corev1.ContainerPort{
 		Name:          portNameHTTP,
 		ContainerPort: servingPort,
 		Protocol:      corev1.ProtocolTCP,
 	})
-	for _, ep := range svc.Spec.ExtraPorts {
-		proto := ep.Protocol
-		if proto == "" {
-			proto = corev1.ProtocolTCP
-		}
-		ports = append(ports, corev1.ContainerPort{Name: ep.Name, ContainerPort: ep.Port, Protocol: proto})
-	}
+	ports = append(ports, buildContainerPortsFromSpec(rp.Ports)...)
 	return ports
 }
 
@@ -798,37 +1035,28 @@ func buildExtraVolume(ev v1.InferVolume) (corev1.Volume, corev1.VolumeMount) {
 	vol := corev1.Volume{Name: ev.Name}
 	readOnly := ev.ReadOnly
 	switch {
-	case ev.ClaimName != "":
-		vol.VolumeSource = corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: ev.ClaimName,
-				ReadOnly:  ev.ReadOnly,
-			},
+	case ev.PersistentVolumeClaim != nil:
+		pvc := ev.PersistentVolumeClaim.DeepCopy()
+		if readOnly || pvc.ReadOnly {
+			readOnly = true
+			pvc.ReadOnly = true
 		}
+		vol.VolumeSource = corev1.VolumeSource{PersistentVolumeClaim: pvc}
 	case ev.EmptyDir != nil:
-		vol.VolumeSource = corev1.VolumeSource{
-			EmptyDir: ev.EmptyDir.DeepCopy(),
-		}
-	case ev.ConfigMapName != "":
+		vol.VolumeSource = corev1.VolumeSource{EmptyDir: ev.EmptyDir.DeepCopy()}
+	case ev.ConfigMap != nil:
 		readOnly = true
-		vol.VolumeSource = corev1.VolumeSource{
-			ConfigMap: &corev1.ConfigMapVolumeSource{
-				LocalObjectReference: corev1.LocalObjectReference{Name: ev.ConfigMapName},
-			},
-		}
-	case ev.SecretName != "":
+		vol.VolumeSource = corev1.VolumeSource{ConfigMap: ev.ConfigMap.DeepCopy()}
+	case ev.Secret != nil:
 		readOnly = true
-		mode := int32(0o400)
-		vol.VolumeSource = corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName:  ev.SecretName,
-				DefaultMode: &mode,
-			},
+		sec := ev.Secret.DeepCopy()
+		if sec.DefaultMode == nil {
+			mode := int32(0o400)
+			sec.DefaultMode = &mode
 		}
+		vol.VolumeSource = corev1.VolumeSource{Secret: sec}
 	case ev.CSI != nil:
-		vol.VolumeSource = corev1.VolumeSource{
-			CSI: ev.CSI.DeepCopy(),
-		}
+		vol.VolumeSource = corev1.VolumeSource{CSI: ev.CSI.DeepCopy()}
 	}
 	vm := corev1.VolumeMount{
 		Name:      ev.Name,
@@ -843,6 +1071,7 @@ const (
 	envInferenceName              = "INFERENCE_NAME"
 	envInferenceNamespace         = "INFERENCE_NAMESPACE"
 	envInferenceRole              = "INFERENCE_ROLE"
+	envInferenceRoleKind          = "INFERENCE_ROLE_KIND"
 	envInferenceModelPath         = "INFERENCE_MODEL_PATH"
 	envInferenceServingPort       = "INFERENCE_SERVING_PORT"
 	envInferenceKVTransferBackend = "INFERENCE_KV_TRANSFER_BACKEND"
@@ -871,7 +1100,7 @@ func buildEngineEnvWithOptions(
 		if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && saltEnvVar != "" && ev.Name == saltEnvVar {
 			return
 		}
-		if svc.Spec.Topology.KVTransferBackend != "" && ev.Name == envInferenceKVTransferBackend {
+		if svc.Spec.KVTransferBackend != "" && ev.Name == envInferenceKVTransferBackend {
 			return
 		}
 		userNames[ev.Name] = struct{}{}
@@ -891,6 +1120,7 @@ func buildEngineEnvWithOptions(
 		{Name: envInferenceName, Value: svc.Name},
 		{Name: envInferenceNamespace, Value: svc.Namespace},
 		{Name: envInferenceRole, Value: rp.Role},
+		{Name: envInferenceRoleKind, Value: strings.ToLower(string(rp.Kind))},
 		{Name: envInferenceModelPath, Value: mountPath},
 		{Name: envInferenceServingPort, Value: strconv.Itoa(int(servingPort))},
 	}
@@ -898,6 +1128,7 @@ func buildEngineEnvWithOptions(
 		envInferenceName:              {},
 		envInferenceNamespace:         {},
 		envInferenceRole:              {},
+		envInferenceRoleKind:          {},
 		envInferenceModelPath:         {},
 		envInferenceServingPort:       {},
 		envInferenceKVTransferBackend: {},
@@ -934,36 +1165,34 @@ func buildEngineEnvWithOptions(
 	if svc.Spec.RoutingAndCache.EnforceTenantCacheSalt && saltEnvVar != "" {
 		env = append(env, corev1.EnvVar{Name: saltEnvVar, Value: TenantCacheSalt(svc, opts.TenantLabelKey)})
 	}
-	if svc.Spec.Topology.KVTransferBackend != "" {
+	if svc.Spec.KVTransferBackend != "" {
 		env = append(env, corev1.EnvVar{
 			Name:  envInferenceKVTransferBackend,
-			Value: svc.Spec.Topology.KVTransferBackend,
+			Value: svc.Spec.KVTransferBackend,
 		})
 	}
 	return env
 }
 
-// isEngineWorkerRole reports whether role runs actual inference engine worker Pods
-// (eligible for <name>-workers headless discovery), excluding pd-router and EPP.
-func isEngineWorkerRole(role string) bool {
-	switch role {
-	case roleServing, rolePrefill, roleDecode:
-		return true
-	default:
-		return false
+func mergeEnvFrom(base, extra []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
 	}
+	out := make([]corev1.EnvFromSource, 0, len(base)+len(extra))
+	out = append(out, base...)
+	out = append(out, extra...)
+	return out
 }
 
-func sidecarMatchesRole(targetRoles []string, role string, mn MultiNodeRole) bool {
-	if len(targetRoles) == 0 {
+func auxMatchesRole(roles []string, leaderOnly bool, roleName string, mn MultiNodeRole) bool {
+	if leaderOnly {
+		return mn != MultiNodeRoleWorker
+	}
+	if len(roles) == 0 {
 		return true
 	}
-	for _, r := range targetRoles {
-		trimmed := strings.TrimSpace(r)
-		if trimmed == "" {
-			continue
-		}
-		if trimmed == role || (mn != "" && trimmed == string(mn)) {
+	for _, r := range roles {
+		if strings.TrimSpace(r) == roleName {
 			return true
 		}
 	}
@@ -973,96 +1202,51 @@ func sidecarMatchesRole(targetRoles []string, role string, mn MultiNodeRole) boo
 func sharedAuxiliaryVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
 	out := make([]corev1.VolumeMount, 0, len(mounts))
 	for _, vm := range mounts {
-		if vm.Name == DefaultShmVolumeName {
+		if vm.Name == DefaultShmVolumeName || vm.Name == DefaultCredentialsVolumeName {
 			continue
+		}
+		if vm.Name == DefaultModelVolumeName {
+			vm.ReadOnly = true
 		}
 		out = append(out, vm)
 	}
 	return out
 }
 
-func hardenAuxiliaryContainer(
-	in corev1.Container,
-	sharedMounts []corev1.VolumeMount,
-	shareVolumes bool,
-) corev1.Container {
-	c := *in.DeepCopy()
-	if c.SecurityContext == nil {
-		c.SecurityContext = &corev1.SecurityContext{}
-	}
-	defaultProcMount := corev1.DefaultProcMount
-	c.SecurityContext.AllowPrivilegeEscalation = new(false)
-	c.SecurityContext.Privileged = new(false)
-	c.SecurityContext.RunAsNonRoot = new(true)
-	c.SecurityContext.ProcMount = &defaultProcMount
-	c.SecurityContext.SELinuxOptions = nil
-	c.SecurityContext.WindowsOptions = nil
-	c.SecurityContext.AppArmorProfile = nil
-	c.SecurityContext.SeccompProfile = &corev1.SeccompProfile{
-		Type: corev1.SeccompProfileTypeRuntimeDefault,
-	}
-	if c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser == 0 {
-		c.SecurityContext.RunAsUser = nil
-	}
-	if c.SecurityContext.RunAsGroup != nil && *c.SecurityContext.RunAsGroup == 0 {
-		c.SecurityContext.RunAsGroup = nil
-	}
-	c.SecurityContext.Capabilities = &corev1.Capabilities{
-		Drop: []corev1.Capability{capDropAll},
-	}
-	filteredMounts := c.VolumeMounts[:0]
-	for _, vm := range c.VolumeMounts {
-		if vm.Name == DefaultCredentialsVolumeName {
-			continue
-		}
-		if vm.Name == DefaultModelVolumeName {
-			vm.ReadOnly = true
-		}
-		filteredMounts = append(filteredMounts, vm)
-	}
-	c.VolumeMounts = filteredMounts
-	if shareVolumes && len(sharedMounts) > 0 {
-		existingPaths := make(map[string]struct{}, len(c.VolumeMounts))
-		for _, vm := range c.VolumeMounts {
-			existingPaths[path.Clean(vm.MountPath)] = struct{}{}
-		}
-		for _, vm := range sharedMounts {
-			if _, exists := existingPaths[path.Clean(vm.MountPath)]; !exists {
-				c.VolumeMounts = append(c.VolumeMounts, vm)
+// WorkloadLabels merges propagated labels with Inference ownership labels.
+func WorkloadLabels(svc *v1.InferenceDeployment, role string) map[string]string {
+	kind := v1.RoleKindServing
+	if role == roleEPP {
+		kind = ""
+	} else if svc != nil {
+		for i := range svc.Spec.Roles {
+			if svc.Spec.Roles[i].Name == role {
+				kind = svc.Spec.Roles[i].EffectiveKind()
+				break
 			}
 		}
 	}
-	return c
+	return workloadLabelsWithOptions(svc, role, kind, RevisionHash(svc), RenderOptions{})
 }
 
-// servesUserTraffic reports whether Pods of role should carry LabelServing=true so they
-// are selected by the primary Service and InferencePool.
-func servesUserTraffic(svc *v1.InferenceDeployment, role string) bool {
-	switch role {
-	case roleServing, rolePDRouter:
-		return true
-	case roleDecode:
-		return !IsDisaggregatedRouterEnabled(svc)
-	default:
-		return false
-	}
-}
-
-// WorkloadLabels merges propagated labels with Inference ownership labels.
-func WorkloadLabels(svc *v1.InferenceDeployment, role string) map[string]string {
-	return workloadLabelsWithOptions(svc, role, RevisionHash(svc), RenderOptions{})
-}
-
-func workloadLabelsWithOptions(svc *v1.InferenceDeployment, role, rev string, opts RenderOptions) map[string]string {
+func workloadLabelsWithOptions(
+	svc *v1.InferenceDeployment,
+	role string,
+	kind v1.RoleKind,
+	rev string,
+	opts RenderOptions,
+) map[string]string {
 	prefixes := opts.PropagateLabelPrefixes
 	if len(prefixes) == 0 {
 		prefixes = DefaultPropagateLabelPrefixes
 	}
-	engineRole := isEngineWorkerRole(role)
-	out := make(map[string]string, 8+len(svc.Labels))
+	engineRole := role != roleEPP && kind != v1.RoleKindRouter
+	out := make(map[string]string, 10+len(svc.Labels))
 	for k, v := range svc.Labels {
-		if !engineRole && k == v1.LabelQueueName {
-			continue
+		if k == v1.LabelQueueName {
+			if !engineRole || strings.EqualFold(strings.TrimSpace(v), "none") {
+				continue
+			}
 		}
 		for _, p := range prefixes {
 			if p != "" && strings.HasPrefix(k, p) {
@@ -1072,15 +1256,12 @@ func workloadLabelsWithOptions(svc *v1.InferenceDeployment, role, rev string, op
 		}
 	}
 	if engineRole {
-		flavorName := RoleFlavorName(svc, role)
+		flavorName := RoleFlavorNameByName(svc, role)
 		if flavorName != "" {
 			out[v1.LabelFlavor] = flavorName
 			if key := strings.TrimSpace(opts.ExtraFlavorLabelKey); key != "" {
 				out[key] = flavorName
 			}
-		}
-		if svc.Spec.QueueName != "" {
-			out[v1.LabelQueueName] = svc.Spec.QueueName
 		}
 	}
 	out[v1.LabelManagedBy] = v1.ManagedBy
@@ -1088,6 +1269,11 @@ func workloadLabelsWithOptions(svc *v1.InferenceDeployment, role, rev string, op
 	out[v1.LabelAppComponent] = role
 	out[v1.LabelDeployment] = svc.Name
 	out[v1.LabelRole] = role
+	if kind != "" {
+		out[v1.LabelRoleKind] = strings.ToLower(string(kind))
+	} else if role == roleEPP {
+		out[v1.LabelRoleKind] = roleEPP
+	}
 	out[v1.LabelRevision] = rev
 	return out
 }
@@ -1167,8 +1353,6 @@ func resolveTerminationGracePeriod(svc *v1.InferenceDeployment) *int64 {
 
 // buildGracefulShutdownLifecycle uses Kubernetes native SleepAction by default so Distroless
 // and shell-less engine/router containers drain gracefully without requiring /bin/sh.
-// When opts.UseExecPreStop is enabled (for K8s 1.28-1.29 or legacy Pod mutating webhooks
-// that strip SleepAction), it renders an Exec sleep handler instead.
 func buildGracefulShutdownLifecycle(svc *v1.InferenceDeployment, opts RenderOptions) *corev1.Lifecycle {
 	sleepSec := DefaultPreStopSleepSeconds
 	if svc.Spec.Availability != nil && svc.Spec.Availability.PreStopSleepSeconds != nil {

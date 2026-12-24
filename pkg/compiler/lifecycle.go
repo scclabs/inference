@@ -47,7 +47,7 @@ func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEval
 		return LifecycleEvaluation{}
 	}
 	lc := svc.Spec.Lifecycle
-	if lc == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if lc == nil || svc.Spec.Suspend {
 		return LifecycleEvaluation{}
 	}
 

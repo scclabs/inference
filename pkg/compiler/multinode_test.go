@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 
@@ -30,9 +31,8 @@ import (
 // multiNodeVLLMService is a 2-node × 8-GPU vLLM group, the configuration #74 targets.
 func multiNodeVLLMService() *v1.InferenceDeployment {
 	svc := multiNodeService()
-	svc.Spec.Topology.TensorParallelSize = 8
-	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(8))
+	svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 8, PP: 2}
+	svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("8")
 	return svc
 }
 

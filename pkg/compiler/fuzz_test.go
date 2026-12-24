@@ -106,6 +106,7 @@ func TestFallbackBackendKindService(t *testing.T) {
 func FuzzValidatorsNeverPanic(f *testing.F) {
 	f.Add("s3://bucket/model", "http://169.254.169.254", "50%", "/health", "0.9")
 	f.Add("hf://org/repo;rm -rf /", "http://prom.mon.svc:9090", "invalid", "no-slash", "2.0")
+	f.Add("https://models.example.com/a", "http://[::1]:9090", "1", "/v2/health/ready", "0.5")
 	f.Fuzz(func(_ *testing.T, uri, promURL, pdbVal, probePath, gpuUtil string) {
 		_ = validateStorageURI(uri)
 		_ = ValidatePrometheusAddress(promURL)
@@ -114,6 +115,10 @@ func FuzzValidatorsNeverPanic(f *testing.F) {
 		svc := baseService()
 		svc.Spec.Engine.GPUMemoryUtilization = gpuUtil
 		svc.Spec.ModelSource.StorageURI = uri
+		svc.Spec.ShmRatio = gpuUtil
+		svc.Spec.PodLabels = map[string]string{probePath: pdbVal}
+		svc.Spec.PodAnnotations = map[string]string{probePath: uri}
+		svc.Spec.Roles[0].Script = uri
 		_ = ValidateInferenceDeployment(svc)
 	})
 }

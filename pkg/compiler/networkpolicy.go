@@ -51,7 +51,7 @@ func renderNetworkPolicies(
 	eppMode v1.EPPMode,
 	effectiveStopped bool,
 ) []*networkingv1.NetworkPolicy {
-	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if effectiveStopped || svc.Spec.Suspend {
 		return nil
 	}
 	if svc.Spec.NetworkPolicy == nil || !svc.Spec.NetworkPolicy.Enabled {
@@ -89,16 +89,29 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 			networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &sp},
 		)
 	}
-	for _, ep := range svc.Spec.ExtraPorts {
+	addInternalPort := func(ep v1.ContainerPortSpec) {
 		proto := ep.Protocol
 		if proto == "" {
 			proto = corev1.ProtocolTCP
 		}
-		p := intstr.FromInt32(ep.Port)
+		p := intstr.FromInt32(ep.ContainerPort)
 		internalPorts = append(internalPorts, networkingv1.NetworkPolicyPort{
 			Protocol: &proto,
 			Port:     &p,
 		})
+	}
+	for _, ep := range svc.Spec.Ports {
+		addInternalPort(ep)
+	}
+	for _, rp := range plans {
+		for _, ep := range rp.Ports {
+			addInternalPort(ep)
+		}
+	}
+	for _, sc := range svc.Spec.Sidecars {
+		for _, ep := range sc.Ports {
+			addInternalPort(ep)
+		}
 	}
 
 	// Rule 0: Intra-deployment peers (same InferenceDeployment) are permitted on serving,
@@ -124,7 +137,7 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 	}
 	// MultiNode / Disaggregated sibling pods require ephemeral intra-deployment TCP ports
 	// (Ray object-manager/workers, c10d MASTER_PORT 29500, NCCL/ZMQ, NIXL/Mooncake KV transfer).
-	if hasMultiNode || svc.Spec.Topology.Mode == v1.TopologyDisaggregated {
+	if hasMultiNode || IsDisaggregatedDeployment(svc) || len(plans) > 1 {
 		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
 			From: []networkingv1.NetworkPolicyPeer{intraPeer},
 		})
@@ -177,8 +190,18 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 		}
 		if extra.AllowExtraPorts {
 			addPort(corev1.ProtocolTCP, EffectiveServingPort(svc))
-			for _, ep := range svc.Spec.ExtraPorts {
-				addPort(ep.Protocol, ep.Port)
+			for _, ep := range svc.Spec.Ports {
+				addPort(ep.Protocol, ep.ContainerPort)
+			}
+			for _, rp := range plans {
+				for _, ep := range rp.Ports {
+					addPort(ep.Protocol, ep.ContainerPort)
+				}
+			}
+			for _, sc := range svc.Spec.Sidecars {
+				for _, ep := range sc.Ports {
+					addPort(ep.Protocol, ep.ContainerPort)
+				}
 			}
 		}
 		for _, ep := range extra.Ports {

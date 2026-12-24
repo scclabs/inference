@@ -52,8 +52,16 @@ func TestCustomEngineCommandPortEnvAndVolumes(t *testing.T) {
 	}
 	svc.Spec.Volumes = []v1.InferVolume{
 		{Name: "compile-cache", EmptyDir: &corev1.EmptyDirVolumeSource{}, MountPath: "/tmp/inductor"},
-		{Name: "engine-cfg", ConfigMapName: "vla-config", MountPath: "/app/config"},
-		{Name: "api-key", SecretName: "vla-secret", MountPath: "/app/secret"},
+		{
+			Name:      "engine-cfg",
+			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "vla-config"}},
+			MountPath: "/app/config",
+		},
+		{
+			Name:      "api-key",
+			Secret:    &corev1.SecretVolumeSource{SecretName: "vla-secret"},
+			MountPath: "/app/secret",
+		},
 		{Name: "tos-data", CSI: &corev1.CSIVolumeSource{Driver: "tos.csi.volcengine.com"}, MountPath: "/data"},
 	}
 
@@ -141,8 +149,8 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 		t.Errorf("Volcano PodGroup minMember = %d, want 2", minMember)
 	}
 	queue, _, _ := unstructured.NestedString(pg.Object, "spec", "queue")
-	if queue != svc.Spec.QueueName {
-		t.Errorf("Volcano PodGroup queue = %q, want %q", queue, svc.Spec.QueueName)
+	if queue != EffectiveQueueName(svc) {
+		t.Errorf("Volcano PodGroup queue = %q, want %q", queue, EffectiveQueueName(svc))
 	}
 
 	sn := baseService()
@@ -176,11 +184,13 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 
 func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
-	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2, TensorParallelSize: 2}
-	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1, TensorParallelSize: 4}
-	svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 2}
+	svc.Spec.Autoscaling = nil
+	svc.Spec.KVTransferBackend = "nixl-rdma"
+	svc.Spec.Roles = []v1.RoleSpec{
+		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2, Parallelism: &v1.ParallelismSpec{TP: 2}},
+		{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1, Parallelism: &v1.ParallelismSpec{TP: 4}},
+		{Name: "pd-router", Kind: v1.RoleKindRouter, Replicas: 2},
+	}
 
 	deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) != 3 {
@@ -196,12 +206,15 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	if decode.Spec.Template.Labels[v1.LabelServing] != "" {
 		t.Errorf("decode must not carry LabelServing=true when pd-router is enabled")
 	}
-	if router.Name != PDRouterName(svc.Name) || router.Spec.Template.Labels[v1.LabelServing] != v1.LabelServingValue {
+	if router.Name != RoleDeploymentName(svc.Name, "pd-router", false) ||
+		router.Spec.Template.Labels[v1.LabelServing] != v1.LabelServingValue {
 		t.Errorf("pd-router must carry LabelServing=true: %+v", router.Spec.Template.Labels)
 	}
 
-	pdSvcs := renderDisaggregatedPoolServices(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
-	if len(pdSvcs) != 2 || pdSvcs[0].Name != PrefillServiceName(svc.Name) || pdSvcs[1].Name != DecodeServiceName(svc.Name) {
+	pdSvcs := renderRoleInternalServices(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
+	if len(pdSvcs) != 2 ||
+		pdSvcs[0].Name != RoleServiceName(svc.Name, "prefill") ||
+		pdSvcs[1].Name != RoleServiceName(svc.Name, "decode") {
 		t.Fatalf("unexpected disaggregated pool services: %+v", pdSvcs)
 	}
 }

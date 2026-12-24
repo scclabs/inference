@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -273,6 +274,10 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
+		recordRelatedEvent(r.Recorder, svc,
+			&corev1.Node{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}, ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
+			corev1.EventTypeWarning, v1.EventReasonSuspectedNodeFault, "HardwareFaultHealing",
+			fmt.Sprintf("node=%s deployment=%s/%s pod=%s reason=%s", nodeName, svc.Namespace, svc.Name, pod.Name, faultReason))
 		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", metricReason).Inc()
 	}
 	isolated := pod.Labels[v1.LabelIsolate] == labelTrue

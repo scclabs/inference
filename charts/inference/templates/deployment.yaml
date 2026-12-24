@@ -164,6 +164,16 @@ spec:
             {{- if .Values.defaultStorageInitializerImage }}
             - --default-storage-initializer-image={{ .Values.defaultStorageInitializerImage }}
             {{- end }}
+            - --omit-default-resources={{ .Values.omitDefaultResources | default false }}
+            {{- if .Values.defaultWorkerCPU }}
+            - --default-worker-cpu={{ .Values.defaultWorkerCPU }}
+            {{- end }}
+            {{- if .Values.defaultWorkerMemory }}
+            - --default-worker-memory={{ .Values.defaultWorkerMemory }}
+            {{- end }}
+            {{- if .Values.defaultShmSize }}
+            - --default-shm-size={{ .Values.defaultShmSize }}
+            {{- end }}
             {{- if .Values.security.allowedEngineImagePrefixes }}
             - --allowed-engine-image-prefixes={{ join "," .Values.security.allowedEngineImagePrefixes }}
             {{- end }}
@@ -187,6 +197,7 @@ spec:
             - --allow-custom-metric-queries={{ .Values.security.allowCustomMetricQueries }}
             - --allow-tenant-host-network={{ .Values.security.allowTenantHostNetwork }}
             - --require-secret-mount-label={{ .Values.security.requireSecretMountLabel }}
+            - --require-non-root={{ .Values.security.requireNonRoot | default false }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

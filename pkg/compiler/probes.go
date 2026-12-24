@@ -170,3 +170,47 @@ func buildHTTPProbe(
 		FailureThreshold:    threshold,
 	}
 }
+
+func buildReadyCheckProbe(rc *v1.ReadyCheckSpec) *corev1.Probe {
+	if rc == nil {
+		return nil
+	}
+	var handler corev1.ProbeHandler
+	switch {
+	case rc.TCPSocket != nil:
+		handler.TCPSocket = &corev1.TCPSocketAction{Port: intstr.FromInt32(rc.TCPSocket.Port)}
+	case rc.HTTPGet != nil:
+		p := rc.HTTPGet.Path
+		if p == "" {
+			p = "/"
+		}
+		handler.HTTPGet = &corev1.HTTPGetAction{
+			Path:   p,
+			Port:   intstr.FromInt32(rc.HTTPGet.Port),
+			Scheme: rc.HTTPGet.Scheme,
+		}
+	case rc.Exec != nil:
+		handler.Exec = &corev1.ExecAction{Command: append([]string(nil), rc.Exec.Command...)}
+	default:
+		return nil
+	}
+	period := rc.PeriodSeconds
+	if period <= 0 {
+		period = 5
+	}
+	timeout := rc.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 5
+	}
+	threshold := rc.FailureThreshold
+	if threshold <= 0 {
+		threshold = 30
+	}
+	return &corev1.Probe{
+		ProbeHandler:        handler,
+		InitialDelaySeconds: rc.InitialDelaySeconds,
+		PeriodSeconds:       period,
+		TimeoutSeconds:      timeout,
+		FailureThreshold:    threshold,
+	}
+}

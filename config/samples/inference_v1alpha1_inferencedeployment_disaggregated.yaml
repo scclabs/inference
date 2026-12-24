@@ -1,5 +1,5 @@
-# Prefill/Decode disaggregated InferenceDeployment with dedicated P/D data-plane router
-# and gang scheduling.
+# Prefill/Decode disaggregated InferenceDeployment using unified spec.roles[] with
+# dedicated P/D data-plane router and gang scheduling.
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
 metadata:
@@ -12,37 +12,38 @@ spec:
     pvc:
       claimName: models-pvc
       subPath: qwen3-32b-instruct-bf16
-  topology:
-    mode: Disaggregated
-    kvTransferBackend: nixl-rdma
-    prefillPool:
+  kvTransferBackend: nixl-rdma
+  roles:
+    - name: prefill
+      kind: Prefill
       replicas: 4
-      tensorParallelSize: 2
-      resourcesPerWorker:
-        accelerator:
-          resourceName: nvidia.com/gpu
-          count: 2
-          productLabelKey: nvidia.com/gpu.product
-          productLabelValue: NVIDIA-H800-80GB
-        networkDevice:
-          resourceName: rdma/hca
-          count: 1
-          mode: IB
-    decodePool:
+      parallelism:
+        tp: 2
+      rdma: true
+      rdmaMode: IB
+      resources:
+        nvidia.com/gpu: "2"
+        rdma/hca: "1"
+        cpu: "16"
+        memory: 128Gi
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H800-80GB
+    - name: decode
+      kind: Decode
       replicas: 2
-      tensorParallelSize: 4
-      resourcesPerWorker:
-        accelerator:
-          resourceName: nvidia.com/gpu
-          count: 4
-          productLabelKey: nvidia.com/gpu.product
-          productLabelValue: NVIDIA-H800-80GB
-        networkDevice:
-          resourceName: rdma/hca
-          count: 1
-          mode: IB
-    disaggregatedRouter:
-      enabled: true
+      parallelism:
+        tp: 4
+      rdma: true
+      rdmaMode: IB
+      resources:
+        nvidia.com/gpu: "4"
+        rdma/hca: "1"
+        cpu: "32"
+        memory: 256Gi
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H800-80GB
+    - name: pd-router
+      kind: Router
       replicas: 2
   scheduling:
     gangScheduling:

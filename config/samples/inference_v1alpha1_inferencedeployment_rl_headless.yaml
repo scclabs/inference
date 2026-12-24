@@ -1,6 +1,6 @@
-# Pure-mechanism disaggregated RL rollout sampling pool exposing every real GPU
-# worker via <name>-workers Headless Service and granting cross-namespace peer
-# NetworkPolicy access to extra control/rendezvous ports for external RL trainers.
+# Pure-mechanism RL rollout sampling pool exposing every real GPU worker via
+# <name>-workers Headless Service and granting cross-namespace peer NetworkPolicy
+# access to extra control/rendezvous ports for external RL trainers.
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
 metadata:
@@ -14,28 +14,31 @@ spec:
   engine:
     type: sglang
     image: lmsysorg/sglang:v0.4.5
-  topology:
-    mode: MultiNode
-    replicas: 2
-    tensorParallelSize: 8
-    pipelineParallelSize: 2
-    resourcesPerWorker:
-      gpus: 8
-      networkDevice:
-        resourceName: rdma/hca
-        count: 1
-        mode: IB
-      cpu: "64"
-      memory: 512Gi
+  roles:
+    - name: serving
+      workloadMode: MultiNode
+      replicas: 2
+      parallelism:
+        tp: 8
+        pp: 2
+      rdma: true
+      rdmaMode: IB
+      resources:
+        nvidia.com/gpu: "8"
+        rdma/hca: "1"
+        cpu: "64"
+        memory: 512Gi
+  ports:
+    - name: rl-ctrl
+      containerPort: 19000
+      appProtocol: tcp
+    - name: nixl-rdzv
+      containerPort: 29500
+      appProtocol: tcp
   scheduling:
     gangScheduling:
       enabled: true
       provider: auto
-  extraPorts:
-    - name: rl-ctrl
-      port: 19000
-    - name: nixl-rdzv
-      port: 29500
   discovery:
     headlessService: true
     publishNotReadyAddresses: true

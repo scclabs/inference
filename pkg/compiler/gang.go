@@ -62,7 +62,7 @@ func PodGroupName(svcName string) string {
 
 // IsGangSchedulingEnabled reports whether svc requests gang co-scheduling while running.
 func IsGangSchedulingEnabled(svc *v1.InferenceDeployment) bool {
-	return svc.Spec.DesiredState != v1.DesiredStateStopped &&
+	return !svc.Spec.Suspend &&
 		svc.Spec.Scheduling.GangScheduling != nil &&
 		svc.Spec.Scheduling.GangScheduling.Enabled
 }
@@ -111,7 +111,11 @@ func EffectiveGangMinMember(svc *v1.InferenceDeployment) int32 {
 // 100% parity between quota preflight and scheduler reservation (including MultiNode RDMA).
 func EffectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) corev1.ResourceList {
 	if gs := svc.Spec.Scheduling.GangScheduling; gs != nil && len(gs.MinResources) > 0 {
-		return gs.MinResources.DeepCopy()
+		out := make(corev1.ResourceList, len(gs.MinResources))
+		for k, q := range gs.MinResources {
+			out[k] = q.DeepCopy()
+		}
+		return out
 	}
 	out := corev1.ResourceList{}
 	var totalMilliCPU int64
@@ -224,7 +228,7 @@ func renderPodGroupFromPlans(
 	default:
 		queue := strings.TrimSpace(svc.Spec.Scheduling.GangScheduling.Queue)
 		if queue == "" {
-			queue = strings.TrimSpace(svc.Spec.QueueName)
+			queue = EffectiveQueueName(svc)
 		}
 		if queue == "" {
 			queue = "default"
