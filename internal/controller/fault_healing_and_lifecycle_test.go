@@ -174,6 +174,7 @@ func TestHardwareFaultHealingIsolatesAndEvictsPod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "default"},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			Availability: &v1.InferAvailabilitySpec{
 				HardwareFaultHealing: &v1.InferHardwareFaultHealingSpec{
 					Enabled:   true,
@@ -224,13 +225,17 @@ func TestInferenceRouteAutoFailoverOnPreemptingPrimary(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
 			Engine:     v1.InferEngineSpec{Image: testEngineImage},
+			Roles:      []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
 		},
 		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhasePreempting, DesiredReplicas: 2, ReadyReplicas: 0},
 	}
 	fallback := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ondemand-backup", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, DesiredReplicas: 1, ReadyReplicas: 1},
 	}
 	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-route", Namespace: "ai", Generation: 1},
@@ -290,9 +295,9 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ttl-svc", Namespace: "default", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			Engine:       v1.InferEngineSpec{Image: testEngineImage},
-			Lifecycle:    &v1.InferLifecycleSpec{TTLSecondsAfterReady: &ttl},
+			Engine:    v1.InferEngineSpec{Image: testEngineImage},
+			Roles:     []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+			Lifecycle: &v1.InferLifecycleSpec{TTLSecondsAfterReady: &ttl},
 		},
 		Status: v1.InferenceDeploymentStatus{
 			Phase:      v1.DeploymentPhaseReady,
@@ -320,9 +325,9 @@ func TestLifecycleAutoStopAndIdempotency(t *testing.T) {
 		cond.Status != metav1.ConditionTrue || cond.Reason != compiler.ReasonAutoStoppedByTTL {
 		t.Fatalf("expected LifecycleAutoStopped=True/AutoStoppedByTTL, got %+v", cond)
 	}
-	// Stored user spec must remain untouched (DesiredState stays Running).
-	if got.Spec.DesiredState != v1.DesiredStateRunning {
-		t.Errorf("controller mutated user spec.desiredState to %q", got.Spec.DesiredState)
+	// Stored user spec must remain untouched (Suspend stays false).
+	if got.Spec.Suspend {
+		t.Errorf("controller mutated user spec.suspend to true")
 	}
 	// Deployment replicas scaled down to 0.
 	var dep appsv1.Deployment
@@ -353,8 +358,8 @@ func TestIdleStopDoesNotFakeRefreshLastActiveTimeAndHonorsHeartbeat(t *testing.T
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "idle-svc", Namespace: "default", UID: "uid-idle", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState:    v1.DesiredStateRunning,
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: &idleSec},
 		},
@@ -440,16 +445,18 @@ func TestGangSchedulingVolcanoPodGroupAndDisaggregatedRouter(t *testing.T) {
 	s.AddKnownTypeWithName(compiler.VolcanoPodGroupGVK, &unstructured.Unstructured{})
 
 	svc := &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "pd-gang", Namespace: "ai"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pd-gang",
+			Namespace: "ai",
+			Labels:    map[string]string{v1.LabelQueueName: "gpu-queue"},
+		},
 		Spec: v1.InferenceDeploymentSpec{
-			QueueName: "gpu-queue",
-			Engine:    v1.InferEngineSpec{Image: testEngineImage},
-			Topology: v1.InferTopologySpec{
-				Mode:                v1.TopologyDisaggregated,
-				KVTransferBackend:   "nixl-rdma",
-				PrefillPool:         &v1.InferDisaggRoleSpec{Replicas: 2},
-				DecodePool:          &v1.InferDisaggRoleSpec{Replicas: 1},
-				DisaggregatedRouter: &v1.InferDisaggRouterSpec{Replicas: 1},
+			Engine:            v1.InferEngineSpec{Image: testEngineImage},
+			KVTransferBackend: "nixl-rdma",
+			Roles: []v1.RoleSpec{
+				{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
+				{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+				{Name: "pd-router", Kind: v1.RoleKindRouter, Replicas: 1},
 			},
 			Scheduling: v1.InferSchedulingSpec{
 				GangScheduling: &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano"},
@@ -499,6 +506,7 @@ func TestUnconfiguredExternalAdaptersDegradeCleanly(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{APIGroup: "flavor.example.com", Kind: "ClusterGPUFlavor", Name: "gpu-5090-1x"},
 			Engine:    v1.InferEngineSpec{Image: testEngineImage},
+			Roles:     []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 		},
 	}
 	svcModel := &v1.InferenceDeployment{
@@ -506,6 +514,7 @@ func TestUnconfiguredExternalAdaptersDegradeCleanly(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			ModelSource: v1.ModelSource{ExternalRef: &v1.ExternalModelRef{APIGroup: "registry.example.com", Kind: "ClusterModel", Name: "qwen-art"}},
 			Engine:      v1.InferEngineSpec{Image: testEngineImage},
+			Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).

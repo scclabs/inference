@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
@@ -34,24 +35,29 @@ import (
 // volumes, env, ports, nodeSelector, tolerations, imagePullSecrets and dnsPolicy.
 func multiNodeService() *v1.InferenceDeployment {
 	svc := baseService()
-	svc.Spec.Topology.Mode = v1.TopologyMultiNode
-	svc.Spec.Topology.TensorParallelSize = 4
-	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker = v1.WorkerResources{
-		Accelerator: &v1.AcceleratorSpec{
-			ResourceName:      "nvidia.com/gpu",
-			Count:             8,
-			ProductLabelKey:   "nvidia.com/gpu.product",
-			ProductLabelValue: "H800-80G",
-		},
-		CPU:    "8",
-		Memory: "32Gi",
-	}
-	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
+	svc.Spec.Roles = []v1.RoleSpec{{
+		Name:         roleServing,
+		Kind:         v1.RoleKindServing,
+		WorkloadMode: v1.RoleWorkloadMultiNode,
+		Parallelism:  &v1.ParallelismSpec{TP: 4, PP: 2},
+		ShmRatio:     "0.5",
+		Resources: testResourceList(
+			"cpu", "8",
+			"memory", "32Gi",
+			"nvidia.com/gpu", "8",
+		),
+		NodeSelector: map[string]string{"nvidia.com/gpu.product": "H800-80G"},
+	}}
+	svc.Spec.KVTransferBackend = "nixl-rdma"
 	svc.Spec.Engine.Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/models/.hf"}}
 	svc.Spec.Engine.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry-cred"}}
-	svc.Spec.ExtraPorts = []v1.InferPort{{Name: "metrics", Port: 8080}}
-	svc.Spec.Volumes = []v1.InferVolume{{Name: "cache", ClaimName: "cache-pvc", MountPath: "/cache", ReadOnly: true}}
+	svc.Spec.Ports = []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 8080}}
+	svc.Spec.Volumes = []v1.InferVolume{{
+		Name:                  "cache",
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "cache-pvc", ReadOnly: true},
+		MountPath:             "/cache",
+		ReadOnly:              true,
+	}}
 	svc.Spec.Scheduling = v1.InferSchedulingSpec{
 		NodeSelector: map[string]string{"node-pool": "h800"},
 		Tolerations: []corev1.Toleration{{
@@ -71,11 +77,8 @@ func multiNodeMount() ModelMountSpec {
 // hostNetwork, so multi-node pods requested no GPU and mounted no model.
 func TestRenderLeaderWorkerSetCarriesFullPodSpec(t *testing.T) {
 	svc := multiNodeService()
-	svc.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
-		ResourceName: "rdma/hca",
-		Count:        1,
-		Mode:         v1.RDMAModeHostNetwork,
-	}
+	svc.Spec.Roles[0].Resources["rdma/hca"] = resource.MustParse("1")
+	svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 	lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 
 	for _, template := range []string{"leaderTemplate", "workerTemplate"} {
@@ -338,16 +341,16 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 			name: "single node keeps replicas",
 			mutate: func(svc *v1.InferenceDeployment) {
 				svc.Spec.Autoscaling = nil
-				svc.Spec.Topology.Mode = v1.TopologySingleNode
-				svc.Spec.Topology.Replicas = 2
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadSingleNode
+				svc.Spec.Roles[0].Replicas = 2
 			},
 			want: 2,
 		},
 		{
 			name: "single node honors autoscaling minimum",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologySingleNode
-				svc.Spec.Topology.Replicas = 1
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadSingleNode
+				svc.Spec.Roles[0].Replicas = 1
 				svc.Spec.Autoscaling = &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 6}
 			},
 			want: 3,
@@ -356,9 +359,9 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 			name: "multi node multiplies groups by pipeline parallel size",
 			mutate: func(svc *v1.InferenceDeployment) {
 				svc.Spec.Autoscaling = nil
-				svc.Spec.Topology.Mode = v1.TopologyMultiNode
-				svc.Spec.Topology.Replicas = 2
-				svc.Spec.Topology.PipelineParallelSize = 3
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
+				svc.Spec.Roles[0].Replicas = 2
+				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 3}
 			},
 			want: 6,
 		},
@@ -366,28 +369,30 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 			name: "multi node defaults to leader plus one worker",
 			mutate: func(svc *v1.InferenceDeployment) {
 				svc.Spec.Autoscaling = nil
-				svc.Spec.Topology.Mode = v1.TopologyMultiNode
-				svc.Spec.Topology.Replicas = 2
-				svc.Spec.Topology.PipelineParallelSize = 0
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
+				svc.Spec.Roles[0].Replicas = 2
+				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 0}
 			},
 			want: 4,
 		},
 		{
 			name: "disaggregated sums both pools",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 2}
-				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 3}
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles = []v1.RoleSpec{
+					{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
+					{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 3},
+				}
 			},
 			want: 5,
 		},
 		{
-			name: "stopped multi node has no pods",
+			name: "suspended multi node has no pods",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.DesiredState = v1.DesiredStateStopped
-				svc.Spec.Topology.Mode = v1.TopologyMultiNode
-				svc.Spec.Topology.Replicas = 2
-				svc.Spec.Topology.PipelineParallelSize = 2
+				svc.Spec.Suspend = true
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
+				svc.Spec.Roles[0].Replicas = 2
+				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 2}
 			},
 			want: 0,
 		},
@@ -408,8 +413,9 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 	for _, pp := range []int32{0, 2, 3} {
 		svc := multiNodeService()
-		svc.Spec.Topology.Replicas = 2
-		svc.Spec.Topology.PipelineParallelSize = pp
+		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles[0].Replicas = 2
+		svc.Spec.Roles[0].Parallelism.PP = pp
 		lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 
 		groups, found, err := unstructured.NestedInt64(lws.Object, "spec", "replicas")
@@ -436,7 +442,7 @@ func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 // workload Pod must carry them (#64); selectors stay on the inference.scclabs.dev pair.
 func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 	svc := baseService()
-	for _, role := range []string{roleServing, rolePrefill, roleDecode, roleEPP} {
+	for _, role := range []string{roleServing, "prefill", "decode", roleEPP} {
 		labels := WorkloadLabels(svc, role)
 		for key, want := range map[string]string{
 			v1.LabelAppName:      svc.Name,

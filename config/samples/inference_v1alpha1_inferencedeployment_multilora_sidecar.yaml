@@ -1,5 +1,5 @@
-# Pure-mechanism shared base model + dynamic multi-LoRA syncer sidecar.
-# Uses generic volumes, sidecars, engine extraArgs, and multi-model Gateway routing.
+# Pure-mechanism shared base model + dynamic multi-LoRA native sidecar.
+# Uses generic K8s-style volumes, restricted native sidecars, engine extraArgs, and multi-model Gateway routing.
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
 metadata:
@@ -17,22 +17,29 @@ spec:
       - --enable-lora
       - --max-loras=16
       - --max-lora-rank=64
+  roles:
+    - name: serving
+      replicas: 2
+      resources:
+        nvidia.com/gpu: "1"
+        cpu: "8"
+        memory: 32Gi
   volumes:
     - name: lora-store
-      claimName: shared-loras-pvc
       mountPath: /loras
       readOnly: true
+      persistentVolumeClaim:
+        claimName: shared-loras-pvc
   sidecars:
-    - targetRoles: ["serving", "decode"]
+    - name: lora-syncer
+      image: ghcr.io/llm-d/lora-sidecar:v0.2.0
+      roles: [serving]
       shareModelVolume: true
-      container:
-        name: lora-syncer
-        image: ghcr.io/llm-d/lora-sidecar:v0.2.0
-        env:
-          - name: LORA_WATCH_DIR
-            value: /loras
-          - name: ENGINE_BASE_URL
-            value: http://127.0.0.1:8000
+      env:
+        - name: LORA_WATCH_DIR
+          value: /loras
+        - name: ENGINE_BASE_URL
+          value: http://127.0.0.1:8000
   expose:
     enabled: true
     gatewayRef:

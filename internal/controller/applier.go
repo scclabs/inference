@@ -44,6 +44,7 @@ type applyPlanResult struct {
 	exposeGatewayMissing bool
 	exposeRouteApplied   bool
 	exposeRouteName      string
+	endpoints            []v1.ServiceEndpoint
 }
 
 func (r *InferenceDeploymentReconciler) applyCompiledPlan(
@@ -62,6 +63,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 
 	res := applyPlanResult{
 		exposeGatewayMissing: plan.ExposeGatewayMissing,
+		endpoints:            plan.Endpoints,
 	}
 	if plan.InferencePool != nil {
 		res.poolApplied, res.poolErr = inferencePoolApplyResult(
@@ -96,7 +98,7 @@ func (r *InferenceDeploymentReconciler) applyPlanGang(
 	plan *compiler.CompiledPlan,
 	effectiveStopped bool,
 ) error {
-	if r.DisableGangIntegration || effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped || !compiler.IsGangSchedulingEnabled(svc) {
+	if r.DisableGangIntegration || effectiveStopped || svc.Spec.Suspend || !compiler.IsGangSchedulingEnabled(svc) {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condGangSchedulingReady)
 		return nil
 	}
@@ -145,7 +147,7 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 	for _, rp := range plan.RolePlans {
 		roleByWorkload[rp.WorkloadName] = rp
 	}
-	stopped := effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped
+	stopped := effectiveStopped || svc.Spec.Suspend
 
 	for _, lws := range plan.LeaderWorkerSets {
 		var prevLWSReplicas *int64
@@ -384,7 +386,7 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 	svc *v1.InferenceDeployment,
 	plan *compiler.CompiledPlan,
 ) error {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableKEDAIntegration {
+	if svc.Spec.Suspend || r.DisableKEDAIntegration {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
 		return nil
 	}
@@ -462,21 +464,71 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 	svc *v1.InferenceDeployment,
 	plan *compiler.CompiledPlan,
 ) error {
-	for _, name := range plan.PruneDeployments {
-		if err := r.deleteOwnedTyped(ctx, svc, &appsv1.Deployment{}, name); err != nil {
+	matchDep := []client.ListOption{
+		client.InNamespace(svc.Namespace),
+		client.MatchingLabels{v1.LabelDeployment: svc.Name},
+	}
+
+	// Dynamic role-based pruning using informer-cached lists filtered by LabelDeployment.
+	var deps appsv1.DeploymentList
+	if err := r.List(ctx, &deps, matchDep...); err != nil {
+		return err
+	}
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		if !metav1.IsControlledBy(d, svc) {
+			continue
+		}
+		if _, keep := plan.KeepDeployments[d.Name]; !keep {
+			if err := client.IgnoreNotFound(r.Delete(ctx, d)); err != nil {
+				return err
+			}
+		}
+	}
+
+	var svcs corev1.ServiceList
+	if err := r.List(ctx, &svcs, matchDep...); err != nil {
+		return err
+	}
+	for i := range svcs.Items {
+		s := &svcs.Items[i]
+		if !metav1.IsControlledBy(s, svc) {
+			continue
+		}
+		if _, keep := plan.KeepServices[s.Name]; !keep {
+			if err := client.IgnoreNotFound(r.Delete(ctx, s)); err != nil {
+				return err
+			}
+		}
+	}
+
+	var pdbs policyv1.PodDisruptionBudgetList
+	if err := r.List(ctx, &pdbs, matchDep...); err != nil {
+		return err
+	}
+	for i := range pdbs.Items {
+		p := &pdbs.Items[i]
+		if !metav1.IsControlledBy(p, svc) {
+			continue
+		}
+		if _, keep := plan.KeepPDBs[p.Name]; !keep {
+			if err := client.IgnoreNotFound(r.Delete(ctx, p)); err != nil {
+				return err
+			}
+		}
+	}
+
+	if !r.DisableLWSIntegration {
+		if err := r.pruneUnstructuredNotInKeepSet(ctx, svc, compiler.LeaderWorkerSetGVK, plan.KeepLWS); err != nil {
 			return err
 		}
 	}
-	for _, name := range plan.PruneServices {
-		if err := r.deleteOwnedTyped(ctx, svc, &corev1.Service{}, name); err != nil {
+	if !r.DisableKEDAIntegration {
+		if err := r.pruneUnstructuredNotInKeepSet(ctx, svc, compiler.ScaledObjectGVK, plan.KeepScaledObjects); err != nil {
 			return err
 		}
 	}
-	for _, name := range plan.PrunePDBs {
-		if err := r.deleteOwnedTyped(ctx, svc, &policyv1.PodDisruptionBudget{}, name); err != nil {
-			return err
-		}
-	}
+
 	for _, name := range plan.PruneNetworkPolicies {
 		if err := r.deleteOwnedTyped(ctx, svc, &networkingv1.NetworkPolicy{}, name); err != nil {
 			return err
@@ -490,6 +542,42 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 	for _, target := range plan.PruneUnstructured {
 		if err := r.deleteOwnedUnstructured(ctx, svc, target.GVK, target.Name); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (r *InferenceDeploymentReconciler) pruneUnstructuredNotInKeepSet(
+	ctx context.Context,
+	svc *v1.InferenceDeployment,
+	gvk schema.GroupVersionKind,
+	keep map[string]struct{},
+) error {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   gvk.Group,
+		Version: gvk.Version,
+		Kind:    gvk.Kind + "List",
+	})
+	err := r.List(ctx, list,
+		client.InNamespace(svc.Namespace),
+		client.MatchingLabels{v1.LabelDeployment: svc.Name},
+	)
+	if isCRDNotInstalled(err) || apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if !metav1.IsControlledBy(item, svc) {
+			continue
+		}
+		if _, ok := keep[item.GetName()]; !ok {
+			if err := client.IgnoreNotFound(r.Delete(ctx, item)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

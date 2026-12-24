@@ -167,6 +167,7 @@ func main() {
 			DenyCustomMetricQueries:     !cfg.AllowCustomMetricQueries,
 			DenyTenantHostNetwork:       !cfg.AllowTenantHostNetwork,
 			RequireSecretMountLabel:     cfg.RequireSecretMountLabel,
+			RequireNonRoot:              cfg.RequireNonRoot,
 		},
 		PropagateLabelPrefixes:         splitCSV(cfg.PropagateLabelPrefixes),
 		PropagateAnnotationPrefixes:    splitCSV(cfg.PropagateAnnotationPrefixes),
@@ -175,6 +176,10 @@ func main() {
 		DefaultRDMAMode:                cfg.DefaultRDMAMode,
 		DefaultStorageInitializerImage: cfg.DefaultStorageInitializerImage,
 		UseExecPreStop:                 cfg.PreStopHandlerMode == "exec",
+		OmitDefaultResources:           cfg.OmitDefaultResources,
+		DefaultWorkerCPU:               cfg.DefaultWorkerCPU,
+		DefaultWorkerMemory:            cfg.DefaultWorkerMemory,
+		DefaultShmSize:                 cfg.DefaultShmSize,
 		UnhealthyNodeTaints:            splitCSV(cfg.UnhealthyNodeTaints),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register controllers")

@@ -27,26 +27,43 @@ import (
 )
 
 func TestSecurityHardeningRegressions(t *testing.T) {
-	t.Run("SEC-02 rejects dangerous SecurityContext fields on sidecars and initContainers", func(t *testing.T) {
-		badContexts := []struct {
-			name string
-			sc   *corev1.SecurityContext
-		}{
-			{"privileged", &corev1.SecurityContext{Privileged: new(true)}},
-			{"allowPrivilegeEscalation", &corev1.SecurityContext{AllowPrivilegeEscalation: new(true)}},
-			{"capabilities.add", &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}}}},
-			{"seccomp Unconfined", &corev1.SecurityContext{SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined}}},
-			{"procMount Unmasked", &corev1.SecurityContext{ProcMount: new(corev1.UnmaskedProcMount)}},
-			{"runAsUser 0", &corev1.SecurityContext{RunAsUser: new(int64(0))}},
-			{"seLinuxOptions", &corev1.SecurityContext{SELinuxOptions: &corev1.SELinuxOptions{Level: "s0"}}},
+	t.Run("SEC-02 enforces hardened SecurityContext on sidecars/initContainers and rejects unsafe PodSecurityContext", func(t *testing.T) {
+		svc := baseService()
+		svc.Spec.InitContainers = []v1.InitContainerSpec{{Name: "init-1", Image: "ghcr.io/example/init:v1"}}
+		svc.Spec.Sidecars = []v1.SidecarSpec{{Name: "side", Image: "ghcr.io/example/side:v1"}}
+		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
+		if len(dep.Spec.Template.Spec.InitContainers) != 2 {
+			t.Fatalf("expected 2 initContainers (init + native sidecar), got %d", len(dep.Spec.Template.Spec.InitContainers))
 		}
-		for _, tc := range badContexts {
-			svc := baseService()
-			svc.Spec.Sidecars = []v1.InferSidecarSpec{{
-				Container: corev1.Container{Name: "side", Image: "ghcr.io/example/side:v1", SecurityContext: tc.sc},
-			}}
-			if err := ValidateInferenceDeployment(svc); err == nil {
-				t.Errorf("expected sidecar securityContext %s to be rejected", tc.name)
+		for _, c := range dep.Spec.Template.Spec.InitContainers {
+			sc := c.SecurityContext
+			if sc == nil || sc.Privileged == nil || *sc.Privileged ||
+				sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation ||
+				sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot ||
+				sc.ProcMount == nil || *sc.ProcMount != corev1.DefaultProcMount ||
+				sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault ||
+				sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, "ALL") {
+				t.Errorf("container %q securityContext not unconditionally hardened: %+v", c.Name, sc)
+			}
+		}
+
+		badPodSCs := []struct {
+			name   string
+			sc     *v1.PodSecurityContextSpec
+			policy SecurityPolicy
+		}{
+			{"negative runAsUser", &v1.PodSecurityContextSpec{RunAsUser: new(int64(-1))}, SecurityPolicy{}},
+			{"negative runAsGroup", &v1.PodSecurityContextSpec{RunAsGroup: new(int64(-1))}, SecurityPolicy{}},
+			{"negative fsGroup", &v1.PodSecurityContextSpec{FSGroup: new(int64(-1))}, SecurityPolicy{}},
+			{"runAsNonRoot conflicts with uid 0", &v1.PodSecurityContextSpec{RunAsNonRoot: new(true), RunAsUser: new(int64(0))}, SecurityPolicy{}},
+			{"policy RequireNonRoot rejects runAsNonRoot=false", &v1.PodSecurityContextSpec{RunAsNonRoot: new(false)}, SecurityPolicy{RequireNonRoot: true}},
+			{"policy RequireNonRoot rejects runAsUser=0", &v1.PodSecurityContextSpec{RunAsUser: new(int64(0))}, SecurityPolicy{RequireNonRoot: true}},
+		}
+		for _, tc := range badPodSCs {
+			s := baseService()
+			s.Spec.SecurityContext = tc.sc
+			if err := ValidateInferenceDeploymentWithOptions(s, tc.policy, nil); err == nil {
+				t.Errorf("expected pod securityContext case %q to be rejected", tc.name)
 			}
 		}
 	})
@@ -98,11 +115,16 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 
 	t.Run("SEC-07 NetworkPolicy isolates EPP role and emits dedicated EPP policy + Disaggregated MultiNode ports", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-		svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 1, TensorParallelSize: 2}
-		svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-			Replicas: 1, TensorParallelSize: 2, PipelineParallelSize: 2,
-			ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2))},
+		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles = []v1.RoleSpec{
+			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1, Parallelism: &v1.ParallelismSpec{TP: 2}},
+			{
+				Name:        "decode",
+				Kind:        v1.RoleKindDecode,
+				Replicas:    1,
+				Parallelism: &v1.ParallelismSpec{TP: 2, PP: 2},
+				Resources:   testResourceList("nvidia.com/gpu", "2"),
+			},
 		}
 		svc.Spec.NetworkPolicy = &v1.InferNetworkPolicySpec{
 			Enabled:                  true,
@@ -143,10 +165,10 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 }
 
 func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
-	t.Run("explicit GPUs=0 preserves CPU-only workload without requesting nvidia.com/gpu", func(t *testing.T) {
+	t.Run("omitting accelerator resources preserves CPU-only workload without requesting nvidia.com/gpu", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.TensorParallelSize = 1
-		svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(0))
+		svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 1}
+		svc.Spec.Roles[0].Resources = testResourceList("cpu", "8", "memory", "32Gi")
 		plan, err := Compile(svc, CompileInput{IncludeWorkloads: true, DefaultEPPMode: v1.EPPModeDisabled})
 		if err != nil {
 			t.Fatalf("Compile CPU-only: %v", err)
@@ -156,7 +178,7 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 		}
 		c := plan.Deployments[0].Spec.Template.Spec.Containers[0]
 		if _, hasGPU := c.Resources.Requests[corev1.ResourceName("nvidia.com/gpu")]; hasGPU {
-			t.Fatalf("GPUs=0 must not request nvidia.com/gpu: %+v", c.Resources.Requests)
+			t.Fatalf("CPU-only role must not request nvidia.com/gpu: %+v", c.Resources.Requests)
 		}
 	})
 
@@ -198,7 +220,7 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 		}
 	})
 
-	t.Run("EPPMode=Disabled and removing autoscaling populate full prune lists", func(t *testing.T) {
+	t.Run("EPPMode=Disabled and removing autoscaling populate prune/keep sets accurately", func(t *testing.T) {
 		svc := baseService()
 		svc.Spec.Autoscaling = nil
 		plan, err := Compile(svc, CompileInput{
@@ -216,8 +238,8 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 		if !slices.Contains(plan.PruneUnstructured, UnstructuredTarget{GVK: InferencePoolGVK, Name: InferencePoolName(svc.Name)}) {
 			t.Errorf("expected InferencePool in PruneUnstructured: %+v", plan.PruneUnstructured)
 		}
-		if !slices.Contains(plan.PruneUnstructured, UnstructuredTarget{GVK: ScaledObjectGVK, Name: svc.Name + "-keda"}) {
-			t.Errorf("expected ScaledObject in PruneUnstructured when autoscaling removed: %+v", plan.PruneUnstructured)
+		if len(plan.KeepScaledObjects) != 0 {
+			t.Errorf("expected empty KeepScaledObjects when autoscaling removed: %+v", plan.KeepScaledObjects)
 		}
 	})
 
@@ -245,9 +267,9 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 		s1 := baseService()
 		h1 := RevisionHash(s1)
 		s2 := baseService()
-		s2.Spec.Topology.PipelineParallelSize = 4
+		s2.Spec.Roles[0].Parallelism.PP = 4
 		if RevisionHash(s2) == h1 {
-			t.Error("RevisionHash did not change on PipelineParallelSize mutation")
+			t.Error("RevisionHash did not change on role PP mutation")
 		}
 		s3 := baseService()
 		s3.Spec.FlavorRef = &v1.TypedObjectRef{Name: "f2"}

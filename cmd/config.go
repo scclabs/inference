@@ -117,6 +117,10 @@ type managerConfig struct {
 	DefaultRDMAMode                string         `json:"defaultRDMAMode"`
 	DefaultStorageInitializerImage string         `json:"defaultStorageInitializerImage"`
 	PreStopHandlerMode             string         `json:"preStopHandlerMode"`
+	OmitDefaultResources           bool           `json:"omitDefaultResources"`
+	DefaultWorkerCPU               string         `json:"defaultWorkerCPU"`
+	DefaultWorkerMemory            string         `json:"defaultWorkerMemory"`
+	DefaultShmSize                 string         `json:"defaultShmSize"`
 	UnhealthyNodeTaints            string         `json:"unhealthyNodeTaints"`
 	AllowedEnginePrefixes          string         `json:"allowedEngineImagePrefixes"`
 	AllowedFetcherPrefixes         string         `json:"allowedFetcherImagePrefixes"`
@@ -129,6 +133,7 @@ type managerConfig struct {
 	AllowCustomMetricQueries       bool           `json:"allowCustomMetricQueries"`
 	AllowTenantHostNetwork         bool           `json:"allowTenantHostNetwork"`
 	RequireSecretMountLabel        bool           `json:"requireSecretMountLabel"`
+	RequireNonRoot                 bool           `json:"requireNonRoot"`
 }
 
 func defaultManagerConfig() managerConfig {
@@ -160,6 +165,9 @@ func defaultManagerConfig() managerConfig {
 		SpotTolerationKey:           compiler.DefaultSpotTolerationKey,
 		DefaultRDMAMode:             v1.RDMAModeIB,
 		PreStopHandlerMode:          "sleep",
+		DefaultWorkerCPU:            "8",
+		DefaultWorkerMemory:         "32Gi",
+		DefaultShmSize:              compiler.DefaultFallbackShmSize,
 		UnhealthyNodeTaints:         strings.Join(inferencemanager.DefaultUnhealthyNodeTaints(), ","),
 		AllowCustomPromAddr:         false,
 		AllowCustomMetricQueries:    false,
@@ -250,6 +258,14 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Default container image used for spec.modelSource.storageUri initialization when fetcherImage is omitted.")
 	fs.StringVar(&cfg.PreStopHandlerMode, "prestop-handler-mode", cfg.PreStopHandlerMode,
 		"PreStop handler rendering mode: sleep (Kubernetes native SleepAction) or exec (/bin/sh sleep for legacy webhooks).")
+	fs.BoolVar(&cfg.OmitDefaultResources, "omit-default-resources", cfg.OmitDefaultResources,
+		"Omit default CPU/memory fallback when roles leave resources empty (for external Mutating Webhook expansion).")
+	fs.StringVar(&cfg.DefaultWorkerCPU, "default-worker-cpu", cfg.DefaultWorkerCPU,
+		"Default CPU quantity applied to engine worker roles when resources.cpu is omitted.")
+	fs.StringVar(&cfg.DefaultWorkerMemory, "default-worker-memory", cfg.DefaultWorkerMemory,
+		"Default Memory quantity applied to engine worker roles when resources.memory is omitted.")
+	fs.StringVar(&cfg.DefaultShmSize, "default-shm-size", cfg.DefaultShmSize,
+		"Fallback /dev/shm sizeLimit used when worker memory is omitted.")
 	fs.StringVar(&cfg.UnhealthyNodeTaints, "unhealthy-node-taints", cfg.UnhealthyNodeTaints,
 		"Comma-separated node taint key[=value] rules treated as fatal hardware faults.")
 	fs.StringVar(&cfg.AllowedEnginePrefixes, "allowed-engine-image-prefixes", cfg.AllowedEnginePrefixes,
@@ -274,6 +290,8 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Allow tenant InferenceDeployments to request networkDevice.mode=HostNetwork.")
 	fs.BoolVar(&cfg.RequireSecretMountLabel, "require-secret-mount-label", cfg.RequireSecretMountLabel,
 		"Require Secrets mounted by InferenceDeployment to carry inference.scclabs.dev/allow-mount=true.")
+	fs.BoolVar(&cfg.RequireNonRoot, "require-non-root", cfg.RequireNonRoot,
+		"Reject InferenceDeployments setting spec.securityContext.runAsNonRoot=false or runAsUser=0.")
 }
 
 func loadConfigFileWithFlagOverrides(path string, fs *flag.FlagSet) (managerConfig, error) {

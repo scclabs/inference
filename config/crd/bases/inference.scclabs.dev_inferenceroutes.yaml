@@ -8,6 +8,8 @@ metadata:
 spec:
   group: inference.scclabs.dev
   names:
+    categories:
+    - all
     kind: InferenceRoute
     listKind: InferenceRouteList
     plural: inferenceroutes
@@ -85,11 +87,13 @@ spec:
                       properties:
                         name:
                           description: Name of the target resource.
+                          maxLength: 253
                           minLength: 1
                           type: string
                         namespace:
                           description: Namespace defaults to the referencing resource's
                             namespace when omitted.
+                          maxLength: 63
                           type: string
                       required:
                       - name
@@ -103,6 +107,7 @@ spec:
                   - deploymentRef
                   - weight
                   type: object
+                maxItems: 16
                 minItems: 1
                 type: array
               fallbackBackendKind:
@@ -117,11 +122,13 @@ spec:
                 properties:
                   name:
                     description: Name of the target resource.
+                    maxLength: 253
                     minLength: 1
                     type: string
                   namespace:
                     description: Namespace defaults to the referencing resource's
                       namespace when omitted.
+                    maxLength: 63
                     type: string
                 required:
                 - name
@@ -131,11 +138,13 @@ spec:
                 properties:
                   name:
                     description: Name of the target resource.
+                    maxLength: 253
                     minLength: 1
                     type: string
                   namespace:
                     description: Namespace defaults to the referencing resource's
                       namespace when omitted.
+                    maxLength: 63
                     type: string
                 required:
                 - name
@@ -151,6 +160,7 @@ spec:
                   hostnames.
                 items:
                   type: string
+                maxItems: 16
                 type: array
               match:
                 description: Match customizes path prefix, model header key, and optional
@@ -166,11 +176,13 @@ spec:
                       ModelHeaderName sets the HTTP header key used to match logical model names.
                       Empty inherits the manager's --default-model-header (default "X-Gateway-Model-Name").
                       Set to "-" to omit header matching (for dedicated hostnames or path prefixes).
+                    maxLength: 128
                     type: string
                   pathPrefix:
                     default: /v1
                     description: PathPrefix sets the Gateway API PathPrefix match
                       value (default "/v1").
+                    maxLength: 256
                     type: string
                 type: object
               mirrors:
@@ -194,11 +206,13 @@ spec:
                       properties:
                         name:
                           description: Name of the target resource.
+                          maxLength: 253
                           minLength: 1
                           type: string
                         namespace:
                           description: Namespace defaults to the referencing resource's
                             namespace when omitted.
+                          maxLength: 63
                           type: string
                       required:
                       - name
@@ -213,6 +227,7 @@ spec:
                   required:
                   - deploymentRef
                   type: object
+                maxItems: 8
                 type: array
               modelNames:
                 description: |-
@@ -220,6 +235,7 @@ spec:
                   (e.g. a shared base model and its sidecar/static LoRA adapters).
                 items:
                   type: string
+                maxItems: 32
                 minItems: 1
                 type: array
               requestTimeoutSeconds:
@@ -233,6 +249,7 @@ spec:
                   type: string
                 description: RouteAnnotations propagates custom annotations onto the
                   generated HTTPRoute.
+                maxProperties: 32
                 type: object
             required:
             - backends
@@ -241,6 +258,13 @@ spec:
             x-kubernetes-validations:
             - message: backends total weight must be greater than 0
               rule: self.backends.exists(b, b.weight > 0)
+            - message: modelNames entries must not be empty
+              rule: self.modelNames.all(m, size(m) > 0)
+            - message: backendRequestTimeoutSeconds cannot exceed effective requestTimeoutSeconds
+              rule: '!has(self.backendRequestTimeoutSeconds) || self.backendRequestTimeoutSeconds
+                == 0 || self.backendRequestTimeoutSeconds <= ((has(self.requestTimeoutSeconds)
+                && self.requestTimeoutSeconds > 0) ? self.requestTimeoutSeconds :
+                300)'
           status:
             description: InferenceRouteStatus reports HTTPRoute sync status.
             properties:
@@ -302,6 +326,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               httpRouteName:
                 type: string
               message:

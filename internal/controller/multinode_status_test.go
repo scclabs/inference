@@ -20,6 +20,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -43,13 +45,16 @@ var _ = Describe("MultiNode replica status", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
-				Topology: v1.InferTopologySpec{
-					Mode:                 v1.TopologyMultiNode,
-					Replicas:             2,
-					TensorParallelSize:   4,
-					PipelineParallelSize: 2,
-					ResourcesPerWorker:   v1.WorkerResources{GPUs: new(int32(8))},
-				},
+				Roles: []v1.RoleSpec{{
+					Name:         "serving",
+					Kind:         v1.RoleKindServing,
+					WorkloadMode: v1.RoleWorkloadMultiNode,
+					Replicas:     2,
+					Parallelism:  &v1.ParallelismSpec{TP: 4, PP: 2},
+					Resources: corev1.ResourceList{
+						"nvidia.com/gpu": resource.MustParse("8"),
+					},
+				}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())

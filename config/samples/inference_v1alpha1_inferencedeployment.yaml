@@ -1,5 +1,4 @@
-# Minimal InferenceDeployment: one SingleNode pool (topology.mode defaults to Auto).
-# Required by the CRD: spec.engine.image. Everything else has a default or is optional.
+# Minimal InferenceDeployment: single Serving role (workloadMode defaults to Auto, replicas defaults to 1).
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
 metadata:
@@ -12,3 +11,9 @@ spec:
     pvc:
       claimName: models-pvc
       subPath: qwen3-32b
+  roles:
+    - name: serving
+      resources:
+        nvidia.com/gpu: "1"
+        cpu: "8"
+        memory: 32Gi

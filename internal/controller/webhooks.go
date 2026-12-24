@@ -56,17 +56,22 @@ type InferenceDeploymentDefaulter struct {
 var _ admission.Defaulter[*v1.InferenceDeployment] = &InferenceDeploymentDefaulter{}
 
 func (d *InferenceDeploymentDefaulter) Default(_ context.Context, svc *v1.InferenceDeployment) error {
-	if svc.Spec.DesiredState == "" {
-		svc.Spec.DesiredState = v1.DesiredStateRunning
-	}
 	if svc.Spec.Engine.Type == "" {
 		svc.Spec.Engine.Type = v1.EngineVLLM
 	}
-	if svc.Spec.Topology.Mode == "" {
-		svc.Spec.Topology.Mode = v1.TopologyAuto
-	}
 	if svc.Spec.Scheduling.CapacityPolicy == "" {
 		svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyGuaranteed
+	}
+	for i := range svc.Spec.Roles {
+		if svc.Spec.Roles[i].Kind == "" {
+			svc.Spec.Roles[i].Kind = v1.RoleKindServing
+		}
+		if svc.Spec.Roles[i].WorkloadMode == "" {
+			svc.Spec.Roles[i].WorkloadMode = v1.RoleWorkloadAuto
+		}
+		if svc.Spec.Roles[i].Replicas == 0 {
+			svc.Spec.Roles[i].Replicas = 1
+		}
 	}
 	if d.StampShardLabel && d.TotalShards > 1 && svc.Name != "" {
 		if svc.Labels == nil {
@@ -163,20 +168,24 @@ func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.Inf
 	}
 
 	var warnings admission.Warnings
-	if compiler.EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
-		tp := max(svc.Spec.Topology.TensorParallelSize, 1)
-		pp := max(svc.Spec.Topology.PipelineParallelSize, 1)
-		groupSize := compiler.LeaderWorkerGroupSize(svc)
-		if (tp*pp)%groupSize != 0 {
+	for _, rp := range compiler.BuildRolePlans(svc) {
+		if rp.EffectiveTopology == v1.TopologyMultiNode && (rp.TP*rp.PP)%rp.PodsPerReplica != 0 {
 			warnings = append(warnings, fmt.Sprintf(
-				"MultiNode world size (TP=%d * PP=%d = %d) is not divisible by groupSize (%d)",
-				tp, pp, tp*pp, groupSize))
+				"Role %q MultiNode world size (TP=%d * PP=%d = %d) is not divisible by groupSize (%d)",
+				rp.Role, rp.TP, rp.PP, rp.TP*rp.PP, rp.PodsPerReplica))
 		}
 	}
-	if svc.Spec.NetworkPolicy != nil && svc.Spec.NetworkPolicy.Enabled &&
-		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice != nil &&
-		svc.Spec.Topology.ResourcesPerWorker.NetworkDevice.Mode == v1.RDMAModeHostNetwork {
-		warnings = append(warnings, "HostNetwork RDMA bypasses Kubernetes CNI NetworkPolicy enforcement")
+	if svc.Spec.NetworkPolicy != nil && svc.Spec.NetworkPolicy.Enabled {
+		hostNet := svc.Spec.RDMAMode == v1.RDMAModeHostNetwork
+		for _, r := range svc.Spec.Roles {
+			if r.RDMAMode == v1.RDMAModeHostNetwork {
+				hostNet = true
+				break
+			}
+		}
+		if hostNet {
+			warnings = append(warnings, "HostNetwork RDMA bypasses Kubernetes CNI NetworkPolicy enforcement")
+		}
 	}
 	return warnings, nil
 }

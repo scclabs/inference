@@ -30,32 +30,37 @@ import (
 func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Autoscaling = nil
-	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 1}
-	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1}
-	svc.Spec.Volumes = []v1.InferVolume{
-		{Name: "loras", ClaimName: "loras-pvc", MountPath: "/loras", ReadOnly: true},
+	svc.Spec.Roles = []v1.RoleSpec{
+		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+		{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
 	}
-	svc.Spec.InitContainers = []corev1.Container{
+	svc.Spec.Volumes = []v1.InferVolume{
+		{
+			Name:                  "loras",
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "loras-pvc", ReadOnly: true},
+			MountPath:             "/loras",
+			ReadOnly:              true,
+		},
+	}
+	svc.Spec.InitContainers = []v1.InitContainerSpec{
 		{
 			Name:  "warm-cache",
 			Image: "ghcr.io/llm-d/warmer:v1",
 		},
 	}
 	noShare := false
-	svc.Spec.Sidecars = []v1.InferSidecarSpec{
+	svc.Spec.Sidecars = []v1.SidecarSpec{
 		{
-			Container: corev1.Container{
-				Name:  "lora-syncer",
-				Image: "ghcr.io/llm-d/lora-sidecar:v0.2.0",
+			Name:  "lora-syncer",
+			Image: "ghcr.io/llm-d/lora-sidecar:v0.2.0",
+			Roles: []string{"decode"},
+			ReadyCheck: &v1.ReadyCheckSpec{
+				HTTPGet: &v1.HTTPGetProbeSpec{Path: "/ready", Port: 9095},
 			},
-			TargetRoles: []string{"decode"},
 		},
 		{
-			Container: corev1.Container{
-				Name:  "metrics-agent",
-				Image: "ghcr.io/llm-d/metrics:v1",
-			},
+			Name:             "metrics-agent",
+			Image:            "ghcr.io/llm-d/metrics:v1",
 			ShareModelVolume: &noShare,
 		},
 	}
@@ -63,11 +68,11 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		t.Fatalf("ValidateInferenceDeployment unexpected error: %v", err)
 	}
-	// Privileged initContainer must be rejected at validation time (SEC-02).
-	privSvc := svc.DeepCopy()
-	privSvc.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
-	if err := ValidateInferenceDeployment(privSvc); err == nil {
-		t.Fatal("expected privileged initContainer to be rejected by ValidateInferenceDeployment")
+	// InitContainer requesting accelerator must be rejected at validation time (SEC-02).
+	gpuInitSvc := svc.DeepCopy()
+	gpuInitSvc.Spec.InitContainers[0].Resources = testResourceList("nvidia.com/gpu", "1")
+	if err := ValidateInferenceDeployment(gpuInitSvc); err == nil {
+		t.Fatal("expected initContainer requesting GPU to be rejected by ValidateInferenceDeployment")
 	}
 
 	policy := SecurityPolicy{AllowedSidecarImagePrefixes: []string{"ghcr.io/llm-d/"}}
@@ -85,31 +90,48 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	}
 	prefill, decode := deps[0], deps[1]
 
-	// InitContainer hardened and inherits shared volumes.
-	if len(prefill.Spec.Template.Spec.InitContainers) != 1 {
-		t.Fatalf("prefill initContainers = %d, want 1", len(prefill.Spec.Template.Spec.InitContainers))
+	// Engine pods keep only the engine container in spec.containers; sidecars are rendered as native sidecars in initContainers.
+	if names := containerNames(prefill.Spec.Template.Spec.Containers); !slices.Equal(names, []string{containerNameEngine}) {
+		t.Fatalf("prefill containers = %v, want [engine]", names)
 	}
-	ic := prefill.Spec.Template.Spec.InitContainers[0]
-	if ic.SecurityContext == nil || *ic.SecurityContext.Privileged || *ic.SecurityContext.AllowPrivilegeEscalation {
+	if names := containerNames(decode.Spec.Template.Spec.Containers); !slices.Equal(names, []string{containerNameEngine}) {
+		t.Fatalf("decode containers = %v, want [engine]", names)
+	}
+
+	// Prefill gets warm-cache (init) + metrics-agent (native sidecar, not decode-only lora-syncer).
+	prefillInits := prefill.Spec.Template.Spec.InitContainers
+	if names := containerNames(prefillInits); !slices.Equal(names, []string{"warm-cache", "metrics-agent"}) {
+		t.Fatalf("prefill initContainers = %v, want [warm-cache, metrics-agent]", names)
+	}
+	ic := prefillInits[0]
+	if ic.SecurityContext == nil || *ic.SecurityContext.Privileged || *ic.SecurityContext.AllowPrivilegeEscalation ||
+		ic.SecurityContext.RunAsNonRoot == nil || !*ic.SecurityContext.RunAsNonRoot {
 		t.Fatalf("initContainer was not hardened: %+v", ic.SecurityContext)
 	}
-
-	// Prefill only gets metrics-agent (not decode-only lora-syncer).
-	if len(prefill.Spec.Template.Spec.Containers) != 2 || prefill.Spec.Template.Spec.Containers[1].Name != "metrics-agent" {
-		t.Fatalf("prefill containers = %v, want [engine, metrics-agent]", containerNames(prefill.Spec.Template.Spec.Containers))
+	if ic.RestartPolicy != nil {
+		t.Errorf("regular initContainer must not set restartPolicy, got %v", *ic.RestartPolicy)
 	}
-	if len(prefill.Spec.Template.Spec.Containers[1].VolumeMounts) != 0 {
+	metricsAgent := prefillInits[1]
+	if metricsAgent.RestartPolicy == nil || *metricsAgent.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Errorf("native sidecar metrics-agent must set restartPolicy=Always, got %v", metricsAgent.RestartPolicy)
+	}
+	if len(metricsAgent.VolumeMounts) != 0 {
 		t.Errorf("metrics-agent with shareModelVolume=false should not auto-mount volumes, got %+v",
-			prefill.Spec.Template.Spec.Containers[1].VolumeMounts)
+			metricsAgent.VolumeMounts)
 	}
 
-	// Decode gets both lora-syncer (with shared /models + /loras mounts) and metrics-agent.
-	if len(decode.Spec.Template.Spec.Containers) != 3 {
-		t.Fatalf("decode containers = %v, want [engine, lora-syncer, metrics-agent]", containerNames(decode.Spec.Template.Spec.Containers))
+	// Decode gets warm-cache + lora-syncer (with shared /models + /loras mounts and startupProbe) + metrics-agent.
+	decodeInits := decode.Spec.Template.Spec.InitContainers
+	if names := containerNames(decodeInits); !slices.Equal(names, []string{"warm-cache", "lora-syncer", "metrics-agent"}) {
+		t.Fatalf("decode initContainers = %v, want [warm-cache, lora-syncer, metrics-agent]", names)
 	}
-	syncer := decode.Spec.Template.Spec.Containers[1]
-	if syncer.Name != "lora-syncer" {
-		t.Fatalf("expected lora-syncer at index 1, got %s", syncer.Name)
+	syncer := decodeInits[1]
+	if syncer.RestartPolicy == nil || *syncer.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("lora-syncer must set restartPolicy=Always, got %v", syncer.RestartPolicy)
+	}
+	if syncer.StartupProbe == nil || syncer.StartupProbe.HTTPGet == nil ||
+		syncer.StartupProbe.HTTPGet.Path != "/ready" || syncer.StartupProbe.HTTPGet.Port.IntVal != 9095 {
+		t.Fatalf("lora-syncer startupProbe = %+v, want HTTPGet /ready:9095", syncer.StartupProbe)
 	}
 	mountPaths := make([]string, 0, len(syncer.VolumeMounts))
 	for _, vm := range syncer.VolumeMounts {
@@ -123,7 +145,7 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 	t.Run("MultiNode LWS stamps engine-worker on both leader and worker", func(t *testing.T) {
 		svc := multiNodeService()
-		svc.Spec.ExtraPorts = []v1.InferPort{{Name: "rl-ctrl", Port: 19000}}
+		svc.Spec.Ports = []v1.ContainerPortSpec{{Name: "rl-ctrl", ContainerPort: 19000}}
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{
 			HeadlessService:          true,
 			PublishNotReadyAddresses: true,
@@ -176,10 +198,12 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 
 	t.Run("Disaggregated stamps engine-worker on prefill+decode and excludes pd-router and epp", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-		svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 1}
-		svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1}
-		svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 1}
+		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles = []v1.RoleSpec{
+			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+			{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+			{Name: "pd-router", Kind: v1.RoleKindRouter, Replicas: 1},
+		}
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{HeadlessService: true}
 
 		deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
@@ -202,23 +226,23 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 		}
 	})
 
-	t.Run("Disabling headlessService adds workers service to prune list", func(t *testing.T) {
+	t.Run("Disabling headlessService excludes workers service from KeepServices", func(t *testing.T) {
 		svc := baseService()
 		plan, err := Compile(svc, CompileInput{DefaultEPPMode: v1.EPPModeDisabled})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(plan.PruneServices, WorkersHeadlessServiceName(svc.Name)) {
-			t.Errorf("expected %s in PruneServices, got %v", WorkersHeadlessServiceName(svc.Name), plan.PruneServices)
+		if _, kept := plan.KeepServices[WorkersHeadlessServiceName(svc.Name)]; kept {
+			t.Errorf("expected %s excluded from KeepServices, got %v", WorkersHeadlessServiceName(svc.Name), plan.KeepServices)
 		}
 	})
 }
 
 func TestNetworkPolicyExtraIngressRulesIsolateExtraPorts(t *testing.T) {
 	svc := baseService()
-	svc.Spec.ExtraPorts = []v1.InferPort{
-		{Name: "rl-ctrl", Port: 19000},
-		{Name: "nixl-rdzv", Port: 29500},
+	svc.Spec.Ports = []v1.ContainerPortSpec{
+		{Name: "rl-ctrl", ContainerPort: 19000},
+		{Name: "nixl-rdzv", ContainerPort: 29500},
 	}
 	svc.Spec.NetworkPolicy = &v1.InferNetworkPolicySpec{
 		Enabled:                  true,

@@ -24,17 +24,18 @@ spec:
       claimName: training-checkpoints-pvc
       subPath: vla-run-01
       checkpointSubPath: step-1200
+  roles:
+    - name: serving
+      workloadMode: SingleNode
+      replicas: 1
+      resources:
+        nvidia.com/gpu: "1"
+        cpu: "8"
+        memory: 32Gi
   volumes:
     - name: compile-cache
-      emptyDir: {}
       mountPath: /tmp/inductor-cache
-  topology:
-    mode: SingleNode
-    replicas: 1
-    resourcesPerWorker:
-      gpus: 1
-      cpu: "8"
-      memory: 32Gi
+      emptyDir: {}
   scheduling:
     capacityPolicy: Preemptible
     gangScheduling:

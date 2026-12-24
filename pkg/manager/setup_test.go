@@ -25,6 +25,8 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -65,9 +67,11 @@ type stubFlavorResolver struct {
 func (s *stubFlavorResolver) ResolveFlavor(_ context.Context, _ v1.TypedObjectRef) (compiler.FlavorSpec, string, error) {
 	s.calls.Add(1)
 	return compiler.FlavorSpec{
-		CPU:         "12",
-		Memory:      "48Gi",
-		Accelerator: &v1.AcceleratorSpec{Count: 2},
+		Resources: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("12"),
+			corev1.ResourceMemory: resource.MustParse("48Gi"),
+			"nvidia.com/gpu":      resource.MustParse("2"),
+		},
 	}, "rv-1", nil
 }
 
@@ -157,6 +161,7 @@ func TestRegisterControllersWithExternalSPI(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{Name: "custom-flavor-2x"},
 			Engine:    v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
+			Roles:     []v1.RoleSpec{{Name: "serving", Replicas: 1}},
 		},
 	}
 	if err := cl.Create(ctx, svc); err != nil {

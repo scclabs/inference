@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -49,37 +50,48 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 	flavorA := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-l20-2x", ResourceVersion: "1"},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU: "16", Memory: "64Gi",
-			Accelerator: &v1.AcceleratorSpec{ResourceName: "nvidia.com/gpu", Count: 2},
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("16"),
+				corev1.ResourceMemory: resource.MustParse("64Gi"),
+				"nvidia.com/gpu":      resource.MustParse("2"),
+			},
 		},
 	}
 	flavorB := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-8x", ResourceVersion: "1"},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU: "64", Memory: "512Gi",
-			Accelerator: &v1.AcceleratorSpec{ResourceName: "nvidia.com/gpu", Count: 8},
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("512Gi"),
+				"nvidia.com/gpu":      resource.MustParse("8"),
+			},
 		},
 	}
 
 	primary := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-spot-pd", Namespace: "ai", UID: "uid-primary", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			Engine:       v1.InferEngineSpec{Image: testEngineImage},
-			Topology: v1.InferTopologySpec{
-				Mode: v1.TopologyDisaggregated,
-				PrefillPool: &v1.InferDisaggRoleSpec{
-					Replicas:           2,
-					TensorParallelSize: 2,
-					FlavorRef:          &v1.TypedObjectRef{Name: "gpu-l20-2x"},
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles: []v1.RoleSpec{
+				{
+					Name:        "prefill",
+					Kind:        v1.RoleKindPrefill,
+					Replicas:    2,
+					Parallelism: &v1.ParallelismSpec{TP: 2},
+					FlavorRef:   &v1.TypedObjectRef{Name: "gpu-l20-2x"},
 				},
-				DecodePool: &v1.InferDisaggRoleSpec{
-					Replicas:             1,
-					TensorParallelSize:   8,
-					PipelineParallelSize: 2, // MultiNode Decode LWS!
-					FlavorRef:            &v1.TypedObjectRef{Name: "gpu-h800-8x"},
+				{
+					Name:        "decode",
+					Kind:        v1.RoleKindDecode,
+					Replicas:    1,
+					Parallelism: &v1.ParallelismSpec{TP: 8, PP: 2}, // MultiNode Decode LWS!
+					FlavorRef:   &v1.TypedObjectRef{Name: "gpu-h800-8x"},
 				},
-				DisaggregatedRouter: &v1.InferDisaggRouterSpec{Enabled: new(true), Replicas: 1},
+				{
+					Name:     "pd-router",
+					Kind:     v1.RoleKindRouter,
+					Replicas: 1,
+				},
 			},
 			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyPreemptible},
 		},
@@ -87,9 +99,9 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 	backup := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-guaranteed", Namespace: "ai", UID: "uid-backup", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			Engine:       v1.InferEngineSpec{Image: testEngineImage},
-			Scheduling:   v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyGuaranteed},
+			Engine:     v1.InferEngineSpec{Image: testEngineImage},
+			Roles:      []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
+			Scheduling: v1.InferSchedulingSpec{CapacityPolicy: v1.CapacityPolicyGuaranteed},
 		},
 		Status: v1.InferenceDeploymentStatus{
 			Phase:              v1.DeploymentPhaseReady,
@@ -168,8 +180,11 @@ func TestQueuedRoleStatusesAndPreemptionAutoFailover(t *testing.T) {
 	if got.Status.Flavor != "prefill=gpu-l20-2x,decode=gpu-h800-8x" {
 		t.Fatalf("Status.Flavor = %q, want prefill=gpu-l20-2x,decode=gpu-h800-8x", got.Status.Flavor)
 	}
-	if got.Spec.Topology.PrefillPool.ResourcesPerWorker.Accelerator != nil {
+	if len(got.Spec.Roles[0].Resources) != 0 {
 		t.Fatal("user spec was mutated by flavor expansion")
+	}
+	if got.Status.ResolvedTotalGPUs != 20 {
+		t.Fatalf("Status.ResolvedTotalGPUs = %d, want 20", got.Status.ResolvedTotalGPUs)
 	}
 	readyCond := meta.FindStatusCondition(got.Status.Conditions, condReady)
 	if readyCond == nil || readyCond.Status != metav1.ConditionFalse || readyCond.Reason != v1.ReasonUnschedulable {
@@ -282,17 +297,26 @@ func TestInferenceRouteRequestMirrorAndCrossNamespaceContract(t *testing.T) {
 
 	prod := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod-v1", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage, ServingPort: 8000}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage, ServingPort: 8000},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	shadow := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "shadow-v2", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{DesiredState: v1.DesiredStateRunning, Engine: v1.InferEngineSpec{Image: testEngineImage, ServingPort: 8088}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage, ServingPort: 8088},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	victim := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "secret-model", Namespace: "other-tenant"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
 	}
 	pct := int32(15)
 	route := &v1.InferenceRoute{
@@ -346,7 +370,7 @@ func TestInferenceRouteRequestMirrorAndCrossNamespaceContract(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: shadow.Name}, shadow); err != nil {
 		t.Fatalf("get shadow: %v", err)
 	}
-	shadow.Spec.DesiredState = v1.DesiredStateStopped
+	shadow.Spec.Suspend = true
 	if err := cl.Update(ctx, shadow); err != nil {
 		t.Fatalf("update shadow: %v", err)
 	}
@@ -424,7 +448,6 @@ func TestEcosystemSPIContracts(t *testing.T) {
 			Generation: 1,
 		},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
 			FlavorRef: &v1.TypedObjectRef{
 				APIGroup: "flavor.example.com",
 				Kind:     "ClusterGPUFlavor",
@@ -438,14 +461,15 @@ func TestEcosystemSPIContracts(t *testing.T) {
 				},
 			},
 			Engine: v1.InferEngineSpec{Type: v1.EngineSGLang, Image: "lmsysorg/sglang:v0.4.5"},
-			Topology: v1.InferTopologySpec{
-				Mode:                 v1.TopologyMultiNode,
-				Replicas:             1,
-				TensorParallelSize:   8,
-				PipelineParallelSize: 2,
-			},
-			ExtraPorts: []v1.InferPort{{Name: "nixl", Port: 29500}},
-			Discovery:  &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadMultiNode,
+				Replicas:     1,
+				Parallelism:  &v1.ParallelismSpec{TP: 8, PP: 2},
+			}},
+			Ports:     []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
+			Discovery: &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
 			Availability: &v1.InferAvailabilitySpec{
 				HardwareFaultHealing: &v1.InferHardwareFaultHealingSpec{
 					Enabled:     true,
@@ -466,18 +490,15 @@ func TestEcosystemSPIContracts(t *testing.T) {
 	flavorResolver := &customSPIFlavorResolver{
 		flavors: map[string]compiler.FlavorSpec{
 			"h800-8x-rdma": {
-				CPU:    "64",
-				Memory: "512Gi",
-				Accelerator: &v1.AcceleratorSpec{
-					ResourceName:      "nvidia.com/gpu",
-					Count:             8,
-					ProductLabelKey:   "nvidia.com/gpu.product",
-					ProductLabelValue: "NVIDIA-H800-80GB",
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("64"),
+					corev1.ResourceMemory: resource.MustParse("512Gi"),
+					"nvidia.com/gpu":      resource.MustParse("8"),
+					"rdma/hca":            resource.MustParse("1"),
 				},
-				NetworkDevice: &v1.NetworkDeviceSpec{
-					ResourceName: "rdma/hca",
-					Count:        1,
-					Mode:         v1.RDMAModeHostNetwork,
+				RDMAMode: v1.RDMAModeHostNetwork,
+				NodeSelector: map[string]string{
+					"nvidia.com/gpu.product": "NVIDIA-H800-80GB",
 				},
 			},
 		},

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
@@ -45,31 +46,42 @@ func selectorMatches(selector, labels map[string]string) bool {
 }
 
 // renderedPodTemplates collects every Pod template label set rendered for svc: Deployment
-// templates (SingleNode, Canary, Disaggregated), LeaderWorkerSet leader/worker templates
-// (MultiNode), and the EPP Deployment template.
+// templates (SingleNode, Disaggregated, Worker, Router), LeaderWorkerSet leader/worker
+// templates (MultiNode), and the EPP Deployment template.
 func renderedPodTemplates(t *testing.T, svc *v1.InferenceDeployment) []podTemplate {
 	t.Helper()
 	mount := ModelMountSpec{PVCName: "model-cache-pvc", MountPath: "/models"}
+	plans := BuildRolePlans(svc)
+	servesByWorkload := make(map[string]bool, len(plans))
+	for _, rp := range plans {
+		servesByWorkload[rp.WorkloadName] = rp.ServesTraffic
+	}
+	deps, lwsList, err := renderWorkloadsFromPlans(svc, plans, mount, RevisionHash(svc), RenderOptions{}, true, false, nil)
+	if err != nil {
+		t.Fatalf("renderWorkloadsFromPlans: %v", err)
+	}
 	var out []podTemplate
-	for _, d := range testCompileDeployments(t, svc, mount, RenderOptions{}) {
-		wantServing := d.Name == svc.Name || d.Name == PDRouterName(svc.Name) ||
-			(d.Name == svc.Name+"-decode" && !IsDisaggregatedRouterEnabled(svc))
+	for _, d := range deps {
 		out = append(out, podTemplate{
 			name:       "deployment/" + d.Name,
 			labels:     d.Spec.Template.Labels,
-			servesUser: wantServing,
+			servesUser: servesByWorkload[d.Name],
 		})
 	}
 	out = append(out, podTemplate{
 		name:   "deployment/" + EPPName(svc.Name),
 		labels: testRenderEPPDeployment(svc).Spec.Template.Labels,
 	})
-	if EffectiveTopology(svc.Spec.Topology) == v1.TopologyMultiNode {
-		for name, l := range lwsTemplateLabels(t, mustRenderLeaderWorkerSet(t, svc, mount)) {
+	for _, lws := range lwsList {
+		u, err := lws.ToUnstructured()
+		if err != nil {
+			t.Fatalf("LeaderWorkerSet.ToUnstructured: %v", err)
+		}
+		for name, l := range lwsTemplateLabels(t, u) {
 			out = append(out, podTemplate{
-				name:       "lws/" + name,
+				name:       "lws/" + lws.Name + "/" + name,
 				labels:     l,
-				servesUser: l[v1.LabelServing] == v1.LabelServingValue,
+				servesUser: servesByWorkload[lws.Name] && name == "leader",
 			})
 		}
 	}
@@ -123,46 +135,75 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 		{
 			name: "SingleNode",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologySingleNode
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadSingleNode
 				svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1}
 			},
 		},
 		{
 			name: "MultiNode",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologyMultiNode
-				svc.Spec.Topology.TensorParallelSize = 4
-				svc.Spec.Topology.PipelineParallelSize = 2
-				svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
+				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
+				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 4, PP: 2}
+				svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("4")
 			},
 		},
 		{
 			name: "Disaggregated without router (decode entry)",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
-					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
-				}
-				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles = []v1.RoleSpec{
+					{
+						Name:        "prefill",
+						Kind:        v1.RoleKindPrefill,
+						Replicas:    1,
+						Parallelism: &v1.ParallelismSpec{TP: 2},
+						Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+					},
+					{
+						Name:        "decode",
+						Kind:        v1.RoleKindDecode,
+						Replicas:    1,
+						Parallelism: &v1.ParallelismSpec{TP: 2},
+						Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+					},
 				}
 			},
 		},
 		{
 			name: "Disaggregated with dedicated PD router",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-				svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
-					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles = []v1.RoleSpec{
+					{
+						Name:        "prefill",
+						Kind:        v1.RoleKindPrefill,
+						Replicas:    1,
+						Parallelism: &v1.ParallelismSpec{TP: 2},
+						Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+					},
+					{
+						Name:        "decode",
+						Kind:        v1.RoleKindDecode,
+						Replicas:    1,
+						Parallelism: &v1.ParallelismSpec{TP: 2},
+						Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+					},
+					{
+						Name:     "router",
+						Kind:     v1.RoleKindRouter,
+						Replicas: 1,
+					},
 				}
-				svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-					Replicas: 1, TensorParallelSize: 2,
-					ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
+			},
+		},
+		{
+			name: "Serving with auxiliary Worker role",
+			mutate: func(svc *v1.InferenceDeployment) {
+				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles = []v1.RoleSpec{
+					{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1},
+					{Name: "encoder", Kind: v1.RoleKindWorker, Replicas: 1},
 				}
-				svc.Spec.Topology.DisaggregatedRouter = &v1.InferDisaggRouterSpec{Replicas: 1}
 			},
 		},
 	}

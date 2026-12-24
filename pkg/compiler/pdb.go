@@ -29,8 +29,8 @@ import (
 )
 
 // PDBName returns the deterministic PodDisruptionBudget name for a workload role.
-func PDBName(svcName, role string) string {
-	if role == "" || role == roleServing {
+func PDBName(svcName, role string, isPrimarySingle bool) string {
+	if isPrimarySingle || role == "" {
 		return svcName + "-pdb"
 	}
 	return svcName + "-" + role + "-pdb"
@@ -57,10 +57,17 @@ func ValidatePDBSpec(pdb *v1.InferPDBSpec) error {
 	return nil
 }
 
-// RenderPodDisruptionBudgets compiles PodDisruptionBudgets for serving workloads when
-// spec.availability.pdb.enabled is true and the service is not Stopped.
+// RenderPodDisruptionBudgets compiles PodDisruptionBudgets for all roles when
+// spec.availability.pdb.enabled is true and the deployment is not suspended.
 func RenderPodDisruptionBudgets(svc *v1.InferenceDeployment) []*policyv1.PodDisruptionBudget {
-	if svc == nil || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	return renderPodDisruptionBudgetsFromPlans(svc, BuildRolePlans(svc))
+}
+
+func renderPodDisruptionBudgetsFromPlans(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+) []*policyv1.PodDisruptionBudget {
+	if svc == nil || svc.Spec.Suspend {
 		return nil
 	}
 	if svc.Spec.Availability == nil || svc.Spec.Availability.PDB == nil || !svc.Spec.Availability.PDB.Enabled {
@@ -69,34 +76,22 @@ func RenderPodDisruptionBudgets(svc *v1.InferenceDeployment) []*policyv1.PodDisr
 	pdbCfg := svc.Spec.Availability.PDB
 	minAvail, maxUnavail := resolvePDBBounds(pdbCfg)
 
-	topo := EffectiveTopology(svc.Spec.Topology)
-	if topo == v1.TopologyDisaggregated {
-		var out []*policyv1.PodDisruptionBudget
-		if svc.Spec.Topology.PrefillPool != nil {
-			out = append(out, buildPDB(svc, rolePrefill, minAvail, maxUnavail))
-		}
-		if svc.Spec.Topology.DecodePool != nil {
-			out = append(out, buildPDB(svc, roleDecode, minAvail, maxUnavail))
-		}
-		if IsDisaggregatedRouterEnabled(svc) {
-			out = append(out, buildPDB(svc, rolePDRouter, minAvail, maxUnavail))
-		}
-		return out
+	out := make([]*policyv1.PodDisruptionBudget, 0, len(plans))
+	for _, rp := range plans {
+		out = append(out, buildPDB(svc, rp.Role, rp.IsPrimarySingle, minAvail, maxUnavail))
 	}
-
-	return []*policyv1.PodDisruptionBudget{
-		buildPDB(svc, roleServing, minAvail, maxUnavail),
-	}
+	return out
 }
 
 func buildPDB(
 	svc *v1.InferenceDeployment,
 	role string,
+	isPrimarySingle bool,
 	minAvail, maxUnavail *intstr.IntOrString,
 ) *policyv1.PodDisruptionBudget {
 	return &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      PDBName(svc.Name, role),
+			Name:      PDBName(svc.Name, role, isPrimarySingle),
 			Namespace: svc.Namespace,
 			Labels:    WorkloadLabels(svc, role),
 		},

@@ -43,13 +43,14 @@ func makeBenchMultiNodeServices(n int) []*v1.InferenceDeployment {
 		svc := baseService()
 		svc.Name = fmt.Sprintf("bench-mn-%d", i)
 		svc.Namespace = fmt.Sprintf("ns-%d", i%50)
-		svc.Spec.Topology.Mode = v1.TopologyMultiNode
-		svc.Spec.Topology.TensorParallelSize = 8
-		svc.Spec.Topology.PipelineParallelSize = 2
-		svc.Spec.Topology.ResourcesPerWorker = v1.WorkerResources{
-			GPUs: new(int32(8)), CPU: "64", Memory: "256Gi",
-			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
-		}
+		svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
+		svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 8, PP: 2}
+		svc.Spec.Roles[0].Resources = testResourceList(
+			"cpu", "64",
+			"memory", "256Gi",
+			"nvidia.com/gpu", "8",
+			"rdma/hca", "1",
+		)
 		svc.Spec.Engine.Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/models/.hf"}}
 		svcs[i] = svc
 	}

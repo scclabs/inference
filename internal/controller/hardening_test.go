@@ -67,11 +67,8 @@ func TestFingerprintGateSkipsSteadyStateWrites(t *testing.T) {
 			Generation: 1,
 		},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
-			Topology: v1.InferTopologySpec{
-				Mode:     v1.TopologySingleNode,
-				Replicas: 1,
-			},
+			Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -118,17 +115,15 @@ func TestPDRouterGatesReady(t *testing.T) {
 	s := hardeningTestScheme(t)
 
 	t.Run("BUG-05 disaggregated router 0/1 blocks Ready phase", func(t *testing.T) {
-		enabled := true
 		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "pd-svc", Namespace: "team-a", UID: "uid-pd1", Generation: 1},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Image: "vllm/vllm-openai:v0.9.2"},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-				Topology: v1.InferTopologySpec{
-					Mode:                v1.TopologyDisaggregated,
-					PrefillPool:         &v1.InferDisaggRoleSpec{Replicas: 1},
-					DecodePool:          &v1.InferDisaggRoleSpec{Replicas: 1},
-					DisaggregatedRouter: &v1.InferDisaggRouterSpec{Enabled: &enabled, Replicas: 1},
+				Roles: []v1.RoleSpec{
+					{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+					{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+					{Name: "pd-router", Kind: v1.RoleKindRouter, Replicas: 1},
 				},
 			},
 		}
@@ -171,13 +166,19 @@ func TestInferenceRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing
 	s := hardeningTestScheme(t)
 	primary := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "custom-8080", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8080}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: "img", ServingPort: 8080},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	backup := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup-9090", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: "img", ServingPort: 9090}},
-		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: "img", ServingPort: 9090},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
+		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseReady, ReadyReplicas: 1},
 	}
 	route := &v1.InferenceRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "rt-port", Namespace: "ai", Generation: 1},

@@ -468,7 +468,7 @@ func renderServiceHTTPRoute(
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
 	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+		effectiveStopped || svc.Spec.Suspend {
 		return nil
 	}
 	expose := svc.Spec.Expose

@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -59,6 +60,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: e2eEngineImage},
+				Roles:           []v1.RoleSpec{{Name: "serving"}},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			},
 		}
@@ -80,7 +82,10 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			name: "CEL: Volume with two sources",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Volumes = []v1.InferVolume{{
-					Name: "bad-vol", ClaimName: "pvc-1", EmptyDir: &corev1.EmptyDirVolumeSource{}, MountPath: "/data",
+					Name:                  "bad-vol",
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-1"},
+					EmptyDir:              &corev1.EmptyDirVolumeSource{},
+					MountPath:             "/data",
 				}}
 			},
 		},
@@ -100,52 +105,128 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			},
 		},
 		{
+			name: "CEL: empty spec.roles rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles = nil
+			},
+		},
+		{
+			name: "CEL: reserved role name epp rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles = []v1.RoleSpec{{Name: "epp"}}
+			},
+		},
+		{
+			name: "CEL: reserved spec.podLabels prefix rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.PodLabels = map[string]string{v1.LabelServing: v1.LabelServingValue}
+			},
+		},
+		{
+			name: "CEL: reserved role.podLabels prefix rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].PodLabels = map[string]string{v1.LabelQueueName: "hijack"}
+			},
+		},
+		{
+			name: "CEL: reserved spec.podAnnotations prefix rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.PodAnnotations = map[string]string{v1.AnnotationSpecHash: "spoof"}
+			},
+		},
+		{
+			name: "CEL: spec.engine.script mutually exclusive with command",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Engine.Command = []string{"/bin/sh"}
+				s.Spec.Engine.Script = "echo conflict"
+			},
+		},
+		{
+			name: "CEL: role.script mutually exclusive with command",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Command = []string{"/bin/sh"}
+				s.Spec.Roles[0].Script = "echo conflict"
+			},
+		},
+		{
+			name: "CEL: ports[].exposeTarget requires expose=true",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Ports = []v1.ContainerPortSpec{{
+					Name:          "metrics",
+					ContainerPort: 9091,
+					ExposeTarget:  v1.PortExposeTargetAll,
+				}}
+			},
+		},
+		{
+			name: "CEL: volumes[].roles referencing undefined role rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Volumes = []v1.InferVolume{{
+					Name:      "scoped-vol",
+					MountPath: "/data",
+					Roles:     []string{"nonexistent-role"},
+					EmptyDir:  &corev1.EmptyDirVolumeSource{},
+				}}
+			},
+		},
+		{
 			name: "SEC-01: direct tenant HostNetwork blocked",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
-					ResourceName: "rdma/hca", Count: 1, Mode: v1.RDMAModeHostNetwork,
+				s.Spec.Resources = corev1.ResourceList{
+					corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
 				}
+				s.Spec.RDMAMode = v1.RDMAModeHostNetwork
 			},
 		},
 		{
 			name: "SEC-01: tenant HostNetwork with flavorRef bypass blocked",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.FlavorRef = &v1.TypedObjectRef{Name: "any-flavor"}
-				s.Spec.Topology.ResourcesPerWorker.NetworkDevice = &v1.NetworkDeviceSpec{
-					ResourceName: "rdma/hca", Count: 1, Mode: v1.RDMAModeHostNetwork,
-				}
+				s.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 			},
 		},
 		{
-			name: "SEC-02: privileged sidecar rejected",
+			name: "SEC-02: runAsUser=0 securityContext rejected by RequireNonRoot",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Sidecars = []v1.InferSidecarSpec{{
-					Container: corev1.Container{
-						Name: "priv", Image: "ghcr.io/trusted/sidecar:v1",
-						SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				s.Spec.SecurityContext = &v1.PodSecurityContextSpec{RunAsUser: new(int64(0))}
+			},
+		},
+		{
+			name: "SEC-02: runAsNonRoot=false securityContext rejected by RequireNonRoot",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.SecurityContext = &v1.PodSecurityContextSpec{RunAsNonRoot: new(false)}
+			},
+		},
+		{
+			name: "SEC-02: sidecar requesting accelerator device rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Sidecars = []v1.SidecarSpec{{
+					Name:  "gpu-sidecar",
+					Image: "ghcr.io/trusted/sidecar:v1",
+					Resources: corev1.ResourceList{
+						corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
 					},
 				}}
 			},
 		},
 		{
-			name: "SEC-02: seccomp Unconfined initContainer rejected",
+			name: "SEC-02: initContainer requesting fabric device rejected",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.InitContainers = []corev1.Container{{
-					Name: "unconf", Image: "ghcr.io/trusted/init:v1",
-					SecurityContext: &corev1.SecurityContext{
-						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+				s.Spec.InitContainers = []v1.InitContainerSpec{{
+					Name:  "rdma-init",
+					Image: "ghcr.io/trusted/init:v1",
+					Resources: corev1.ResourceList{
+						corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
 					},
 				}}
 			},
 		},
 		{
-			name: "SEC-02: runAsUser=0 sidecar rejected",
+			name: "SEC-02: untrusted sidecar image prefix rejected",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Sidecars = []v1.InferSidecarSpec{{
-					Container: corev1.Container{
-						Name: "root", Image: "ghcr.io/trusted/sidecar:v1",
-						SecurityContext: &corev1.SecurityContext{RunAsUser: new(int64(0))},
-					},
+				s.Spec.Sidecars = []v1.SidecarSpec{{
+					Name:  "untrusted-sidecar",
+					Image: "docker.io/evil/sidecar:v1",
 				}}
 			},
 		},
@@ -156,6 +237,16 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 					StorageURI:           "s3://bucket/model",
 					CredentialsSecretRef: unlabeledSecret.Name,
 				}
+			},
+		},
+		{
+			name: "SEC-04: unlabeled Secret in volumes[].secret.secretName rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Volumes = []v1.InferVolume{{
+					Name:      "sec-vol",
+					MountPath: "/data",
+					Secret:    &corev1.SecretVolumeSource{SecretName: unlabeledSecret.Name},
+				}}
 			},
 		},
 		{
@@ -231,11 +322,12 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			},
 		},
 		{
-			name: "Validator: Disaggregated top-level spec.autoscaling rejected",
+			name: "CEL/Validator: Multi-role top-level spec.autoscaling rejected",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Topology.Mode = v1.TopologyDisaggregated
-				s.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{Replicas: 1}
-				s.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{Replicas: 1}
+				s.Spec.Roles = []v1.RoleSpec{
+					{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
+					{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
+				}
 				s.Spec.Autoscaling = &v1.AutoscalingSpec{MaxReplicas: 4}
 			},
 		},
@@ -256,8 +348,14 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		})
 	}
 
-	// Positive control: labeled Secret + allowlisted CSI driver + allowlisted image PASSES!
+	// Positive control: labeled Secret + allowlisted CSI driver + allowlisted image +
+	// safe non-root securityContext + custom podLabels + native sidecar PASSES and renders cleanly!
 	okSvc := base("sec-ok")
+	okSvc.Spec.SecurityContext = &v1.PodSecurityContextSpec{
+		RunAsNonRoot: new(true),
+		RunAsUser:    new(int64(1000)),
+	}
+	okSvc.Spec.PodLabels = map[string]string{"team": "ml-platform"}
 	okSvc.Spec.ModelSource = v1.ModelSource{
 		StorageURI:           "s3://bucket/model",
 		CredentialsSecretRef: labeledSecret.Name,
@@ -269,9 +367,48 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			NodePublishSecretRef: &corev1.LocalObjectReference{Name: labeledSecret.Name},
 		},
 	}}
+	okSvc.Spec.Sidecars = []v1.SidecarSpec{{
+		Name:  "lora-syncer",
+		Image: "ghcr.io/trusted/sidecar:v1",
+		ReadyCheck: &v1.ReadyCheckSpec{
+			TCPSocket: &v1.TCPSocketProbeSpec{Port: 9099},
+		},
+	}}
 	if err := sharedSuite.cl.Create(ctx, okSvc); err != nil {
 		t.Fatalf("expected properly labeled & allowlisted deployment to be admitted, got: %v", err)
 	}
+	eventually(t, defaultE2ETimeout, "sec-ok renders native sidecar in InitContainers with RestartPolicy Always", func() error {
+		var d appsv1.Deployment
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: okSvc.Name}, &d); err != nil {
+			return err
+		}
+		if d.Spec.Template.Labels["team"] != "ml-platform" {
+			return fmt.Errorf("custom podLabels missing: %+v", d.Spec.Template.Labels)
+		}
+		var foundSidecar *corev1.Container
+		for i := range d.Spec.Template.Spec.InitContainers {
+			if d.Spec.Template.Spec.InitContainers[i].Name == "lora-syncer" {
+				foundSidecar = &d.Spec.Template.Spec.InitContainers[i]
+				break
+			}
+		}
+		if foundSidecar == nil {
+			return fmt.Errorf("native sidecar lora-syncer not found in podSpec.InitContainers")
+		}
+		if foundSidecar.RestartPolicy == nil || *foundSidecar.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+			return fmt.Errorf("sidecar RestartPolicy=%v, want Always", foundSidecar.RestartPolicy)
+		}
+		if foundSidecar.StartupProbe == nil || foundSidecar.StartupProbe.TCPSocket == nil ||
+			foundSidecar.StartupProbe.TCPSocket.Port.IntVal != 9099 {
+			return fmt.Errorf("sidecar startupProbe=%+v, want TCPSocket:9099", foundSidecar.StartupProbe)
+		}
+		if foundSidecar.SecurityContext == nil || foundSidecar.SecurityContext.Privileged == nil ||
+			*foundSidecar.SecurityContext.Privileged || foundSidecar.SecurityContext.RunAsNonRoot == nil ||
+			!*foundSidecar.SecurityContext.RunAsNonRoot {
+			return fmt.Errorf("sidecar securityContext not hardened: %+v", foundSidecar.SecurityContext)
+		}
+		return nil
+	})
 
 	// InferenceRoute CEL + Webhook rejection: zero total weight rejected at admission!
 	badRoute := &v1.InferenceRoute{
@@ -299,6 +436,7 @@ func TestE2E_MissingFlavorExternalRefAndDeadRouteDegradation(t *testing.T) {
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef:       &v1.TypedObjectRef{Name: missingFlavorName},
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}
@@ -322,8 +460,11 @@ func TestE2E_MissingFlavorExternalRefAndDeadRouteDegradation(t *testing.T) {
 	sharedSuite.createClusterFlavor(t, &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: missingFlavorName},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU: "16", Memory: "64Gi",
-			Accelerator: &v1.AcceleratorSpec{ResourceName: "nvidia.com/gpu", Count: 1},
+			Resources: corev1.ResourceList{
+				corev1.ResourceCPU:                    resource.MustParse("16"),
+				corev1.ResourceMemory:                 resource.MustParse("64Gi"),
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+			},
 		},
 	})
 	eventually(t, defaultE2ETimeout, "auto-recovers once ClusterInferenceFlavor appears", func() error {
@@ -345,6 +486,7 @@ func TestE2E_MissingFlavorExternalRefAndDeadRouteDegradation(t *testing.T) {
 				APIGroup: "flavor.example.com", Kind: "ClusterGPUFlavor", Name: "ext-h800",
 			},
 			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving"}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 		},
 	}

@@ -165,6 +165,9 @@ func transformCachedPod(obj any) (any, error) {
 
 	var keptConds []corev1.PodCondition
 	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status})
+		}
 		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
 			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
 		}
@@ -202,15 +205,43 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 	return out
 }
 
-// transformCachedDeployment discards the heavy PodTemplateSpec from cached
-// Deployments, keeping metadata (including AnnotationSpecHash), Replicas, and Status.
+// transformCachedDeployment discards heavy PodTemplateSpec fields from cached Deployments
+// while preserving metadata (including AnnotationSpecHash), Replicas, Status, and only the
+// compact primary container Resources + NodeSelector needed to read back effective GPU/CPU/Memory
+// mutated by external Mutating Webhooks in O(1) without extra APIServer GETs.
 func transformCachedDeployment(obj any) (any, error) {
 	dep, ok := obj.(*appsv1.Deployment)
 	if !ok {
 		return stripCacheMetadata(obj)
 	}
 	_, _ = stripCacheMetadata(dep)
-	dep.Spec.Template = corev1.PodTemplateSpec{}
+	var trimmedContainers []corev1.Container
+	if len(dep.Spec.Template.Spec.Containers) > 0 {
+		primary := &dep.Spec.Template.Spec.Containers[0]
+		for i := range dep.Spec.Template.Spec.Containers {
+			if dep.Spec.Template.Spec.Containers[i].Name == primaryEngineContainerName {
+				primary = &dep.Spec.Template.Spec.Containers[i]
+				break
+			}
+		}
+		var res corev1.ResourceRequirements
+		if len(primary.Resources.Limits) > 0 {
+			res.Limits = primary.Resources.Limits
+		} else if len(primary.Resources.Requests) > 0 {
+			res.Requests = primary.Resources.Requests
+		}
+		trimmedContainers = []corev1.Container{{
+			Name:      primary.Name,
+			Resources: res,
+		}}
+	}
+	keptNS := dep.Spec.Template.Spec.NodeSelector
+	dep.Spec.Template = corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			NodeSelector: keptNS,
+			Containers:   trimmedContainers,
+		},
+	}
 	return dep, nil
 }
 
@@ -380,6 +411,7 @@ func podHealthChanged(oldObject, newObject client.Object) bool {
 	}
 	if oldPod.Status.Phase != newPod.Status.Phase ||
 		oldPod.Spec.NodeName != newPod.Spec.NodeName ||
+		isPodReady(oldPod) != isPodReady(newPod) ||
 		oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
 		oldPod.Labels[v1.LabelIsolate] != newPod.Labels[v1.LabelIsolate] ||
 		oldPod.Labels[v1.LabelServing] != newPod.Labels[v1.LabelServing] {

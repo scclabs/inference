@@ -17,15 +17,15 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.cpu
+    - jsonPath: .spec.resources.cpu
       name: CPU
       type: string
-    - jsonPath: .spec.memory
+    - jsonPath: .spec.resources.memory
       name: Memory
       type: string
-    - jsonPath: .spec.accelerator.count
-      name: Accel
-      type: integer
+    - jsonPath: .spec.rdmaMode
+      name: RDMA
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -34,7 +34,7 @@ spec:
       openAPIV3Schema:
         description: |-
           ClusterInferenceFlavor is a built-in cluster-scoped read-only compute flavor
-          referenced by InferenceDeployment.spec.flavorRef.
+          referenced by InferenceDeployment.spec.flavorRef or spec.roles[].flavorRef.
         properties:
           apiVersion:
             description: |-
@@ -57,89 +57,55 @@ spec:
             description: |-
               ClusterInferenceFlavorSpec defines a cluster-administrator-curated compute,
               accelerator, high-speed fabric, and placement profile expanded read-only into
-              referencing InferenceDeployments in memory.
+              referencing InferenceDeployments in memory using Kubernetes-native ResourceList.
             properties:
-              accelerator:
-                description: Accelerator specifies the per-worker accelerator shape
-                  (GPU/NPU/TPU or DRA claim).
-                properties:
-                  count:
-                    description: Count sets the number of accelerators requested per
-                      worker Pod.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  productLabelKey:
-                    description: |-
-                      ProductLabelKey explicitly names the node product selector label key
-                      (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
-                      inferred when omitted.
-                    type: string
-                  productLabelValue:
-                    description: ProductLabelValue sets the node product selector
-                      label value paired with ProductLabelKey.
-                    type: string
-                  resourceClaimTemplateName:
-                    description: ResourceClaimTemplateName wires a Kubernetes DRA
-                      ResourceClaimTemplate onto worker Pods.
-                    type: string
-                  resourceName:
-                    default: nvidia.com/gpu
-                    description: |-
-                      ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
-                      or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
-                    type: string
-                required:
-                - count
-                type: object
-              cpu:
-                description: CPU specifies the per-worker CPU request/limit quantity
-                  (e.g. "16").
-                type: string
-              memory:
-                description: Memory specifies the per-worker memory request/limit
-                  quantity (e.g. "128Gi").
-                type: string
-              networkDevice:
-                description: NetworkDevice specifies the per-worker high-speed fabric
-                  shape (IB, Multus, HostNetwork, EFA).
-                properties:
-                  annotations:
-                    additionalProperties:
-                      type: string
-                    description: Annotations carries Multus CNI Pod annotations when
-                      Mode is Multus.
-                    type: object
-                  count:
-                    description: Count sets the number of fabric devices requested
-                      per worker Pod.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  envOverrides:
-                    additionalProperties:
-                      type: string
-                    description: EnvOverrides injects fabric-specific environment
-                      variables (replacing default NCCL_* hints).
-                    type: object
-                  mode:
-                    description: 'Mode selects how the fabric attaches to worker Pods:
-                      IB (secure default), Multus, or HostNetwork.'
-                    enum:
-                    - HostNetwork
-                    - Multus
-                    - IB
-                    type: string
-                  resourceName:
-                    description: |-
-                      ResourceName selects the extended network device resource (defaults to "rdma/hca"
-                      when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
-                    type: string
+              envOverrides:
+                additionalProperties:
+                  type: string
+                description: EnvOverrides injects fabric-specific environment variables
+                  (e.g. NCCL_IB_DISABLE, FI_PROVIDER).
+                maxProperties: 32
                 type: object
               nodeSelector:
                 additionalProperties:
                   type: string
-                description: NodeSelector constrains worker Pods to matching nodes.
+                description: NodeSelector constrains worker Pods to matching nodes
+                  (e.g. nvidia.com/gpu.product).
+                maxProperties: 32
+                type: object
+              podAnnotations:
+                additionalProperties:
+                  type: string
+                description: PodAnnotations attaches flavor-curated annotations (e.g.
+                  Multus CNI networks) onto worker Pods.
+                maxProperties: 32
+                type: object
+              rdmaMode:
+                description: |-
+                  RDMAMode selects how high-speed fabric attaches to worker Pods: IB (default), Multus, or HostNetwork.
+                  Admin-curated cluster flavors may grant HostNetwork even when tenant HostNetwork is denied.
+                enum:
+                - HostNetwork
+                - Multus
+                - IB
+                type: string
+              resourceClaimTemplateName:
+                description: |-
+                  ResourceClaimTemplateName optionally wires a Kubernetes DRA ResourceClaimTemplate
+                  onto worker Pods as an alternative to extended accelerator keys in resources.
+                maxLength: 253
+                type: string
+              resources:
+                additionalProperties:
+                  anyOf:
+                  - type: integer
+                  - type: string
+                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                  x-kubernetes-int-or-string: true
+                description: |-
+                  Resources declares per-worker Kubernetes-native compute, accelerator, and fabric
+                  resources (e.g. cpu, memory, nvidia.com/gpu, amd.com/gpu, rdma/hca, vpc.amazonaws.com/efa).
+                maxProperties: 12
                 type: object
               shmRatio:
                 description: ShmRatio sets /dev/shm size relative to Memory (default
@@ -185,8 +151,18 @@ spec:
                         If the operator is Exists, the value should be empty, otherwise just a regular string.
                       type: string
                   type: object
+                maxItems: 32
                 type: array
             type: object
+            x-kubernetes-validations:
+            - message: spec.resources entries must be > 0 and cannot request hugepages-*
+              rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
+                && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity(''0''))
+                > 0))'
+            - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/,
+                or leaderworkerset.x-k8s.io/ prefixes
+              rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
+                && !k.startsWith(''inference.scclabs.dev/'') && !k.startsWith(''leaderworkerset.x-k8s.io/''))'
         type: object
     served: true
     storage: true

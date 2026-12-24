@@ -43,22 +43,17 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 				Name: fmt.Sprintf("gpu-flavor-%d-%d", GinkgoRandomSeed(), flavorTestCounter),
 			},
 			Spec: v1.ClusterInferenceFlavorSpec{
-				CPU:      "64",
-				Memory:   "256Gi",
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("64"),
+					corev1.ResourceMemory: resource.MustParse("256Gi"),
+					"nvidia.com/gpu":      resource.MustParse("8"),
+					"rdma/hca":            resource.MustParse("1"),
+				},
 				ShmRatio: "0.25",
-				Accelerator: &v1.AcceleratorSpec{
-					ResourceName:      "nvidia.com/gpu",
-					Count:             8,
-					ProductLabelKey:   "nvidia.com/gpu.product",
-					ProductLabelValue: "NVIDIA-GeForce-RTX-4090",
-				},
-				NetworkDevice: &v1.NetworkDeviceSpec{
-					ResourceName: "rdma/hca",
-					Count:        1,
-					Mode:         v1.RDMAModeHostNetwork,
-				},
+				RDMAMode: v1.RDMAModeHostNetwork,
 				NodeSelector: map[string]string{
-					"pool": "bare-metal",
+					"pool":                   "bare-metal",
+					"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090",
 				},
 				Tolerations: []corev1.Toleration{
 					{Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule},
@@ -80,6 +75,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 					OCIImagePullPolicy: corev1.PullIfNotPresent,
 				},
 				Engine: v1.InferEngineSpec{Image: testEngineImage},
+				Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 				Scheduling: v1.InferSchedulingSpec{
 					NodeSelector: map[string]string{"topology.kubernetes.io/zone": "z1"},
 				},
@@ -122,8 +118,9 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 			var cur v1.InferenceDeployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Flavor).To(Equal(cif.Name))
-			g.Expect(cur.Spec.Topology.ResourcesPerWorker.CPU).To(Equal("8"),
-				"stored spec must remain untouched")
+			g.Expect(cur.Status.ResolvedTotalGPUs).To(Equal(int32(8)))
+			g.Expect(cur.Spec.Resources).To(BeEmpty(), "stored spec must remain untouched")
+			g.Expect(cur.Spec.Roles[0].Resources).To(BeEmpty(), "stored role spec must remain untouched")
 			g.Expect(cur.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", "FlavorReady"),
 				HaveField("Status", metav1.ConditionTrue),
@@ -135,7 +132,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 		Eventually(func(g Gomega) {
 			var curCIF v1.ClusterInferenceFlavor
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cif.Name}, &curCIF)).To(Succeed())
-			curCIF.Spec.CPU = "48"
+			curCIF.Spec.Resources[corev1.ResourceCPU] = resource.MustParse("48")
 			g.Expect(k8sClient.Update(ctx, &curCIF)).To(Succeed())
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -150,12 +147,8 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 		Eventually(func(g Gomega) {
 			var curCIF v1.ClusterInferenceFlavor
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cif.Name}, &curCIF)).To(Succeed())
-			curCIF.Spec.NetworkDevice = &v1.NetworkDeviceSpec{
-				ResourceName: "rdma/hca",
-				Count:        1,
-				Mode:         v1.RDMAModeMultus,
-				Annotations:  map[string]string{"k8s.v1.cni.cncf.io/networks": "rdma-net"},
-			}
+			curCIF.Spec.RDMAMode = v1.RDMAModeMultus
+			curCIF.Spec.PodAnnotations = map[string]string{"k8s.v1.cni.cncf.io/networks": "rdma-net"}
 			g.Expect(k8sClient.Update(ctx, &curCIF)).To(Succeed())
 		}, testTimeout, testInterval).Should(Succeed())
 
@@ -163,6 +156,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "multus-cif-svc", Namespace: "default"},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:    v1.InferEngineSpec{Image: testEngineImage},
+				Roles:     []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 				FlavorRef: &v1.TypedObjectRef{Name: cif.Name},
 			},
 		}
@@ -184,6 +178,7 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "missing-cif-svc", Namespace: "default"},
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:    v1.InferEngineSpec{Image: testEngineImage},
+				Roles:     []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 				FlavorRef: &v1.TypedObjectRef{Name: cif.Name + "-absent"},
 			},
 		}

@@ -36,21 +36,31 @@ const (
 type podHealthEntry struct {
 	nodeName             string
 	active               bool
+	terminating          bool
+	phase                corev1.PodPhase
+	ready                bool
 	isolated             bool
 	preempting           bool
 	unschedulable        bool
 	unschedulableMessage string
 	failureCategory      string
 	failureMessage       string
+	startingStep         string
 }
 
 type servicePodBucket struct {
 	pods               map[string]podHealthEntry
 	hostNodes          map[string]int
+	totalCount         int32
+	pendingCount       int32
+	runningCount       int32
+	readyCount         int32
+	failedPhaseCount   int32
 	isolatedCount      int32
 	preemptingCount    int32
 	unschedulableCount int32
 	failedCount        int32
+	startingCount      int32
 }
 
 type podIndexShard struct {
@@ -225,6 +235,23 @@ func (p *PodHealthIndex) removePod(svcKey types.NamespacedName, podName string) 
 }
 
 func adjustBucketCounters(bucket *servicePodBucket, e podHealthEntry, delta int32) {
+	if !e.terminating {
+		bucket.totalCount += delta
+		switch e.phase {
+		case corev1.PodPending:
+			bucket.pendingCount += delta
+		case corev1.PodRunning:
+			bucket.runningCount += delta
+			if e.ready {
+				bucket.readyCount += delta
+			}
+		case corev1.PodFailed:
+			bucket.failedPhaseCount += delta
+		}
+		if e.startingStep != "" {
+			bucket.startingCount += delta
+		}
+	}
 	if e.isolated {
 		bucket.isolatedCount += delta
 	}
@@ -295,8 +322,17 @@ func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, [
 		Preempting:    bucket.preemptingCount > 0,
 		Unschedulable: bucket.unschedulableCount > 0,
 	}
-	// Only iterate pod entries when an unschedulable or failing pod actually exists.
-	if bucket.unschedulableCount > 0 || bucket.failedCount > 0 {
+	if bucket.totalCount > 0 {
+		summary.WorkerSummary = &v1.WorkerSummary{
+			Total:   bucket.totalCount,
+			Pending: bucket.pendingCount,
+			Running: bucket.runningCount,
+			Ready:   bucket.readyCount,
+			Failed:  bucket.failedPhaseCount,
+		}
+	}
+	// Only iterate pod entries when an unschedulable, failing, or starting pod actually exists.
+	if bucket.unschedulableCount > 0 || bucket.failedCount > 0 || bucket.startingCount > 0 {
 		var failedPodName string
 		var unschedPodName string
 		for podName, e := range bucket.pods {
@@ -308,6 +344,9 @@ func (p *PodHealthIndex) Summary(namespace, svcName string) (PodHealthSummary, [
 				failedPodName = podName
 				summary.FailureCategory = e.failureCategory
 				summary.FailureMessage = e.failureMessage
+			}
+			if !e.terminating && e.startingStep != "" {
+				summary.StartingStep = mergeStartingStep(summary.StartingStep, e.startingStep)
 			}
 		}
 	}
@@ -346,16 +385,21 @@ func (p *PodHealthIndex) ServicesOnNode(nodeName string) []types.NamespacedName 
 
 func extractPodHealthEntry(pod *corev1.Pod) podHealthEntry {
 	unsched, unschedMsg := podUnschedulable(pod)
+	terminating := !pod.DeletionTimestamp.IsZero()
 	entry := podHealthEntry{
 		nodeName:             pod.Spec.NodeName,
 		active:               isActiveWorkloadPod(pod),
+		terminating:          terminating,
+		phase:                pod.Status.Phase,
+		ready:                isPodReady(pod),
 		isolated:             pod.Labels[v1.LabelIsolate] == labelTrue,
 		preempting:           podDisruptionTarget(pod),
 		unschedulable:        unsched,
 		unschedulableMessage: unschedMsg,
 	}
-	if pod.DeletionTimestamp.IsZero() {
+	if !terminating {
 		entry.failureCategory, entry.failureMessage = diagnosePodContainers(pod)
+		entry.startingStep = derivePodStartingStep(pod)
 	}
 	return entry
 }

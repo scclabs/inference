@@ -57,8 +57,8 @@ func TestReviewP0_AutoStopClearsLastActiveTimeForCleanRestart(t *testing.T) {
 			},
 		},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState:    v1.DesiredStateRunning,
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Lifecycle:       &v1.InferLifecycleSpec{IdleStopSeconds: new(int64(300))},
 		},
@@ -123,6 +123,7 @@ func TestReviewP0_ScaleToZeroWakeupReachesReadyAndDisaggScaledToZero(t *testing.
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-wake", Namespace: "ai", UID: "uid-s2z", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
+			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
 			Autoscaling:     &v1.AutoscalingSpec{MinReplicas: new(int32(0)), MaxReplicas: 4},
 		},
@@ -174,13 +175,12 @@ func TestReviewP0_ScaleToZeroWakeupReachesReadyAndDisaggScaledToZero(t *testing.
 		Spec: v1.InferenceDeploymentSpec{
 			Engine:          v1.InferEngineSpec{Image: testEngineImage},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Topology: v1.InferTopologySpec{
-				Mode: v1.TopologyDisaggregated,
-				DecodePool: &v1.InferDisaggRoleSpec{
-					Replicas:    1,
-					Autoscaling: &v1.AutoscalingSpec{MinReplicas: new(int32(0)), MaxReplicas: 4, ScaleUpQueueDepthThreshold: 5},
-				},
-			},
+			Roles: []v1.RoleSpec{{
+				Name:        "decode",
+				Kind:        v1.RoleKindDecode,
+				Replicas:    1,
+				Autoscaling: &v1.AutoscalingSpec{MinReplicas: new(int32(0)), MaxReplicas: 4, ScaleUpQueueDepthThreshold: 5},
+			}},
 		},
 	}
 	_ = cl.Create(ctx, disagg)
@@ -325,7 +325,10 @@ func TestReviewP1_PredicatesRollingOutShardValidatorAndSPI(t *testing.T) {
 	vDep := &InferenceDeploymentValidator{TotalShards: 4, RequireShardLabel: true}
 	if _, err := vDep.ValidateCreate(context.Background(), &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "gen-", Namespace: "ai"},
-		Spec:       v1.InferenceDeploymentSpec{Engine: v1.InferEngineSpec{Image: testEngineImage}},
+		Spec: v1.InferenceDeploymentSpec{
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+		},
 	}); err == nil || !strings.Contains(err.Error(), "generateName") {
 		t.Fatalf("expected generateName rejection under shard label filtering, got: %v", err)
 	}

@@ -48,11 +48,17 @@ func TestUnownedPDRouterCleanupSkipsForeignDeployment(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "llm", Namespace: "team-a", UID: types.UID("uid-llm")},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM},
+			Engine: v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
+			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 		},
 	}
+	foreignRouterName := compiler.RoleDeploymentName("llm", "pd-router", false)
 	foreignRouter := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: compiler.PDRouterName("llm"), Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      foreignRouterName,
+			Namespace: "team-a",
+			Labels:    map[string]string{v1.LabelDeployment: "llm"},
+		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc, foreignRouter).Build()
 	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s}
@@ -68,7 +74,7 @@ func TestUnownedPDRouterCleanupSkipsForeignDeployment(t *testing.T) {
 		t.Fatalf("applyCompiledPlan: %v", err)
 	}
 	var stillThere appsv1.Deployment
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: compiler.PDRouterName("llm")}, &stillThere); err != nil {
-		t.Fatalf("unowned Deployment %s must not be deleted: %v", compiler.PDRouterName("llm"), err)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: foreignRouterName}, &stillThere); err != nil {
+		t.Fatalf("unowned Deployment %s must not be deleted: %v", foreignRouterName, err)
 	}
 }

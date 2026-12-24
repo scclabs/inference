@@ -65,10 +65,13 @@ type RouteMirrorBackend struct {
 // InferenceRouteSpec exposes one or more logical model names over a Gateway API HTTPRoute
 // backed by weighted InferenceDeployment pools and optional cross-pool autoFailover.
 // +kubebuilder:validation:XValidation:rule="self.backends.exists(b, b.weight > 0)",message="backends total weight must be greater than 0"
+// +kubebuilder:validation:XValidation:rule="self.modelNames.all(m, size(m) > 0)",message="modelNames entries must not be empty"
+// +kubebuilder:validation:XValidation:rule="!has(self.backendRequestTimeoutSeconds) || self.backendRequestTimeoutSeconds == 0 || self.backendRequestTimeoutSeconds <= ((has(self.requestTimeoutSeconds) && self.requestTimeoutSeconds > 0) ? self.requestTimeoutSeconds : 300)",message="backendRequestTimeoutSeconds cannot exceed effective requestTimeoutSeconds"
 type InferenceRouteSpec struct {
 	// ModelNames exposes one or more logical model names over the same backend deployment set
 	// (e.g. a shared base model and its sidecar/static LoRA adapters).
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
 	ModelNames []string `json:"modelNames"`
 	// +optional
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
@@ -78,6 +81,7 @@ type InferenceRouteSpec struct {
 	// +optional
 	GatewaySectionName string `json:"gatewaySectionName,omitempty"`
 	// Hostnames optionally restricts the HTTPRoute to these hostnames.
+	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`
 	// Match customizes path prefix, model header key, and optional InferenceModelRewrite output.
@@ -92,12 +96,15 @@ type InferenceRouteSpec struct {
 	// +optional
 	BackendRequestTimeoutSeconds int32 `json:"backendRequestTimeoutSeconds,omitempty"`
 	// RouteAnnotations propagates custom annotations onto the generated HTTPRoute.
+	// +kubebuilder:validation:MaxProperties=32
 	// +optional
 	RouteAnnotations map[string]string `json:"routeAnnotations,omitempty"`
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
 	Backends []RouteBackend `json:"backends"`
 	// Mirrors asynchronously copies matched live requests to shadow InferenceDeployments
 	// via Gateway API HTTPRoute RequestMirror filters.
+	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Mirrors []RouteMirrorBackend `json:"mirrors,omitempty"`
 	// +optional
@@ -119,12 +126,14 @@ type InferenceRouteStatus struct {
 	HTTPRouteName      string              `json:"httpRouteName,omitempty"`
 	ActiveFailover     bool                `json:"activeFailover,omitempty"`
 	ObservedGeneration int64               `json:"observedGeneration,omitempty"`
-	Conditions         []metav1.Condition  `json:"conditions,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=iroute
+// +kubebuilder:resource:shortName=iroute,categories=all
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Route",type=string,JSONPath=`.status.httpRouteName`
 // +kubebuilder:printcolumn:name="Failover",type=boolean,JSONPath=`.status.activeFailover`

@@ -110,6 +110,10 @@ type InferenceDeploymentReconciler struct {
 	DefaultRDMAMode                string
 	DefaultStorageInitializerImage string
 	UseExecPreStop                 bool
+	OmitDefaultResources           bool
+	DefaultWorkerCPU               string
+	DefaultWorkerMemory            string
+	DefaultShmSize                 string
 	UnhealthyNodeTaints            []string
 	DetectedGangProvider           string
 
@@ -194,7 +198,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 
 	// Evaluate TTL / idle auto-stop without mutating svc.Spec.
 	autoStopped, autoStopReason, autoStopMsg, lifecycleRequeue := r.evaluateAutoStop(&svc, now)
-	effectiveStopped := autoStopped || svc.Spec.DesiredState == v1.DesiredStateStopped
+	effectiveStopped := autoStopped || svc.Spec.Suspend
 
 	resolved, err := r.effectiveModelResolver().ResolveModel(ctx, &svc)
 	if err != nil {
@@ -209,7 +213,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	if r.DisableGatewayIntegration {
 		eppMode = v1.EPPModeDisabled
 	}
-	topo := effectiveTopologyFromPlans(&svc, rolePlans)
+	topo := compiler.EffectiveTopologyFromPlans(&svc, rolePlans)
 	desiredPods := compiler.ComputeDesiredPodsFromPlans(rolePlans)
 
 	if handled, res, earlyErr := r.reconcilePendingModelSource(
@@ -238,6 +242,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		svc.Status.DesiredReplicas = desiredPods
 	}
 	svc.Status.ReadyReplicas = readiness.readyReplicas
+	svc.Status.ResolvedTotalGPUs = readiness.resolvedTotalGPUs
 	svc.Status.Roles = readiness.roles
 
 	podHealth, hwFaultSummary, err := r.reconcilePodHealthAndFaults(ctx, &svc, effectiveStopped)
@@ -246,6 +251,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 	svc.Status.IsolatedPods = podHealth.IsolatedPods
 	svc.Status.FailureDiagnosis = podHealth.FailureMessage
+	svc.Status.WorkerSummary = podHealth.WorkerSummary
 	r.recordRuntimeConditions(&svc, podHealth, hwFaultSummary, origStatus)
 
 	r.updateServiceStatus(
@@ -306,6 +312,7 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	if !applyRes.poolApplied {
 		svc.Status.InferencePoolName = ""
 	}
+	svc.Status.Endpoints = applyRes.endpoints
 	if applyRes.poolErr == nil {
 		r.Fingerprints.Set(svc.UID, fp)
 	}
@@ -337,13 +344,6 @@ func (r *InferenceDeploymentReconciler) computeLifecycleRequeue(
 	return current
 }
 
-func effectiveTopologyFromPlans(svc *v1.InferenceDeployment, plans []compiler.RolePlan) v1.TopologyMode {
-	if len(plans) == 1 && plans[0].Role == "serving" {
-		return plans[0].EffectiveTopology
-	}
-	return compiler.EffectiveTopology(svc.Spec.Topology)
-}
-
 func (r *InferenceDeploymentReconciler) reconcilePendingModelSource(
 	ctx context.Context,
 	origObj, svc *v1.InferenceDeployment,
@@ -359,7 +359,7 @@ func (r *InferenceDeploymentReconciler) reconcilePendingModelSource(
 	now time.Time,
 	lifecycleRequeue time.Duration,
 ) (bool, ctrl.Result, error) {
-	if cacheReady || autoStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if cacheReady || autoStopped || svc.Spec.Suspend {
 		return false, ctrl.Result{}, nil
 	}
 	hasExisting, err := r.hasServingWorkloads(ctx, svc, rolePlans)
@@ -428,6 +428,10 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		ExtraFlavorLabelKey:            flavorRes.extraFlavorLabelKey,
 		EngineProfiles:                 r.EngineProfiles,
 		UseExecPreStop:                 r.UseExecPreStop,
+		OmitDefaultResources:           r.OmitDefaultResources,
+		DefaultWorkerCPU:               r.DefaultWorkerCPU,
+		DefaultWorkerMemory:            r.DefaultWorkerMemory,
+		DefaultShmSize:                 r.DefaultShmSize,
 	}
 
 	plan, err := compiler.Compile(svc, compiler.CompileInput{
@@ -490,7 +494,7 @@ func (r *InferenceDeploymentReconciler) detectAutoscaledWorkloads(
 			continue
 		}
 		as := rp.Autoscaling
-		managedByHTTP := rp.Role == "serving" && compiler.IsScaleToZeroEnabled(svc) && httpScaledInstalled
+		managedByHTTP := rp.IsPrimarySingle && compiler.IsScaleToZeroEnabled(svc) && httpScaledInstalled
 		hasKEDATriggers := as.ScaleUpQueueDepthThreshold > 0 ||
 			as.ScaleUpKVCacheThresholdPercent > 0 ||
 			len(as.CronSchedules) > 0
@@ -559,7 +563,7 @@ func (r *InferenceDeploymentReconciler) refreshLastActiveTime(
 	svc *v1.InferenceDeployment,
 	origPhase v1.DeploymentPhase,
 ) {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped ||
+	if svc.Spec.Suspend ||
 		origPhase == v1.DeploymentPhaseStopped ||
 		svc.Spec.Lifecycle == nil ||
 		svc.Spec.Lifecycle.IdleStopSeconds == nil ||
@@ -769,9 +773,12 @@ func (r *InferenceDeploymentReconciler) preserveFingerprintHitStatus(
 	effectiveStopped bool,
 ) {
 	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableGatewayIntegration {
+		effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
+	}
+	if effectiveStopped || svc.Spec.Suspend {
+		svc.Status.Endpoints = nil
 	}
 }
 
@@ -780,7 +787,7 @@ func (r *InferenceDeploymentReconciler) reconcilePodHealthAndFaults(
 	svc *v1.InferenceDeployment,
 	effectiveStopped bool,
 ) (PodHealthSummary, string, error) {
-	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if effectiveStopped || svc.Spec.Suspend {
 		return PodHealthSummary{}, "", nil
 	}
 
@@ -898,7 +905,7 @@ func (r *InferenceDeploymentReconciler) evaluateAutoStop(
 	svc *v1.InferenceDeployment,
 	now time.Time,
 ) (stopped bool, reason, message string, requeue time.Duration) {
-	if svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if svc.Spec.Suspend {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condLifecycleAutoStopped)
 		return false, "", "", 0
 	}

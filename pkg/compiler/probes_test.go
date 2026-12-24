@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
@@ -65,14 +66,22 @@ func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	}
 
 	svc = baseService()
-	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
-		Replicas: 1, TensorParallelSize: 2,
-		ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
-	}
-	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-		Replicas: 1, TensorParallelSize: 2,
-		ResourcesPerWorker: v1.WorkerResources{GPUs: new(int32(2)), CPU: "16", Memory: "64Gi"},
+	svc.Spec.Autoscaling = nil
+	svc.Spec.Roles = []v1.RoleSpec{
+		{
+			Name:        "prefill",
+			Kind:        v1.RoleKindPrefill,
+			Replicas:    1,
+			Parallelism: &v1.ParallelismSpec{TP: 2},
+			Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+		},
+		{
+			Name:        "decode",
+			Kind:        v1.RoleKindDecode,
+			Replicas:    1,
+			Parallelism: &v1.ParallelismSpec{TP: 2},
+			Resources:   testResourceList("cpu", "16", "memory", "64Gi", "nvidia.com/gpu", "2"),
+		},
 	}
 	deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(deps) != 2 {
@@ -109,9 +118,8 @@ func TestEngineProbesByEngineType(t *testing.T) {
 
 func TestLeaderWorkerSetProbesOnLeaderOnly(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Topology.TensorParallelSize = 4
-	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
+	svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 4, PP: 2}
+	svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("4")
 	lws := mustRenderLeaderWorkerSet(t, svc, ModelMountSpec{})
 
 	leader := lwsContainers(t, lws, "leaderTemplate")

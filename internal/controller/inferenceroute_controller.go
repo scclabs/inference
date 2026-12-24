@@ -475,7 +475,7 @@ func (r *InferenceRouteReconciler) evaluateBackendsAndFailover(
 		}
 		out.backendObjects[mKey] = mSvc
 		out.backendPorts[mKey] = compiler.EffectiveServingPort(mSvc)
-		if mSvc.Spec.DesiredState == v1.DesiredStateStopped || mSvc.Status.Phase == v1.DeploymentPhaseStopped {
+		if mSvc.Spec.Suspend || mSvc.Status.Phase == v1.DeploymentPhaseStopped {
 			out.inactiveMirrors[mKey] = true
 		}
 	}
@@ -666,7 +666,7 @@ func (r *InferenceRouteReconciler) buildRouteFingerprint(
 
 func (r *InferenceRouteReconciler) detectDuplicateExposure(route *v1.InferenceRoute, svc *v1.InferenceDeployment) string {
 	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		svc.Spec.DesiredState == v1.DesiredStateStopped {
+		svc.Spec.Suspend {
 		return ""
 	}
 	routeGW, ok1 := compiler.ResolveGatewayParentRef(

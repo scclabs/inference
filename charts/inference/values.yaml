@@ -101,6 +101,10 @@ tenantLabelKey: ""
 spotTolerationKey: "cloud.kubernetes.io/spot"
 defaultRDMAMode: "IB"
 defaultStorageInitializerImage: ""
+omitDefaultResources: false
+defaultWorkerCPU: "8"
+defaultWorkerMemory: "32Gi"
+defaultShmSize: "8Gi"
 
 # Security policies enforced identically in BOTH admission webhooks and controllers.
 # Defaults are fail-closed for multi-tenant clusters.
@@ -116,6 +120,7 @@ security:
   allowCustomMetricQueries: false
   allowTenantHostNetwork: false
   requireSecretMountLabel: false
+  requireNonRoot: false
 
 # Default Prometheus address used by KEDA ScaledObject triggers when not overridden per CR.
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"

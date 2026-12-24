@@ -1,0 +1,22 @@
+# Production HA overlay: 2 replicas with leader election, PDB, cert-manager admission webhook, and HTTPS metrics.
+replicas: 2
+leaderElection: true
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+webhook:
+  enabled: true
+  failurePolicy: Fail
+
+metrics:
+  enabled: true
+  secureServing: true
+  port: 8443
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    tlsConfig:
+      insecureSkipVerify: false

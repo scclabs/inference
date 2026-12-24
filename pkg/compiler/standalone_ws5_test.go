@@ -94,20 +94,15 @@ func TestClusterInferenceFlavorSpecAndValidation(t *testing.T) {
 	cif := &v1.ClusterInferenceFlavor{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h200-4x"},
 		Spec: v1.ClusterInferenceFlavorSpec{
-			CPU:      "48",
-			Memory:   "256Gi",
-			ShmRatio: "0.25",
-			Accelerator: &v1.AcceleratorSpec{
-				ResourceName:      "amd.com/gpu",
-				Count:             4,
-				ProductLabelKey:   "amd.com/gpu.product",
-				ProductLabelValue: "MI300X",
-			},
-			NetworkDevice: &v1.NetworkDeviceSpec{
-				ResourceName: "vpc.amazonaws.com/efa",
-				Count:        2,
-				Mode:         v1.RDMAModeHostNetwork,
-			},
+			Resources: testResourceList(
+				"cpu", "48",
+				"memory", "256Gi",
+				"amd.com/gpu", "4",
+				"vpc.amazonaws.com/efa", "2",
+			),
+			ShmRatio:     "0.25",
+			RDMAMode:     v1.RDMAModeHostNetwork,
+			NodeSelector: map[string]string{"amd.com/gpu.product": "MI300X"},
 		},
 	}
 	flavor, err := FlavorFromClusterInferenceFlavor(cif)
@@ -131,8 +126,8 @@ func TestClusterInferenceFlavorSpecAndValidation(t *testing.T) {
 	if !plan.Deployments[0].Spec.Template.Spec.HostNetwork {
 		t.Errorf("expected cluster flavor to enable HostNetwork in memory")
 	}
-	if plan.RolePlans[0].Resources.ShmRatio != "0.25" {
-		t.Errorf("shmRatio = %q, want 0.25", plan.RolePlans[0].Resources.ShmRatio)
+	if plan.RolePlans[0].ShmRatio != "0.25" {
+		t.Errorf("shmRatio = %q, want 0.25", plan.RolePlans[0].ShmRatio)
 	}
 
 	empty := baseService()

@@ -18,6 +18,7 @@ package compiler
 
 import (
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -45,21 +46,6 @@ func InferencePoolName(svcName string) string {
 // EPPName returns the deterministic Endpoint Picker Deployment/Service name.
 func EPPName(svcName string) string {
 	return svcName + "-epp"
-}
-
-// PrefillServiceName returns the internal ClusterIP Service name for Disaggregated Prefill pods.
-func PrefillServiceName(svcName string) string {
-	return svcName + "-prefill"
-}
-
-// DecodeServiceName returns the internal ClusterIP Service name for Disaggregated Decode pods.
-func DecodeServiceName(svcName string) string {
-	return svcName + "-decode"
-}
-
-// PDRouterName returns the Deployment name for the Disaggregated P/D router.
-func PDRouterName(svcName string) string {
-	return svcName + "-pd-router"
 }
 
 // EffectiveEPPMode resolves the active EPP mode for svc, falling back to defaultMode
@@ -92,7 +78,7 @@ func renderInferenceObjective(
 	eppMode v1.EPPMode,
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
-	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped || eppMode == v1.EPPModeDisabled {
+	if effectiveStopped || svc.Spec.Suspend || eppMode == v1.EPPModeDisabled {
 		return nil
 	}
 	rc := svc.Spec.RoutingAndCache
@@ -121,7 +107,7 @@ func renderInferenceObjective(
 		"InferenceObjective",
 		InferenceObjectiveName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, roleServing),
+		WorkloadLabels(svc, primaryRoleLabel(svc)),
 		specMap,
 	)
 	if len(ann) > 0 {
@@ -130,41 +116,96 @@ func renderInferenceObjective(
 	return u
 }
 
+func primaryRoleLabel(svc *v1.InferenceDeployment) string {
+	if svc != nil && len(svc.Spec.Roles) > 0 {
+		return svc.Spec.Roles[0].Name
+	}
+	return roleServing
+}
+
 // WorkersHeadlessServiceName returns the deterministic Headless Service name
-// selecting every real engine worker Pod across all topologies.
+// selecting every real engine worker Pod across all roles.
 func WorkersHeadlessServiceName(svcName string) string {
 	return svcName + "-workers"
 }
 
-func renderWorkersHeadlessService(svc *v1.InferenceDeployment, rev string, opts RenderOptions) *corev1.Service {
-	if svc.Spec.Discovery == nil || !svc.Spec.Discovery.HeadlessService {
-		return nil
+// ExposedPortServiceName returns the deterministic ClusterIP Service name for an
+// exposed role or sidecar ContainerPortSpec.
+func ExposedPortServiceName(svcName, roleName string, isPrimarySingle bool, portName string) string {
+	var base string
+	if isPrimarySingle {
+		base = svcName + "-" + portName
+	} else {
+		base = svcName + "-" + roleName + "-" + portName
 	}
-	port := EffectiveServingPort(svc)
-	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.ExtraPorts))
+	if len(base) <= 63 {
+		return base
+	}
+	return strings.TrimRight(base[:63], "-")
+}
+
+func collectAllExtraServicePorts(svc *v1.InferenceDeployment, plans []RolePlan) []corev1.ServicePort {
+	servingPort := EffectiveServingPort(svc)
+	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.Ports))
 	ports = append(ports, corev1.ServicePort{
 		Name:       portNameHTTP,
-		Port:       port,
-		TargetPort: intstr.FromInt32(port),
+		Port:       servingPort,
+		TargetPort: intstr.FromInt32(servingPort),
 		Protocol:   corev1.ProtocolTCP,
 	})
-	for _, ep := range svc.Spec.ExtraPorts {
+	seenNames := map[string]struct{}{portNameHTTP: {}}
+	seenNums := map[string]struct{}{fmt.Sprintf("%s:%d", corev1.ProtocolTCP, servingPort): {}}
+	addPort := func(ep v1.ContainerPortSpec) {
 		proto := ep.Protocol
 		if proto == "" {
 			proto = corev1.ProtocolTCP
 		}
-		ports = append(ports, corev1.ServicePort{
+		key := fmt.Sprintf("%s:%d", proto, ep.ContainerPort)
+		if _, dupN := seenNames[ep.Name]; dupN {
+			return
+		}
+		if _, dupP := seenNums[key]; dupP {
+			return
+		}
+		seenNames[ep.Name] = struct{}{}
+		seenNums[key] = struct{}{}
+		sp := corev1.ServicePort{
 			Name:       ep.Name,
-			Port:       ep.Port,
-			TargetPort: intstr.FromInt32(ep.Port),
+			Port:       ep.ContainerPort,
+			TargetPort: intstr.FromInt32(ep.ContainerPort),
 			Protocol:   proto,
-		})
+		}
+		if ep.AppProtocol != "" {
+			ap := ep.AppProtocol
+			sp.AppProtocol = &ap
+		}
+		ports = append(ports, sp)
+	}
+	for _, ep := range svc.Spec.Ports {
+		addPort(ep)
+	}
+	for _, rp := range plans {
+		for _, ep := range rp.Ports {
+			addPort(ep)
+		}
+	}
+	return ports
+}
+
+func renderWorkersHeadlessService(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
+) *corev1.Service {
+	if svc.Spec.Discovery == nil || !svc.Spec.Discovery.HeadlessService {
+		return nil
 	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      WorkersHeadlessServiceName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleServing, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, primaryRoleLabel(svc), v1.RoleKindServing, rev, opts),
 		},
 		Spec: corev1.ServiceSpec{
 			ClusterIP:                corev1.ClusterIPNone,
@@ -173,119 +214,236 @@ func renderWorkersHeadlessService(svc *v1.InferenceDeployment, rev string, opts 
 				v1.LabelDeployment:   svc.Name,
 				v1.LabelEngineWorker: v1.LabelEngineWorkerValue,
 			},
-			Ports: ports,
+			Ports: collectAllExtraServicePorts(svc, plans),
 		},
 	}
 }
 
-func renderServingService(svc *v1.InferenceDeployment, rev string, opts RenderOptions) *corev1.Service {
-	port := EffectiveServingPort(svc)
-	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.ExtraPorts))
-	ports = append(ports, corev1.ServicePort{
-		Name:       portNameHTTP,
-		Port:       port,
-		TargetPort: intstr.FromInt32(port),
-		Protocol:   corev1.ProtocolTCP,
-	})
-	for _, ep := range svc.Spec.ExtraPorts {
-		proto := ep.Protocol
-		if proto == "" {
-			proto = corev1.ProtocolTCP
-		}
-		ports = append(ports, corev1.ServicePort{
-			Name:       ep.Name,
-			Port:       ep.Port,
-			TargetPort: intstr.FromInt32(ep.Port),
-			Protocol:   proto,
-		})
-	}
+func renderServingService(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
+) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      svc.Name,
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleServing, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, primaryRoleLabel(svc), v1.RoleKindServing, rev, opts),
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
 				v1.LabelDeployment: svc.Name,
 				v1.LabelServing:    v1.LabelServingValue,
 			},
-			Ports: ports,
+			Ports: collectAllExtraServicePorts(svc, plans),
 		},
 	}
 }
 
-func renderDisaggregatedPoolServices(
+func renderRoleInternalServices(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
 	rev string,
 	opts RenderOptions,
 ) []*corev1.Service {
-	if svc.Spec.Topology.Mode != v1.TopologyDisaggregated {
-		return nil
-	}
-	isLWSRole := func(role string) bool {
-		for _, rp := range plans {
-			if rp.Role == role {
-				return rp.WorkloadKind == WorkloadKindLeaderWorkerSet
-			}
-		}
-		return false
-	}
 	port := EffectiveServingPort(svc)
 	var out []*corev1.Service
-	if svc.Spec.Topology.PrefillPool != nil {
+	for _, rp := range plans {
+		if rp.IsPrimarySingle || !rp.IsEngineWorker {
+			continue
+		}
 		sel := map[string]string{
 			v1.LabelDeployment: svc.Name,
-			v1.LabelRole:       rolePrefill,
-			v1.LabelPDRole:     v1.LabelPDRolePrefill,
+			v1.LabelRole:       rp.Role,
 		}
-		if isLWSRole(rolePrefill) {
+		switch rp.Kind {
+		case v1.RoleKindPrefill:
+			sel[v1.LabelPDRole] = v1.LabelPDRolePrefill
+		case v1.RoleKindDecode:
+			sel[v1.LabelPDRole] = v1.LabelPDRoleDecode
+		}
+		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
 			sel[v1.LabelLWSNode] = v1.LabelLWSNodeLeader
+		}
+		svcPorts := []corev1.ServicePort{{
+			Name:       portNameHTTP,
+			Port:       port,
+			TargetPort: intstr.FromInt32(port),
+			Protocol:   corev1.ProtocolTCP,
+		}}
+		for _, ep := range rp.Ports {
+			proto := ep.Protocol
+			if proto == "" {
+				proto = corev1.ProtocolTCP
+			}
+			sp := corev1.ServicePort{
+				Name:       ep.Name,
+				Port:       ep.ContainerPort,
+				TargetPort: intstr.FromInt32(ep.ContainerPort),
+				Protocol:   proto,
+			}
+			if ep.AppProtocol != "" {
+				ap := ep.AppProtocol
+				sp.AppProtocol = &ap
+			}
+			svcPorts = append(svcPorts, sp)
 		}
 		out = append(out, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      PrefillServiceName(svc.Name),
+				Name:      rp.ServiceName,
 				Namespace: svc.Namespace,
-				Labels:    workloadLabelsWithOptions(svc, rolePrefill, rev, opts),
+				Labels:    workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts),
 			},
 			Spec: corev1.ServiceSpec{
 				Selector: sel,
-				Ports: []corev1.ServicePort{{
-					Name:       portNameHTTP,
-					Port:       port,
-					TargetPort: intstr.FromInt32(port),
-					Protocol:   corev1.ProtocolTCP,
-				}},
+				Ports:    svcPorts,
 			},
 		})
 	}
-	if svc.Spec.Topology.DecodePool != nil {
+	return out
+}
+
+func renderExposedPortServices(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
+) ([]*corev1.Service, []v1.ServiceEndpoint) {
+	var svcs []*corev1.Service
+	var endpoints []v1.ServiceEndpoint
+	seenSvcNames := map[string]struct{}{}
+
+	emit := func(rp RolePlan, p v1.ContainerPortSpec) {
+		if !p.Expose {
+			return
+		}
+		svcName := ExposedPortServiceName(svc.Name, rp.Role, rp.IsPrimarySingle, p.Name)
+		if _, dup := seenSvcNames[svcName]; dup {
+			return
+		}
+		seenSvcNames[svcName] = struct{}{}
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
 		sel := map[string]string{
 			v1.LabelDeployment: svc.Name,
-			v1.LabelRole:       roleDecode,
-			v1.LabelPDRole:     v1.LabelPDRoleDecode,
+			v1.LabelRole:       rp.Role,
 		}
-		if isLWSRole(roleDecode) {
+		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet && p.EffectiveExposeTarget() == v1.PortExposeTargetLeader {
 			sel[v1.LabelLWSNode] = v1.LabelLWSNodeLeader
 		}
-		out = append(out, &corev1.Service{
+		sp := corev1.ServicePort{
+			Name:       p.Name,
+			Port:       p.ContainerPort,
+			TargetPort: intstr.FromInt32(p.ContainerPort),
+			Protocol:   proto,
+		}
+		if p.AppProtocol != "" {
+			ap := p.AppProtocol
+			sp.AppProtocol = &ap
+		}
+		svcs = append(svcs, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      DecodeServiceName(svc.Name),
+				Name:      svcName,
 				Namespace: svc.Namespace,
-				Labels:    workloadLabelsWithOptions(svc, roleDecode, rev, opts),
+				Labels:    workloadLabelsWithOptions(svc, rp.Role, rp.Kind, rev, opts),
 			},
 			Spec: corev1.ServiceSpec{
 				Selector: sel,
-				Ports: []corev1.ServicePort{{
-					Name:       portNameHTTP,
-					Port:       port,
-					TargetPort: intstr.FromInt32(port),
-					Protocol:   corev1.ProtocolTCP,
-				}},
+				Ports:    []corev1.ServicePort{sp},
 			},
 		})
+		scheme := p.AppProtocol
+		if scheme == "" {
+			scheme = strings.ToLower(string(proto))
+		}
+		endpoints = append(endpoints, v1.ServiceEndpoint{
+			Name:        p.Name,
+			Role:        rp.Role,
+			ServiceName: svcName,
+			Port:        p.ContainerPort,
+			Protocol:    proto,
+			AppProtocol: p.AppProtocol,
+			URL:         fmt.Sprintf("%s://%s.%s.svc:%d", scheme, svcName, svc.Namespace, p.ContainerPort),
+		})
 	}
+
+	for _, rp := range plans {
+		for _, p := range rp.Ports {
+			emit(rp, p)
+		}
+		if !rp.IsEngineWorker {
+			continue
+		}
+		for i := range svc.Spec.Sidecars {
+			sc := &svc.Spec.Sidecars[i]
+			if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, MultiNodeRoleLeader) {
+				continue
+			}
+			for _, p := range sc.Ports {
+				emit(rp, p)
+			}
+		}
+	}
+	return svcs, endpoints
+}
+
+func buildDeploymentEndpoints(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	eppMode v1.EPPMode,
+	portEndpoints []v1.ServiceEndpoint,
+) []v1.ServiceEndpoint {
+	port := EffectiveServingPort(svc)
+	out := make([]v1.ServiceEndpoint, 0, 2+len(plans)+len(portEndpoints))
+	out = append(out, v1.ServiceEndpoint{
+		Name:        portNameHTTP,
+		ServiceName: svc.Name,
+		Port:        port,
+		Protocol:    corev1.ProtocolTCP,
+		AppProtocol: portNameHTTP,
+		URL:         fmt.Sprintf("http://%s.%s.svc:%d", svc.Name, svc.Namespace, port),
+	})
+	for _, rp := range plans {
+		if rp.IsPrimarySingle || !rp.IsEngineWorker {
+			continue
+		}
+		out = append(out, v1.ServiceEndpoint{
+			Name:        rp.Role,
+			Role:        rp.Role,
+			ServiceName: rp.ServiceName,
+			Port:        port,
+			Protocol:    corev1.ProtocolTCP,
+			AppProtocol: portNameHTTP,
+			URL:         fmt.Sprintf("http://%s.%s.svc:%d", rp.ServiceName, svc.Namespace, port),
+		})
+	}
+	if svc.Spec.Discovery != nil && svc.Spec.Discovery.HeadlessService {
+		wName := WorkersHeadlessServiceName(svc.Name)
+		out = append(out, v1.ServiceEndpoint{
+			Name:        "workers",
+			ServiceName: wName,
+			Port:        port,
+			Protocol:    corev1.ProtocolTCP,
+			AppProtocol: portNameHTTP,
+			URL:         fmt.Sprintf("http://%s.%s.svc:%d", wName, svc.Namespace, port),
+		})
+	}
+	if eppMode == v1.EPPModeDedicated {
+		eName := EPPName(svc.Name)
+		out = append(out, v1.ServiceEndpoint{
+			Name:        roleEPP,
+			Role:        roleEPP,
+			ServiceName: eName,
+			Port:        DefaultEPPPort,
+			Protocol:    corev1.ProtocolTCP,
+			AppProtocol: "grpc",
+			URL:         fmt.Sprintf("grpc://%s.%s.svc:%d", eName, svc.Namespace, DefaultEPPPort),
+		})
+	}
+	out = append(out, portEndpoints...)
 	return out
 }
 
@@ -294,7 +452,7 @@ func renderEPPServiceAccount(svc *v1.InferenceDeployment, rev string, opts Rende
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      EPPName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleEPP, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, roleEPP, "", rev, opts),
 		},
 	}
 }
@@ -305,7 +463,7 @@ func renderEPPRole(svc *v1.InferenceDeployment, rev string, opts RenderOptions) 
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      EPPName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleEPP, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, roleEPP, "", rev, opts),
 		},
 		Rules: []rbacv1.PolicyRule{
 			{APIGroups: []string{InferencePoolGroup}, Resources: []string{"inferencepools"}, Verbs: readOnly},
@@ -324,7 +482,7 @@ func renderEPPRoleBinding(svc *v1.InferenceDeployment, rev string, opts RenderOp
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      EPPName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleEPP, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, roleEPP, "", rev, opts),
 		},
 		Subjects: []rbacv1.Subject{{
 			Kind:      rbacv1.ServiceAccountKind,
@@ -351,10 +509,10 @@ func renderEPPDeployment(
 		eppImg = DefaultEPPImage
 	}
 	replicas := int32(1)
-	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if effectiveStopped || svc.Spec.Suspend {
 		replicas = 0
 	}
-	labels := workloadLabelsWithOptions(svc, roleEPP, rev, opts)
+	labels := workloadLabelsWithOptions(svc, roleEPP, "", rev, opts)
 
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -437,7 +595,7 @@ func renderEPPService(svc *v1.InferenceDeployment, rev string, opts RenderOption
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      eppName,
 			Namespace: svc.Namespace,
-			Labels:    workloadLabelsWithOptions(svc, roleEPP, rev, opts),
+			Labels:    workloadLabelsWithOptions(svc, roleEPP, "", rev, opts),
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
@@ -454,7 +612,7 @@ func renderEPPService(svc *v1.InferenceDeployment, rev string, opts RenderOption
 	}
 }
 
-func renderInferencePool(svc *v1.InferenceDeployment, eppMode v1.EPPMode) *unstructured.Unstructured {
+func renderInferencePool(svc *v1.InferenceDeployment, plans []RolePlan, eppMode v1.EPPMode) *unstructured.Unstructured {
 	if eppMode == v1.EPPModeDisabled {
 		return nil
 	}
@@ -470,7 +628,7 @@ func renderInferencePool(svc *v1.InferenceDeployment, eppMode v1.EPPMode) *unstr
 		kindInferencePool,
 		InferencePoolName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, roleServing),
+		WorkloadLabels(svc, primaryRoleLabel(svc)),
 		map[string]any{
 			"selector": map[string]any{
 				"matchLabels": map[string]any{
@@ -484,17 +642,28 @@ func renderInferencePool(svc *v1.InferenceDeployment, eppMode v1.EPPMode) *unstr
 			"endpointPickerRef": eppRef,
 		},
 	)
-	if svc.Spec.Topology.Mode == v1.TopologyDisaggregated {
+	if IsDisaggregatedDeployment(svc) {
 		ann := map[string]string{
-			"inference.scclabs.dev/disaggregated":   "true",
-			"inference.scclabs.dev/prefill-service": PrefillServiceName(svc.Name),
-			"inference.scclabs.dev/decode-service":  DecodeServiceName(svc.Name),
+			"inference.scclabs.dev/disaggregated": "true",
 		}
-		if svc.Spec.Topology.KVTransferBackend != "" {
-			ann["inference.scclabs.dev/kv-transfer-backend"] = svc.Spec.Topology.KVTransferBackend
+		for _, rp := range plans {
+			switch rp.Kind {
+			case v1.RoleKindPrefill:
+				if _, set := ann["inference.scclabs.dev/prefill-service"]; !set {
+					ann["inference.scclabs.dev/prefill-service"] = rp.ServiceName
+				}
+			case v1.RoleKindDecode:
+				if _, set := ann["inference.scclabs.dev/decode-service"]; !set {
+					ann["inference.scclabs.dev/decode-service"] = rp.ServiceName
+				}
+			case v1.RoleKindRouter:
+				if _, set := ann["inference.scclabs.dev/pd-router"]; !set {
+					ann["inference.scclabs.dev/pd-router"] = rp.WorkloadName
+				}
+			}
 		}
-		if IsDisaggregatedRouterEnabled(svc) {
-			ann["inference.scclabs.dev/pd-router"] = PDRouterName(svc.Name)
+		if svc.Spec.KVTransferBackend != "" {
+			ann["inference.scclabs.dev/kv-transfer-backend"] = svc.Spec.KVTransferBackend
 		}
 		pool.SetAnnotations(ann)
 	}

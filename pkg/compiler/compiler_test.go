@@ -20,6 +20,7 @@ import (
 	"slices"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -34,11 +35,10 @@ func baseService() *v1.InferenceDeployment {
 			Namespace: "infer-shared",
 			Labels: map[string]string{
 				"kueue.x-k8s.io/priority-class": "high",
+				v1.LabelQueueName:               "infer-queue",
 			},
 		},
 		Spec: v1.InferenceDeploymentSpec{
-			DesiredState: v1.DesiredStateRunning,
-			QueueName:    "infer-queue",
 			ModelSource: v1.ModelSource{
 				PVC: &v1.PVCModelSource{
 					ClaimName: "model-cache-pvc",
@@ -52,16 +52,18 @@ func baseService() *v1.InferenceDeployment {
 				MaxModelLen:          32768,
 				GPUMemoryUtilization: "0.90",
 			},
-			Topology: v1.InferTopologySpec{
-				Mode:               v1.TopologyAuto,
-				TensorParallelSize: 2,
-				ResourcesPerWorker: v1.WorkerResources{
-					GPUs:     new(int32(2)),
-					CPU:      "16",
-					Memory:   "64Gi",
-					ShmRatio: "0.5",
-				},
-			},
+			Roles: []v1.RoleSpec{{
+				Name:         roleServing,
+				Kind:         v1.RoleKindServing,
+				WorkloadMode: v1.RoleWorkloadAuto,
+				Parallelism:  &v1.ParallelismSpec{TP: 2},
+				ShmRatio:     "0.5",
+				Resources: testResourceList(
+					"cpu", "16",
+					"memory", "64Gi",
+					"nvidia.com/gpu", "2",
+				),
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{
 				KVCacheRoutingMode:     v1.KVCacheRoutingPreciseEvents,
 				EnforceTenantCacheSalt: true,
@@ -87,7 +89,7 @@ func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	svc.Spec.Autoscaling.MinReplicas = &minRep
 	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0}
 
-	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologySingleNode {
+	if got := EffectiveTopology(svc); got != v1.TopologySingleNode {
 		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
 	}
 	deps := testCompileDeployments(t, svc, ModelMountSpec{
@@ -119,10 +121,9 @@ func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 
 func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Topology.TensorParallelSize = 4
-	svc.Spec.Topology.PipelineParallelSize = 2
-	svc.Spec.Topology.ResourcesPerWorker.GPUs = new(int32(4))
-	if got := EffectiveTopology(svc.Spec.Topology); got != v1.TopologyMultiNode {
+	svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 4, PP: 2}
+	svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("4")
+	if got := EffectiveTopology(svc); got != v1.TopologyMultiNode {
 		t.Fatalf("EffectiveTopology = %q, want MultiNode", got)
 	}
 	lws := testCompileLWS(t, svc, ModelMountSpec{})
@@ -130,38 +131,50 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 		t.Fatalf("kind = %q", lws.GetKind())
 	}
 
-	svc.Spec.Topology.Mode = v1.TopologyDisaggregated
-	svc.Spec.Topology.KVTransferBackend = "nixl-rdma"
-	svc.Spec.Topology.PrefillPool = &v1.InferDisaggRoleSpec{
-		Replicas: 4, TensorParallelSize: 2,
-		ResourcesPerWorker: v1.WorkerResources{
-			GPUs: new(int32(2)), CPU: "16", Memory: "64Gi",
-			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
+	svc.Spec.Autoscaling = nil
+	svc.Spec.KVTransferBackend = "nixl-rdma"
+	svc.Spec.Roles = []v1.RoleSpec{
+		{
+			Name:        "prefill",
+			Kind:        v1.RoleKindPrefill,
+			Replicas:    4,
+			Parallelism: &v1.ParallelismSpec{TP: 2},
+			Resources: testResourceList(
+				"cpu", "16",
+				"memory", "64Gi",
+				"nvidia.com/gpu", "2",
+				"rdma/hca", "1",
+			),
 		},
-	}
-	svc.Spec.Topology.DecodePool = &v1.InferDisaggRoleSpec{
-		Replicas: 2, TensorParallelSize: 4,
-		ResourcesPerWorker: v1.WorkerResources{
-			GPUs: new(int32(4)), CPU: "32", Memory: "128Gi",
-			NetworkDevice: &v1.NetworkDeviceSpec{ResourceName: "rdma/hca", Count: 1},
+		{
+			Name:        "decode",
+			Kind:        v1.RoleKindDecode,
+			Replicas:    2,
+			Parallelism: &v1.ParallelismSpec{TP: 4},
+			Resources: testResourceList(
+				"cpu", "32",
+				"memory", "128Gi",
+				"nvidia.com/gpu", "4",
+				"rdma/hca", "1",
+			),
 		},
 	}
 	disagg := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
 		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
 	}
-	// Secure by default (SEC-01): undeclared NetworkDevice.Mode uses IB (requests rdma/hca without hostNetwork).
+	// Secure by default (SEC-01): undeclared rdmaMode uses IB (requests rdma/hca without hostNetwork).
 	if disagg[0].Spec.Template.Spec.HostNetwork {
-		t.Error("expected HostNetwork disabled by default for undeclared NetworkDevice.Mode (IB default)")
+		t.Error("expected HostNetwork disabled by default for undeclared rdmaMode (IB default)")
 	}
 	if _, hasRDMA := disagg[0].Spec.Template.Spec.Containers[0].Resources.Requests["rdma/hca"]; !hasRDMA {
 		t.Error("expected rdma/hca resource request on RDMA prefill deployment")
 	}
 	// Explicit HostNetwork mode enables host networking when requested.
-	svc.Spec.Topology.PrefillPool.ResourcesPerWorker.NetworkDevice.Mode = v1.RDMAModeHostNetwork
+	svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 	disaggHostNet := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 	if !disaggHostNet[0].Spec.Template.Spec.HostNetwork {
-		t.Error("expected HostNetwork enabled when NetworkDevice.Mode=HostNetwork is explicitly set")
+		t.Error("expected HostNetwork enabled when rdmaMode=HostNetwork is explicitly set")
 	}
 }
 

@@ -86,6 +86,10 @@ type Options struct {
 	DefaultRDMAMode                string
 	DefaultStorageInitializerImage string
 	UseExecPreStop                 bool
+	OmitDefaultResources           bool
+	DefaultWorkerCPU               string
+	DefaultWorkerMemory            string
+	DefaultShmSize                 string
 	UnhealthyNodeTaints            []string
 
 	// Optional SPI and engine profile overrides injected by downstream Go operators.
@@ -162,6 +166,10 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultRDMAMode:                opts.DefaultRDMAMode,
 		DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
 		UseExecPreStop:                 opts.UseExecPreStop,
+		OmitDefaultResources:           opts.OmitDefaultResources,
+		DefaultWorkerCPU:               opts.DefaultWorkerCPU,
+		DefaultWorkerMemory:            opts.DefaultWorkerMemory,
+		DefaultShmSize:                 opts.DefaultShmSize,
 		UnhealthyNodeTaints:            opts.UnhealthyNodeTaints,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferencedeployment controller: %w", err)

@@ -43,8 +43,6 @@ func (r *InferenceDeploymentReconciler) effectiveFlavorResolver() spi.FlavorReso
 	if r.FlavorResolver != nil {
 		return r.FlavorResolver
 	}
-	// Read ClusterInferenceFlavor directly from the cached Informer client (r.Client)
-	// for O(1) memory reads and zero steady-state APIServer GETs.
 	return &builtin.FlavorResolver{
 		Reader:   r.Client,
 		Fallback: builtin.DisabledFlavorResolver{},
@@ -57,10 +55,8 @@ type resolvedFlavorsResult struct {
 	extraFlavorLabelKey string
 }
 
-// resolveFlavors reads spec.flavorRef and optional role-level prefillPool.flavorRef /
-// decodePool.flavorRef strictly in read-only mode WITHOUT mutating svc.Spec.
-// Resolved specs are returned in memory for RolePlan compilation and status.flavor
-// records the applied flavor summary.
+// resolveFlavors reads spec.flavorRef and optional role-level spec.roles[].flavorRef
+// strictly in read-only mode WITHOUT mutating svc.Spec.
 func (r *InferenceDeploymentReconciler) resolveFlavors(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
@@ -70,6 +66,7 @@ func (r *InferenceDeploymentReconciler) resolveFlavors(
 
 	var res resolvedFlavorsResult
 	var rvParts []string
+	resolvedByName := map[string]string{}
 
 	resolveRef := func(tag string, ref *v1.TypedObjectRef) (string, error) {
 		if ref == nil || strings.TrimSpace(ref.Name) == "" {
@@ -77,6 +74,10 @@ func (r *InferenceDeploymentReconciler) resolveFlavors(
 		}
 		cleanRef := *ref
 		cleanRef.Name = strings.TrimSpace(cleanRef.Name)
+		if rv, cached := resolvedByName[cleanRef.Name]; cached {
+			rvParts = append(rvParts, tag+":"+cleanRef.Name+"@"+rv)
+			return cleanRef.Name, nil
+		}
 		if res.flavors == nil {
 			res.flavors = make(map[string]compiler.FlavorSpec, 2)
 		}
@@ -85,6 +86,7 @@ func (r *InferenceDeploymentReconciler) resolveFlavors(
 			return "", err
 		}
 		res.flavors[cleanRef.Name] = spec
+		resolvedByName[cleanRef.Name] = rv
 		rvParts = append(rvParts, tag+":"+cleanRef.Name+"@"+rv)
 		if hasLabelProvider && res.extraFlavorLabelKey == "" {
 			res.extraFlavorLabelKey = strings.TrimSpace(labelProvider.ExtraFlavorLabelKey(cleanRef))
@@ -96,45 +98,37 @@ func (r *InferenceDeploymentReconciler) resolveFlavors(
 	if err != nil {
 		return resolvedFlavorsResult{}, err
 	}
-	var prefillFlavor, decodeFlavor string
-	if p := svc.Spec.Topology.PrefillPool; p != nil {
-		prefillFlavor, err = resolveRef("prefill", p.FlavorRef)
-		if err != nil {
-			return resolvedFlavorsResult{}, err
+
+	hasRoleFlavor := false
+	roleFlavors := make([]string, 0, len(svc.Spec.Roles))
+	for i := range svc.Spec.Roles {
+		role := &svc.Spec.Roles[i]
+		name, rErr := resolveRef("role:"+role.Name, role.FlavorRef)
+		if rErr != nil {
+			return resolvedFlavorsResult{}, rErr
 		}
-	}
-	if d := svc.Spec.Topology.DecodePool; d != nil {
-		decodeFlavor, err = resolveRef("decode", d.FlavorRef)
-		if err != nil {
-			return resolvedFlavorsResult{}, err
+		if name != "" {
+			hasRoleFlavor = true
+		}
+		eff := name
+		if eff == "" && role.EffectiveKind() != v1.RoleKindRouter {
+			eff = topName
+		}
+		if eff != "" {
+			roleFlavors = append(roleFlavors, role.Name+"="+eff)
 		}
 	}
 
-	if topName == "" && prefillFlavor == "" && decodeFlavor == "" {
+	if topName == "" && !hasRoleFlavor {
 		svc.Status.Flavor = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, conditionFlavorReady)
 		return resolvedFlavorsResult{}, nil
 	}
 
-	if prefillFlavor == "" && decodeFlavor == "" {
+	if !hasRoleFlavor {
 		svc.Status.Flavor = topName
 	} else {
-		var statusParts []string
-		effPrefill := prefillFlavor
-		if effPrefill == "" {
-			effPrefill = topName
-		}
-		effDecode := decodeFlavor
-		if effDecode == "" {
-			effDecode = topName
-		}
-		if effPrefill != "" {
-			statusParts = append(statusParts, "prefill="+effPrefill)
-		}
-		if effDecode != "" {
-			statusParts = append(statusParts, "decode="+effDecode)
-		}
-		svc.Status.Flavor = strings.Join(statusParts, ",")
+		svc.Status.Flavor = strings.Join(roleFlavors, ",")
 	}
 
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
@@ -163,11 +157,8 @@ func indexInferenceDeploymentFlavor(obj client.Object) []string {
 		}
 	}
 	add(svc.Spec.FlavorRef)
-	if svc.Spec.Topology.PrefillPool != nil {
-		add(svc.Spec.Topology.PrefillPool.FlavorRef)
-	}
-	if svc.Spec.Topology.DecodePool != nil {
-		add(svc.Spec.Topology.DecodePool.FlavorRef)
+	for i := range svc.Spec.Roles {
+		add(svc.Spec.Roles[i].FlavorRef)
 	}
 	return out
 }

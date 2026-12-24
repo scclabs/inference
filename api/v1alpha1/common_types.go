@@ -29,28 +29,30 @@ const (
 	// reads it together with LabelAppComponent to attribute Pods to their InferenceDeployment.
 	LabelAppName = "app.kubernetes.io/name"
 	// LabelAppComponent is the standard Kubernetes component label; its value is the
-	// serving role ("serving", "prefill", "decode", "pd-router", "epp").
+	// serving role name (e.g. "serving", "prefill", "decode", "router", "epp").
 	LabelAppComponent = "app.kubernetes.io/component"
 	// ManagedBy is the LabelManagedBy value written by Inference controllers.
 	ManagedBy = "inference"
 	// LabelDeployment links workloads, Services, and EPP objects back to their InferenceDeployment.
 	LabelDeployment = "inference.scclabs.dev/deployment"
-	// LabelRole identifies the serving role ("serving", "prefill", "decode", "pd-router", "epp").
+	// LabelRole identifies the role name (e.g. "serving", "prefill", "decode", "router", "epp").
 	LabelRole = "inference.scclabs.dev/role"
+	// LabelRoleKind identifies the normalized role kind ("serving", "prefill", "decode", "router", "worker", "epp").
+	LabelRoleKind = "inference.scclabs.dev/role-kind"
 	// LabelPDRole identifies the disaggregated role ("prefill" or "decode") on Pods and Services.
 	LabelPDRole = "inference.scclabs.dev/pd-role"
-	// LabelPDRolePrefill marks Prefill pool pods in Disaggregated topology.
+	// LabelPDRolePrefill marks Prefill pool pods in disaggregated deployments.
 	LabelPDRolePrefill = "prefill"
-	// LabelPDRoleDecode marks Decode pool pods in Disaggregated topology.
+	// LabelPDRoleDecode marks Decode pool pods in disaggregated deployments.
 	LabelPDRoleDecode = "decode"
 	// LabelServing marks Pods that accept external user traffic ("true").
-	// LWS worker, prefill, isolated, and EPP Pods do not carry it.
+	// LWS worker, prefill, worker, isolated, and EPP Pods do not carry it.
 	LabelServing = "inference.scclabs.dev/serving"
 	// LabelServingValue is the LabelServing value that marks a Pod as accepting user traffic.
 	LabelServingValue = "true"
 	// LabelEngineWorker marks Pods running actual inference engine workers across every
-	// topology (SingleNode, MultiNode LWS leader+worker, Disaggregated prefill+decode),
-	// strictly excluding pd-router and EPP Pods.
+	// topology (SingleNode, MultiNode LWS leader+worker, Disaggregated prefill+decode+worker),
+	// strictly excluding Router and EPP Pods.
 	LabelEngineWorker = "inference.scclabs.dev/engine-worker"
 	// LabelEngineWorkerValue is the LabelEngineWorker value stamped onto engine worker Pods.
 	LabelEngineWorkerValue = "true"
@@ -68,7 +70,7 @@ const (
 	// LabelIsolate marks a Pod isolated from serving traffic (e.g. due to hardware fault).
 	LabelIsolate = "inference.scclabs.dev/isolated"
 	// LabelAllowSecretMount opts a Secret into being mounted by InferenceDeployment
-	// credentialsSecretRef or volumes[].secretName when strict secret mount labels are enforced.
+	// credentialsSecretRef or volumes[].secret.secretName when strict secret mount labels are enforced.
 	LabelAllowSecretMount = "inference.scclabs.dev/allow-mount"
 	// LabelShard tags resources with their deterministic shard index for shard-scoped informer filtering.
 	LabelShard = "inference.scclabs.dev/shard"
@@ -86,15 +88,21 @@ const (
 	// gateway or activator so idleStopSeconds can observe real request activity without
 	// colliding on InferenceDeployment /status updates.
 	AnnotationLastActiveAt = "inference.scclabs.dev/last-active-at"
+
+	// EventReasonSuspectedNodeFault is the standard Warning Event reason emitted with a
+	// Related Node reference when host hardware faults impact workload Pods.
+	EventReasonSuspectedNodeFault = "SuspectedNodeFault"
 )
 
 // ObjectRef identifies a namespaced Kubernetes object.
 type ObjectRef struct {
 	// Namespace defaults to the referencing resource's namespace when omitted.
 	// +optional
+	// +kubebuilder:validation:MaxLength=63
 	Namespace string `json:"namespace,omitempty"`
 	// Name of the target resource.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 }
 
@@ -103,12 +111,15 @@ type ObjectRef struct {
 type TypedObjectRef struct {
 	// APIGroup selects the target resource API group (defaults to inference.scclabs.dev when empty).
 	// +optional
+	// +kubebuilder:validation:MaxLength=253
 	APIGroup string `json:"apiGroup,omitempty"`
 	// Kind selects the target resource kind (defaults to ClusterInferenceFlavor when empty).
 	// +optional
+	// +kubebuilder:validation:MaxLength=63
 	Kind string `json:"kind,omitempty"`
 	// Name of the target resource.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 }
 
@@ -117,15 +128,19 @@ type TypedObjectRef struct {
 type ExternalModelRef struct {
 	// APIGroup optionally specifies the external model CRD API group.
 	// +optional
+	// +kubebuilder:validation:MaxLength=253
 	APIGroup string `json:"apiGroup,omitempty"`
 	// Kind optionally specifies the external model CRD kind.
 	// +optional
+	// +kubebuilder:validation:MaxLength=63
 	Kind string `json:"kind,omitempty"`
 	// Namespace optionally specifies the namespace of a namespaced external model object.
 	// +optional
+	// +kubebuilder:validation:MaxLength=63
 	Namespace string `json:"namespace,omitempty"`
 	// Name identifies the external model resource.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 	// Version optionally pins a specific model version.
 	// +kubebuilder:validation:MaxLength=63
@@ -138,11 +153,13 @@ type ExternalModelRef struct {
 type RouteMatchSpec struct {
 	// PathPrefix sets the Gateway API PathPrefix match value (default "/v1").
 	// +kubebuilder:default="/v1"
+	// +kubebuilder:validation:MaxLength=256
 	// +optional
 	PathPrefix string `json:"pathPrefix,omitempty"`
 	// ModelHeaderName sets the HTTP header key used to match logical model names.
 	// Empty inherits the manager's --default-model-header (default "X-Gateway-Model-Name").
 	// Set to "-" to omit header matching (for dedicated hostnames or path prefixes).
+	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	ModelHeaderName string `json:"modelHeaderName,omitempty"`
 	// EmitInferenceModelRewrite renders a GAIE InferenceModelRewrite resource alongside
@@ -155,12 +172,15 @@ type RouteMatchSpec struct {
 type PVCModelSource struct {
 	// ClaimName names an existing PersistentVolumeClaim mounted read-only into worker Pods.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	ClaimName string `json:"claimName"`
 	// SubPath specifies an optional directory inside the PVC.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	SubPath string `json:"subPath,omitempty"`
 	// CheckpointSubPath appends a training checkpoint subdirectory (e.g. "step-1200")
 	// under SubPath on a shared PVC, enabling direct checkpoint hot-switching.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	CheckpointSubPath string `json:"checkpointSubPath,omitempty"`
 }
@@ -170,9 +190,11 @@ type PVCModelSource struct {
 type ModelSource struct {
 	// OCIImage mounts an OCI model artifact directly via Kubernetes native ImageVolume,
 	// avoiding init-container downloads and duplicate EmptyDir copies.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	OCIImage string `json:"ociImage,omitempty"`
 	// OCIImagePullPolicy controls the kubelet pull policy for OCIImage (default IfNotPresent).
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
 	// +optional
 	OCIImagePullPolicy corev1.PullPolicy `json:"ociImagePullPolicy,omitempty"`
 	// PVC mounts model weights directly from an existing PersistentVolumeClaim.
@@ -180,22 +202,27 @@ type ModelSource struct {
 	PVC *PVCModelSource `json:"pvc,omitempty"`
 	// StorageURI specifies a remote model source (e.g. s3://..., hf://..., gs://...)
 	// fetched by a storage initializer initContainer when neither ociImage nor pvc is set.
+	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	StorageURI string `json:"storageUri,omitempty"`
 	// CredentialsSecretRef names a Secret in the same namespace mounted read-only into
 	// the storage initializer initContainer at /var/run/model-credentials.
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
 	// FetcherImage overrides the default storage initializer initContainer image.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	FetcherImage string `json:"fetcherImage,omitempty"`
 	// ExternalRef locates model weights via a pluggable external model registry adapter.
 	// +optional
 	ExternalRef *ExternalModelRef `json:"externalRef,omitempty"`
 	// SubPath optionally appends a subdirectory when ExternalRef or OCIImage is used.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	SubPath string `json:"subPath,omitempty"`
 	// MountPath overrides the default /models mount path inside engine containers.
+	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
 }
@@ -210,75 +237,3 @@ const (
 	// RDMAModeIB injects the extended resource only and leaves networking alone.
 	RDMAModeIB = "IB"
 )
-
-// AcceleratorSpec declares vendor-neutral accelerator compute resources and optional
-// Kubernetes Dynamic Resource Allocation (DRA) claim wiring.
-type AcceleratorSpec struct {
-	// ResourceName selects the Kubernetes extended resource name (default "nvidia.com/gpu",
-	// or e.g. "amd.com/gpu", "huawei.com/Ascend910", "google.com/tpu").
-	// +kubebuilder:default="nvidia.com/gpu"
-	// +optional
-	ResourceName string `json:"resourceName,omitempty"`
-	// Count sets the number of accelerators requested per worker Pod.
-	// +kubebuilder:validation:Minimum=0
-	Count int32 `json:"count"`
-	// ProductLabelKey explicitly names the node product selector label key
-	// (e.g. "nvidia.com/gpu.product" or "amd.com/gpu.product"). No implicit label is
-	// inferred when omitted.
-	// +optional
-	ProductLabelKey string `json:"productLabelKey,omitempty"`
-	// ProductLabelValue sets the node product selector label value paired with ProductLabelKey.
-	// +optional
-	ProductLabelValue string `json:"productLabelValue,omitempty"`
-	// ResourceClaimTemplateName wires a Kubernetes DRA ResourceClaimTemplate onto worker Pods.
-	// +optional
-	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
-}
-
-// NetworkDeviceSpec declares vendor-neutral high-speed fabric resources (IB, RoCE, EFA, etc.).
-type NetworkDeviceSpec struct {
-	// ResourceName selects the extended network device resource (defaults to "rdma/hca"
-	// when omitted and no flavor specifies a fabric resource, or e.g. "vpc.amazonaws.com/efa").
-	// +optional
-	ResourceName string `json:"resourceName,omitempty"`
-	// Count sets the number of fabric devices requested per worker Pod.
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	Count int32 `json:"count,omitempty"`
-	// Mode selects how the fabric attaches to worker Pods: IB (secure default), Multus, or HostNetwork.
-	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
-	// +optional
-	Mode string `json:"mode,omitempty"`
-	// Annotations carries Multus CNI Pod annotations when Mode is Multus.
-	// +optional
-	Annotations map[string]string `json:"annotations,omitempty"`
-	// EnvOverrides injects fabric-specific environment variables (replacing default NCCL_* hints).
-	// +optional
-	EnvOverrides map[string]string `json:"envOverrides,omitempty"`
-}
-
-// WorkerResources declares the per-worker compute, accelerator, high-speed fabric, and /dev/shm shape.
-type WorkerResources struct {
-	// Accelerator configures vendor-neutral accelerator resources (takes precedence over GPUs).
-	// +optional
-	Accelerator *AcceleratorSpec `json:"accelerator,omitempty"`
-	// NetworkDevice configures vendor-neutral high-speed fabric devices.
-	// +optional
-	NetworkDevice *NetworkDeviceSpec `json:"networkDevice,omitempty"`
-	// GPUs is a shorthand for requesting nvidia.com/gpu accelerators when Accelerator is omitted.
-	// Using a pointer allows explicit 0 (CPU-only) to be preserved without CRD defaulting back to 1.
-	// +optional
-	// +kubebuilder:default=1
-	// +kubebuilder:validation:Minimum=0
-	GPUs *int32 `json:"gpus,omitempty"`
-	// +optional
-	// +kubebuilder:default="8"
-	CPU string `json:"cpu,omitempty"`
-	// +optional
-	// +kubebuilder:default="32Gi"
-	Memory string `json:"memory,omitempty"`
-	// ShmRatio sets /dev/shm size relative to Memory (default "0.5").
-	// +optional
-	// +kubebuilder:default="0.5"
-	ShmRatio string `json:"shmRatio,omitempty"`
-}

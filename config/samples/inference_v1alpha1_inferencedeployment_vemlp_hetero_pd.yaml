@@ -1,4 +1,4 @@
-# veMLP-style heterogeneous multi-node P/D disaggregated InferenceDeployment:
+# Heterogeneous multi-node P/D disaggregated InferenceDeployment using unified spec.roles[]:
 # Prefill uses compute-optimized single-node flavor while Decode uses bandwidth-optimized
 # multi-node LeaderWorkerSet flavor, co-scheduled atomically via Volcano PodGroup.
 apiVersion: inference.scclabs.dev/v1alpha1
@@ -6,8 +6,9 @@ kind: InferenceDeployment
 metadata:
   name: deepseek-v3-vemlp-pd
   namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: prod-reserved
 spec:
-  queueName: prod-reserved
   modelSource:
     pvc:
       claimName: models-pvc
@@ -15,21 +16,24 @@ spec:
   engine:
     type: sglang
     image: lmsysorg/sglang:v0.4.5
-  topology:
-    mode: Disaggregated
-    kvTransferBackend: nixl-rdma
-    prefillPool:
+  kvTransferBackend: nixl-rdma
+  roles:
+    - name: prefill
+      kind: Prefill
       replicas: 2
-      tensorParallelSize: 8
+      parallelism:
+        tp: 8
       flavorRef:
         name: gpu-h20-8x-compute
       extraArgs:
         - --disaggregation-mode=prefill
         - --chunked-prefill-size=16384
-    decodePool:
+    - name: decode
+      kind: Decode
       replicas: 2
-      tensorParallelSize: 8
-      pipelineParallelSize: 2
+      parallelism:
+        tp: 8
+        pp: 2
       flavorRef:
         name: gpu-h800-8x-bandwidth
       extraArgs:
@@ -38,8 +42,8 @@ spec:
         minReplicas: 2
         maxReplicas: 6
         scaleUpQueueDepthThreshold: 16
-    disaggregatedRouter:
-      enabled: true
+    - name: pd-router
+      kind: Router
       replicas: 2
   scheduling:
     capacityPolicy: Guaranteed

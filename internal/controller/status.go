@@ -20,12 +20,15 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,12 +43,13 @@ import (
 type workloadReadiness struct {
 	readyReplicas         int32
 	desiredPods           int32
+	resolvedTotalGPUs     int32
 	hasAutoscaledRole     bool
 	hasPositiveEngineRole bool
 	allRolesReady         bool
 	rollingOut            bool
-	pdRouterEnabled       bool
-	pdRouterReady         bool
+	routerEnabled         bool
+	routerReady           bool
 	queuePending          bool
 	queueMessage          string
 	roles                 []v1.RoleStatus
@@ -58,11 +62,12 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 ) (workloadReadiness, error) {
 	out := workloadReadiness{
 		allRolesReady: len(plans) > 0,
+		routerReady:   true,
 		roles:         make([]v1.RoleStatus, 0, len(plans)),
 	}
 	for _, rp := range plans {
 		if !rp.IsEngineWorker {
-			r.observePDRouterReadiness(ctx, svc, rp, &out)
+			r.observeRouterRoleReadiness(ctx, svc, rp, &out)
 			continue
 		}
 		if rp.Autoscaling != nil {
@@ -79,8 +84,21 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 	if !out.hasPositiveEngineRole {
 		out.allRolesReady = false
 	}
-	if !out.pdRouterEnabled {
+	if !out.routerEnabled {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condPDRouterReady)
+	} else {
+		condStatus := metav1.ConditionTrue
+		condReason := "RouterReady"
+		condMsg := "All router roles are ready"
+		if !out.routerReady {
+			condStatus = metav1.ConditionFalse
+			condReason = "RouterStarting"
+			condMsg = "Waiting for router role replicas to become ready"
+		}
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condPDRouterReady, Status: condStatus, Reason: condReason,
+			Message: condMsg, ObservedGeneration: svc.Generation,
+		})
 	}
 	if !r.DisableGangIntegration && compiler.IsGangSchedulingEnabled(svc) && out.readyReplicas == 0 {
 		out.queuePending, out.queueMessage = r.observePodGroupQueuePending(ctx, svc)
@@ -96,40 +114,38 @@ func (r *InferenceDeploymentReconciler) readOwnedDeployment(ctx context.Context,
 	return nil, false
 }
 
-func (r *InferenceDeploymentReconciler) observePDRouterReadiness(
+func (r *InferenceDeploymentReconciler) observeRouterRoleReadiness(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	rp compiler.RolePlan,
 	out *workloadReadiness,
 ) {
-	out.pdRouterEnabled = true
+	out.routerEnabled = true
 	desiredRouter := rp.DesiredReplicas
 	var routerReady, routerUpdated int32
+	var observedRes corev1.ResourceList
 	if cur, ok := r.readOwnedDeployment(ctx, svc.Namespace, rp.WorkloadName); ok {
 		routerReady = cur.Status.ReadyReplicas
 		routerUpdated = cur.Status.UpdatedReplicas
+		observedRes = extractDeploymentContainerResources(cur)
+	}
+	if len(observedRes) == 0 && len(rp.Resources) > 0 {
+		observedRes = rp.Resources.DeepCopy()
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
+		Kind:            rp.Kind,
 		WorkloadKind:    rp.WorkloadKind,
+		WorkloadName:    rp.WorkloadName,
+		Resources:       observedRes,
 		DesiredReplicas: desiredRouter,
 		ReadyReplicas:   routerReady,
 		UpdatedReplicas: routerUpdated,
 	})
-	condStatus := metav1.ConditionFalse
-	condReason := "RouterStarting"
-	condMsg := fmt.Sprintf("P/D router ready replicas %d/%d", routerReady, desiredRouter)
-	if desiredRouter > 0 && routerReady >= desiredRouter {
-		out.pdRouterReady = true
-		condStatus = metav1.ConditionTrue
-		condReason = "RouterReady"
-	} else if desiredRouter > 0 {
+	if desiredRouter > 0 && routerReady < desiredRouter {
+		out.routerReady = false
 		out.allRolesReady = false
 	}
-	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: condPDRouterReady, Status: condStatus, Reason: condReason,
-		Message: condMsg, ObservedGeneration: svc.Generation,
-	})
 }
 
 func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
@@ -140,6 +156,9 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 ) error {
 	desiredGroups := rp.DesiredReplicas
 	var readyGroups, updatedGroups int32
+	var observedRes corev1.ResourceList
+	var observedGPUType string
+
 	if !r.DisableLWSIntegration {
 		cur := &unstructured.Unstructured{}
 		cur.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
@@ -159,13 +178,23 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 			}
 			ug, _, _ := unstructured.NestedInt64(cur.Object, "status", "updatedReplicas")
 			readyGroups, updatedGroups = int32(rg), int32(ug)
+			observedRes, observedGPUType = extractLWSResourcesAndGPUType(cur)
 		}
 	}
+	if len(observedRes) == 0 && len(rp.Resources) > 0 {
+		observedRes = rp.Resources.DeepCopy()
+	}
+	if observedGPUType == "" {
+		observedGPUType = extractGPUTypeFromNodeSelector(rp.NodeSelector)
+	}
+	_, gpusPerPod := compiler.PrimaryAccelerator(observedRes)
+
 	if desiredGroups > 0 {
 		out.hasPositiveEngineRole = true
 	}
 	out.desiredPods += desiredGroups * rp.PodsPerReplica
 	out.readyReplicas += readyGroups * rp.PodsPerReplica
+	out.resolvedTotalGPUs += gpusPerPod * desiredGroups * rp.PodsPerReplica
 	if desiredGroups > 0 && readyGroups < desiredGroups {
 		out.allRolesReady = false
 	}
@@ -174,8 +203,13 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
+		Kind:            rp.Kind,
 		WorkloadKind:    rp.WorkloadKind,
+		WorkloadName:    rp.WorkloadName,
 		Flavor:          rp.FlavorName,
+		GPUType:         observedGPUType,
+		GPUs:            gpusPerPod,
+		Resources:       observedRes,
 		DesiredReplicas: desiredGroups,
 		ReadyReplicas:   readyGroups,
 		UpdatedReplicas: updatedGroups,
@@ -191,6 +225,9 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 ) {
 	desired := rp.DesiredReplicas
 	var depReady, depUpdated int32
+	var observedRes corev1.ResourceList
+	var observedGPUType string
+
 	if cur, ok := r.readOwnedDeployment(ctx, namespace, rp.WorkloadName); ok {
 		if rp.Autoscaling != nil && cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 0 {
 			desired = *cur.Spec.Replicas
@@ -201,22 +238,133 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 		if isDeploymentRollingOut(cur) {
 			out.rollingOut = true
 		}
+		observedRes = extractDeploymentContainerResources(cur)
+		observedGPUType = extractGPUTypeFromNodeSelector(cur.Spec.Template.Spec.NodeSelector)
 	}
+	if len(observedRes) == 0 && len(rp.Resources) > 0 {
+		observedRes = rp.Resources.DeepCopy()
+	}
+	if observedGPUType == "" {
+		observedGPUType = extractGPUTypeFromNodeSelector(rp.NodeSelector)
+	}
+	_, gpusPerPod := compiler.PrimaryAccelerator(observedRes)
+
 	if desired > 0 {
 		out.hasPositiveEngineRole = true
 	}
 	out.desiredPods += desired
+	out.resolvedTotalGPUs += gpusPerPod * desired
 	if desired > 0 && depReady < desired {
 		out.allRolesReady = false
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
+		Kind:            rp.Kind,
 		WorkloadKind:    rp.WorkloadKind,
+		WorkloadName:    rp.WorkloadName,
 		Flavor:          rp.FlavorName,
+		GPUType:         observedGPUType,
+		GPUs:            gpusPerPod,
+		Resources:       observedRes,
 		DesiredReplicas: desired,
 		ReadyReplicas:   depReady,
 		UpdatedReplicas: depUpdated,
 	})
+}
+
+const primaryEngineContainerName = "engine"
+
+func extractDeploymentContainerResources(dep *appsv1.Deployment) corev1.ResourceList {
+	if dep == nil || len(dep.Spec.Template.Spec.Containers) == 0 {
+		return nil
+	}
+	c := &dep.Spec.Template.Spec.Containers[0]
+	for i := range dep.Spec.Template.Spec.Containers {
+		if dep.Spec.Template.Spec.Containers[i].Name == primaryEngineContainerName {
+			c = &dep.Spec.Template.Spec.Containers[i]
+			break
+		}
+	}
+	if len(c.Resources.Limits) > 0 {
+		return c.Resources.Limits.DeepCopy()
+	}
+	if len(c.Resources.Requests) > 0 {
+		return c.Resources.Requests.DeepCopy()
+	}
+	return nil
+}
+
+func extractLWSResourcesAndGPUType(lws *unstructured.Unstructured) (corev1.ResourceList, string) {
+	if lws == nil {
+		return nil, ""
+	}
+	nsMap, _, _ := unstructured.NestedStringMap(
+		lws.Object, "spec", "leaderWorkerTemplate", "leaderTemplate", "spec", "nodeSelector",
+	)
+	gpuType := extractGPUTypeFromNodeSelector(nsMap)
+
+	containers, _, _ := unstructured.NestedSlice(
+		lws.Object, "spec", "leaderWorkerTemplate", "leaderTemplate", "spec", "containers",
+	)
+	var chosen map[string]any
+	for _, raw := range containers {
+		cm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if chosen == nil {
+			chosen = cm
+		}
+		if name, _ := cm["name"].(string); name == primaryEngineContainerName {
+			chosen = cm
+			break
+		}
+	}
+	if chosen == nil {
+		return nil, gpuType
+	}
+	resMap, _, _ := unstructured.NestedMap(chosen, "resources", "limits")
+	if len(resMap) == 0 {
+		resMap, _, _ = unstructured.NestedMap(chosen, "resources", "requests")
+	}
+	if len(resMap) == 0 {
+		return nil, gpuType
+	}
+	out := make(corev1.ResourceList, len(resMap))
+	for k, v := range resMap {
+		if s, ok := v.(string); ok {
+			if q, err := resource.ParseQuantity(s); err == nil {
+				out[corev1.ResourceName(k)] = q
+			}
+		} else if n, ok := v.(int64); ok {
+			out[corev1.ResourceName(k)] = *resource.NewQuantity(n, resource.DecimalSI)
+		}
+	}
+	return out, gpuType
+}
+
+var defaultGPUProductLabelKeys = []string{
+	"nvidia.com/gpu.product",
+	"amd.com/gpu.product",
+	"gpu.product",
+}
+
+func extractGPUTypeFromNodeSelector(sel map[string]string) string {
+	if len(sel) == 0 {
+		return ""
+	}
+	for _, k := range defaultGPUProductLabelKeys {
+		if v := strings.TrimSpace(sel[k]); v != "" {
+			return v
+		}
+	}
+	for k, v := range sel {
+		lower := strings.ToLower(k)
+		if (strings.HasSuffix(lower, "/gpu-model") || strings.HasSuffix(lower, "/gpu.product")) && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func (r *InferenceDeploymentReconciler) observePodGroupQueuePending(
@@ -255,8 +403,6 @@ func isDeploymentRollingOut(dep *appsv1.Deployment) bool {
 	if dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired {
 		return true
 	}
-	// Detect replicas=1 or final surge rollouts where UpdatedReplicas == desired while
-	// both old and new ReplicaSets coexist (Replicas > UpdatedReplicas).
 	return dep.Status.UpdatedReplicas > 0 && dep.Status.Replicas > dep.Status.UpdatedReplicas
 }
 
@@ -301,7 +447,7 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 	res applyPlanResult,
 ) {
 	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped || r.DisableGatewayIntegration {
+		effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
 		return
@@ -333,6 +479,19 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 	})
 }
 
+func isPermanentCacheFailure(reason string) bool {
+	return reason == spi.ReasonModelSourceUnavailable ||
+		reason == spi.ReasonCrossNamespaceDenied ||
+		reason == spi.ReasonUnsupportedModelKind
+}
+
+func defaultString(s, fallback string) string {
+	if s != "" {
+		return s
+	}
+	return fallback
+}
+
 func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	svc *v1.InferenceDeployment,
 	origPhase v1.DeploymentPhase,
@@ -350,15 +509,14 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	autoStopReason, autoStopMsg string,
 	now time.Time,
 ) {
-	routerBlocking := w.pdRouterEnabled && !w.pdRouterReady
+	routerBlocking := w.routerEnabled && !w.routerReady
 	readyCondStatus := metav1.ConditionFalse
 	var readyCondReason string
+	svc.Status.StartingStep = ""
 	switch {
 	case autoStopped:
 		svc.Status.Phase = v1.DeploymentPhaseStopped
 		svc.Status.Message = autoStopMsg
-		// Clear ReadySince and LastActiveTime on auto-stop so waking the deployment later
-		// does not immediately re-trigger TTL/idle auto-stop before new Pods become ready.
 		svc.Status.ReadySince = nil
 		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
@@ -367,15 +525,13 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 			Reason: autoStopReason, Message: autoStopMsg,
 			ObservedGeneration: svc.Generation,
 		})
-	case svc.Spec.DesiredState == v1.DesiredStateStopped:
+	case svc.Spec.Suspend:
 		svc.Status.Phase = v1.DeploymentPhaseStopped
-		svc.Status.Message = "Stopped by user"
+		svc.Status.Message = "Suspended by user"
 		svc.Status.ReadySince = nil
 		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
-	case !cacheReady && (cacheReason == spi.ReasonModelSourceUnavailable ||
-		cacheReason == spi.ReasonCrossNamespaceDenied ||
-		cacheReason == spi.ReasonUnsupportedModelKind):
+	case !cacheReady && isPermanentCacheFailure(cacheReason):
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = cacheMsg
 		readyCondReason = cacheReason
@@ -393,7 +549,6 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	case desiredPods == 0 && w.readyReplicas == 0 && (w.hasAutoscaledRole || svc.Spec.Autoscaling != nil):
 		svc.Status.Phase = v1.DeploymentPhaseScaledToZero
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
-		// Clear ReadySince when scaled to zero so waking up does not immediately trigger TTL auto-stop.
 		svc.Status.ReadySince = nil
 		readyCondReason = v1.ReasonScaledToZero
 	case (w.readyReplicas == 0 || routerBlocking) && podHealth.FailureCategory != "":
@@ -406,14 +561,11 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		readyCondReason = v1.ReasonQueuePending
 	case w.readyReplicas == 0 && podHealth.Unschedulable:
 		svc.Status.Phase = v1.DeploymentPhaseQueued
-		msg := podHealth.UnschedulableMessage
-		if msg == "" {
-			msg = "Waiting for cluster capacity to schedule workload Pods"
-		}
-		svc.Status.Message = msg
+		svc.Status.Message = defaultString(podHealth.UnschedulableMessage, "Waiting for cluster capacity to schedule workload Pods")
 		readyCondReason = v1.ReasonUnschedulable
 	case routerBlocking:
 		svc.Status.Phase = v1.DeploymentPhaseStarting
+		svc.Status.StartingStep = defaultString(podHealth.StartingStep, v1.StepStartingContainers)
 		svc.Status.Message = "Waiting for disaggregated P/D router replicas to become ready"
 		readyCondReason = v1.ReasonStarting
 	case w.rollingOut:
@@ -431,6 +583,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		}
 	default:
 		svc.Status.Phase = v1.DeploymentPhaseStarting
+		svc.Status.StartingStep = defaultString(podHealth.StartingStep, v1.StepAllocatingResources)
 		svc.Status.Message = "Waiting for serving replicas"
 		readyCondReason = v1.ReasonStarting
 	}
@@ -519,6 +672,7 @@ func equalServiceStatus(a, b *v1.InferenceDeploymentStatus) bool {
 		return false
 	}
 	if a.Phase != b.Phase ||
+		a.StartingStep != b.StartingStep ||
 		a.Message != b.Message ||
 		a.FailureDiagnosis != b.FailureDiagnosis ||
 		a.ObservedGeneration != b.ObservedGeneration ||
@@ -530,9 +684,12 @@ func equalServiceStatus(a, b *v1.InferenceDeploymentStatus) bool {
 		a.HTTPRouteName != b.HTTPRouteName ||
 		a.ReadyReplicas != b.ReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
+		a.ResolvedTotalGPUs != b.ResolvedTotalGPUs ||
 		a.IsolatedPods != b.IsolatedPods ||
 		a.CurrentRevision != b.CurrentRevision ||
-		!slices.Equal(a.Roles, b.Roles) {
+		!equality.Semantic.DeepEqual(a.WorkerSummary, b.WorkerSummary) ||
+		!slices.Equal(a.Endpoints, b.Endpoints) ||
+		!equality.Semantic.DeepEqual(a.Roles, b.Roles) {
 		return false
 	}
 	if !equalMetaTimePtr(a.ReadySince, b.ReadySince) || !equalMetaTimePtr(a.LastActiveTime, b.LastActiveTime) {

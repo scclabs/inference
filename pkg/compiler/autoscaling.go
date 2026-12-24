@@ -54,16 +54,16 @@ func ResolveScalingBounds(spec *v1.AutoscalingSpec) (int32, int32) {
 	return minRep, maxRep
 }
 
-func scaledObjectNameForRole(svcName, role string) string {
-	if role == "" || role == roleServing {
+func scaledObjectNameForPlan(svcName string, rp RolePlan) string {
+	if rp.IsPrimarySingle {
 		return svcName + "-keda"
 	}
-	return svcName + "-" + role + "-keda"
+	return svcName + "-" + rp.Role + "-keda"
 }
 
 // renderScaledObjectsFromPlans compiles per-role KEDA ScaledObjects from normalized
 // RolePlans, targeting Deployments or LeaderWorkerSets accurately across SingleNode,
-// MultiNode, and Disaggregated (including multi-node P/D LWS) topologies.
+// MultiNode, and multi-role Disaggregated topologies.
 func renderScaledObjectsFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
@@ -71,7 +71,7 @@ func renderScaledObjectsFromPlans(
 	reg *EngineProfileRegistry,
 	effectiveStopped bool,
 ) []*unstructured.Unstructured {
-	if effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if effectiveStopped || svc.Spec.Suspend {
 		return nil
 	}
 	var out []*unstructured.Unstructured
@@ -80,7 +80,7 @@ func renderScaledObjectsFromPlans(
 			continue
 		}
 		so := renderScaledObject(
-			svc, rp, scaledObjectNameForRole(svc.Name, rp.Role), rp.Autoscaling, defaultPromAddr, reg,
+			svc, rp, scaledObjectNameForPlan(svc.Name, rp), rp.Autoscaling, defaultPromAddr, reg,
 		)
 		if so != nil {
 			out = append(out, so)
@@ -131,11 +131,16 @@ func renderScaledObject(
 	)
 }
 
-// IsScaleToZeroEnabled reports whether svc enables scale-to-zero via minReplicas == 0.
+// IsScaleToZeroEnabled reports whether svc enables scale-to-zero via minReplicas == 0 on its primary single role.
 func IsScaleToZeroEnabled(svc *v1.InferenceDeployment) bool {
-	return svc.Spec.Autoscaling != nil &&
-		svc.Spec.Autoscaling.MinReplicas != nil &&
-		*svc.Spec.Autoscaling.MinReplicas == 0
+	if svc == nil || len(svc.Spec.Roles) != 1 || svc.Spec.Roles[0].EffectiveKind() != v1.RoleKindServing {
+		return false
+	}
+	as := svc.Spec.Roles[0].Autoscaling
+	if as == nil {
+		as = svc.Spec.Autoscaling
+	}
+	return as != nil && as.MinReplicas != nil && *as.MinReplicas == 0
 }
 
 // HTTPScaledObjectName returns the deterministic KEDA HTTP add-on object name.
@@ -148,26 +153,24 @@ func renderHTTPScaledObject(
 	plans []RolePlan,
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
-	if !IsScaleToZeroEnabled(svc) || effectiveStopped || svc.Spec.DesiredState == v1.DesiredStateStopped {
+	if !IsScaleToZeroEnabled(svc) || effectiveStopped || svc.Spec.Suspend || len(plans) != 1 {
 		return nil
 	}
-	as := svc.Spec.Autoscaling
+	rp := plans[0]
+	as := rp.Autoscaling
+	if as == nil {
+		return nil
+	}
 	minRep, maxRep := ResolveScalingBounds(as)
 	if minRep > 0 {
 		return nil
 	}
-	targetName := svc.Name
+	targetName := rp.WorkloadName
 	targetKind := ""
 	targetAPIVersion := ""
-	for _, rp := range plans {
-		if rp.Role == roleServing {
-			targetName = rp.WorkloadName
-			if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
-				targetKind = WorkloadKindLeaderWorkerSet
-				targetAPIVersion = LeaderWorkerSetGVK.GroupVersion().String()
-			}
-			break
-		}
+	if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
+		targetKind = WorkloadKindLeaderWorkerSet
+		targetAPIVersion = LeaderWorkerSetGVK.GroupVersion().String()
 	}
 	cooldown := as.IdleTimeoutSeconds
 	if cooldown <= 0 {
@@ -245,7 +248,7 @@ func buildKEDATriggers(
 	if as.ScaleUpKVCacheThresholdPercent > 0 {
 		query := strings.TrimSpace(as.CustomMetricQueries["kvCache"])
 		if query == "" {
-			query = defaultKVCacheQuery(svc, rp.Role, reg)
+			query = defaultKVCacheQuery(svc, rp.ServiceName, reg)
 		}
 		if query != "" {
 			triggers = append(triggers, map[string]any{
@@ -363,13 +366,9 @@ func formatCronDaysOfWeek(days []int32) string {
 	return strings.Join(parts, ",")
 }
 
-func defaultKVCacheQuery(svc *v1.InferenceDeployment, role string, reg *EngineProfileRegistry) string {
-	svcName := svc.Name
-	switch role {
-	case rolePrefill:
-		svcName = PrefillServiceName(svc.Name)
-	case roleDecode:
-		svcName = DecodeServiceName(svc.Name)
+func defaultKVCacheQuery(svc *v1.InferenceDeployment, svcName string, reg *EngineProfileRegistry) string {
+	if svcName == "" {
+		svcName = svc.Name
 	}
 	if profile, ok := resolveEngineProfile(svc, reg); ok && profile.DefaultKVCachePromQL != nil {
 		return profile.DefaultKVCachePromQL(svcName, svc.Namespace)
