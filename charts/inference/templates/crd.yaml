@@ -112,6 +112,13 @@ spec:
                   resources (e.g. cpu, memory, nvidia.com/gpu, amd.com/gpu, rdma/hca, vpc.amazonaws.com/efa).
                 maxProperties: 12
                 type: object
+              runtimeClassName:
+                description: |-
+                  RuntimeClassName optionally selects the Kubernetes RuntimeClass (e.g. "nvidia")
+                  for engine worker Pods using this flavor, unless explicitly overridden by
+                  InferenceDeployment.spec.scheduling.runtimeClassName.
+                maxLength: 253
+                type: string
               shmRatio:
                 description: ShmRatio sets /dev/shm size relative to Memory (default
                   "0.5").

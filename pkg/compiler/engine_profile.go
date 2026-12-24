@@ -57,6 +57,7 @@ type EngineRenderContext struct {
 	PP             int32
 	ExpertParallel bool
 	Role           MultiNodeRole
+	ExtraArgs      []string
 }
 
 // EngineProfile describes how a concrete inference engine maps InferenceDeployment fields
@@ -271,15 +272,31 @@ func ValidateEngineProfileCapabilities(svc *v1.InferenceDeployment, reg *EngineP
 	return nil
 }
 
+func hasCLIFlag(args []string, names ...string) bool {
+	for _, arg := range args {
+		for _, name := range names {
+			if arg == name || strings.HasPrefix(arg, name+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func buildVLLMCommonArgs(ctx EngineRenderContext) []string {
 	svc := ctx.Service
-	args := []string{
-		"--model=" + ctx.ModelPath,
-		"--served-model-name=" + svc.Name,
-		"--port=" + strconv.Itoa(int(ctx.ServingPort)),
-		"--tensor-parallel-size=" + strconv.Itoa(int(ctx.TP)),
-		"--pipeline-parallel-size=" + strconv.Itoa(int(ctx.PP)),
+	args := make([]string, 0, 10)
+	if !hasCLIFlag(ctx.ExtraArgs, "--model") {
+		args = append(args, "--model="+ctx.ModelPath)
 	}
+	if !hasCLIFlag(ctx.ExtraArgs, "--served-model-name") {
+		args = append(args, "--served-model-name="+svc.Name)
+	}
+	args = append(args,
+		"--port="+strconv.Itoa(int(ctx.ServingPort)),
+		"--tensor-parallel-size="+strconv.Itoa(int(ctx.TP)),
+		"--pipeline-parallel-size="+strconv.Itoa(int(ctx.PP)),
+	)
 	if ctx.ExpertParallel {
 		args = append(args, "--enable-expert-parallel")
 	}
@@ -380,6 +397,7 @@ func vllmMPProfile() EngineProfile {
 func sglangProfile() EngineProfile {
 	return EngineProfile{
 		Name:                 string(v1.EngineSGLang),
+		DefaultCommand:       []string{"python3", "-m", "sglang.launch_server"},
 		DefaultReadinessPath: engineHealthPath,
 		DefaultLivenessPath:  engineHealthPath,
 		DefaultKVCachePromQL: func(svcName, namespace string) string {
@@ -394,12 +412,19 @@ func sglangProfile() EngineProfile {
 		},
 		BuildArgs: func(ctx EngineRenderContext) []string {
 			svc := ctx.Service
-			args := []string{
-				"--model-path=" + ctx.ModelPath,
-				"--port=" + strconv.Itoa(int(ctx.ServingPort)),
-				"--tp=" + strconv.Itoa(int(ctx.TP)),
-				"--pp=" + strconv.Itoa(int(ctx.PP)),
+			args := make([]string, 0, 10)
+			if !hasCLIFlag(ctx.ExtraArgs, "--model-path", "--model") {
+				args = append(args, "--model-path="+ctx.ModelPath)
 			}
+			if !hasCLIFlag(ctx.ExtraArgs, "--served-model-name") {
+				args = append(args, "--served-model-name="+svc.Name)
+			}
+			args = append(args,
+				"--host=0.0.0.0",
+				"--port="+strconv.Itoa(int(ctx.ServingPort)),
+				"--tp-size="+strconv.Itoa(int(ctx.TP)),
+				"--pp-size="+strconv.Itoa(int(ctx.PP)),
+			)
 			if svc.Spec.Engine.MaxModelLen > 0 {
 				args = append(args, "--context-length="+strconv.Itoa(int(svc.Spec.Engine.MaxModelLen)))
 			}
@@ -421,16 +446,18 @@ func sglangProfile() EngineProfile {
 func tritonProfile() EngineProfile {
 	return EngineProfile{
 		Name:                 string(v1.EngineTriton),
+		DefaultCommand:       []string{"tritonserver"},
 		DefaultReadinessPath: tritonReadyPath,
 		DefaultLivenessPath:  tritonLivePath,
 		DefaultActivityPromQL: func(window string) string {
 			return fmt.Sprintf(`sum by (namespace, service) (increase(nv_inference_request_success[%s])) > 0`, window)
 		},
 		BuildArgs: func(ctx EngineRenderContext) []string {
-			return []string{
-				"--model-repository=" + ctx.ModelPath,
-				"--http-port=" + strconv.Itoa(int(ctx.ServingPort)),
+			args := make([]string, 0, 2)
+			if !hasCLIFlag(ctx.ExtraArgs, "--model-repository") {
+				args = append(args, "--model-repository="+ctx.ModelPath)
 			}
+			return append(args, "--http-port="+strconv.Itoa(int(ctx.ServingPort)))
 		},
 	}
 }

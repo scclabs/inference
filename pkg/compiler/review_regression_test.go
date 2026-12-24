@@ -277,7 +277,7 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 	if len(shared) != 1 || shared[0].Name != DefaultModelVolumeName || !shared[0].ReadOnly {
 		t.Fatalf("sharedAuxiliaryVolumeMounts = %+v, want only readOnly model-weights", shared)
 	}
-	rendered := renderNativeSidecar(&v1.SidecarSpec{Name: "ok", Image: "img"}, shared)
+	rendered := renderNativeSidecar(&v1.SidecarSpec{Name: "ok", Image: "img"}, shared, nil)
 	if rendered.SecurityContext == nil || rendered.SecurityContext.RunAsNonRoot == nil || !*rendered.SecurityContext.RunAsNonRoot {
 		t.Fatalf("expected native sidecar to enforce RunAsNonRoot=true: %+v", rendered.SecurityContext)
 	}

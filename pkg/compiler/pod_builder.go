@@ -455,6 +455,9 @@ func engineArgsForRole(
 
 	var args []string
 	if profile.BuildArgs != nil {
+		combinedExtra := make([]string, 0, len(svc.Spec.Engine.ExtraArgs)+len(extraRole))
+		combinedExtra = append(combinedExtra, svc.Spec.Engine.ExtraArgs...)
+		combinedExtra = append(combinedExtra, extraRole...)
 		args = profile.BuildArgs(EngineRenderContext{
 			Service:        svc,
 			ModelPath:      modelPath,
@@ -463,6 +466,7 @@ func engineArgsForRole(
 			PP:             pp,
 			ExpertParallel: rp.ExpertParallel,
 			Role:           mn,
+			ExtraArgs:      combinedExtra,
 		})
 	}
 	if len(args) == 0 && mn == MultiNodeRoleWorker && profile.BuildMultiNodeSpec != nil {
@@ -893,19 +897,23 @@ func buildWorkerVolumesAndInits(
 		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, mn) {
 			continue
 		}
-		initContainers = append(initContainers, renderInitContainer(ic, sharedMounts))
+		initContainers = append(initContainers, renderInitContainer(ic, sharedMounts, svc.Spec.SecurityContext))
 	}
 	for i := range svc.Spec.Sidecars {
 		sc := &svc.Spec.Sidecars[i]
 		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, mn) {
 			continue
 		}
-		initContainers = append(initContainers, renderNativeSidecar(sc, sharedMounts))
+		initContainers = append(initContainers, renderNativeSidecar(sc, sharedMounts, svc.Spec.SecurityContext))
 	}
 	return volumes, mounts, initContainers, nil
 }
 
-func renderInitContainer(ic *v1.InitContainerSpec, sharedMounts []corev1.VolumeMount) corev1.Container {
+func renderInitContainer(
+	ic *v1.InitContainerSpec,
+	sharedMounts []corev1.VolumeMount,
+	podSC *v1.PodSecurityContextSpec,
+) corev1.Container {
 	shareVol := ic.ShareModelVolume == nil || *ic.ShareModelVolume
 	cmd, args := resolveExecSpec(ic.Command, ic.Args, ic.Script)
 	c := corev1.Container{
@@ -916,7 +924,7 @@ func renderInitContainer(ic *v1.InitContainerSpec, sharedMounts []corev1.VolumeM
 		Env:             slices.Clone(ic.Env),
 		EnvFrom:         slices.Clone(ic.EnvFrom),
 		Resources:       buildAuxResourceRequirements(ic.Resources),
-		SecurityContext: hardenedAuxSecurityContext(),
+		SecurityContext: hardenedAuxSecurityContext(podSC),
 	}
 	if shareVol && len(sharedMounts) > 0 {
 		c.VolumeMounts = slices.Clone(sharedMounts)
@@ -924,7 +932,11 @@ func renderInitContainer(ic *v1.InitContainerSpec, sharedMounts []corev1.VolumeM
 	return c
 }
 
-func renderNativeSidecar(sc *v1.SidecarSpec, sharedMounts []corev1.VolumeMount) corev1.Container {
+func renderNativeSidecar(
+	sc *v1.SidecarSpec,
+	sharedMounts []corev1.VolumeMount,
+	podSC *v1.PodSecurityContextSpec,
+) corev1.Container {
 	shareVol := sc.ShareModelVolume == nil || *sc.ShareModelVolume
 	cmd, args := resolveExecSpec(sc.Command, sc.Args, sc.Script)
 	restartAlways := corev1.ContainerRestartPolicyAlways
@@ -939,7 +951,7 @@ func renderNativeSidecar(sc *v1.SidecarSpec, sharedMounts []corev1.VolumeMount) 
 		Resources:       buildAuxResourceRequirements(sc.Resources),
 		RestartPolicy:   &restartAlways,
 		StartupProbe:    buildReadyCheckProbe(sc.ReadyCheck),
-		SecurityContext: hardenedAuxSecurityContext(),
+		SecurityContext: hardenedAuxSecurityContext(podSC),
 	}
 	if shareVol && len(sharedMounts) > 0 {
 		c.VolumeMounts = slices.Clone(sharedMounts)
@@ -976,9 +988,11 @@ func buildAuxResourceRequirements(res corev1.ResourceList) corev1.ResourceRequir
 	return corev1.ResourceRequirements{Requests: req, Limits: lim}
 }
 
-func hardenedAuxSecurityContext() *corev1.SecurityContext {
+const defaultAuxNonRootID int64 = 65532
+
+func hardenedAuxSecurityContext(podSC *v1.PodSecurityContextSpec) *corev1.SecurityContext {
 	defaultProcMount := corev1.DefaultProcMount
-	return &corev1.SecurityContext{
+	sc := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: new(false),
 		Privileged:               new(false),
 		RunAsNonRoot:             new(true),
@@ -986,6 +1000,18 @@ func hardenedAuxSecurityContext() *corev1.SecurityContext {
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 	}
+	// When the Pod does not specify a non-zero runAsUser, assign a concrete non-root UID/GID
+	// so root-default helper images (busybox, alpine, python) never fail kubelet's runAsNonRoot
+	// check with CreateContainerConfigError.
+	if podSC == nil || podSC.RunAsUser == nil || *podSC.RunAsUser == 0 {
+		uid := defaultAuxNonRootID
+		sc.RunAsUser = &uid
+		if podSC == nil || podSC.RunAsGroup == nil || *podSC.RunAsGroup == 0 {
+			gid := defaultAuxNonRootID
+			sc.RunAsGroup = &gid
+		}
+	}
+	return sc
 }
 
 func buildContainerPortsFromSpec(specs []v1.ContainerPortSpec) []corev1.ContainerPort {
@@ -1156,6 +1182,14 @@ func buildEngineEnvWithOptions(
 			)
 		}
 	}
+	if isNonRootSecurityContext(svc.Spec.SecurityContext) {
+		// Prevent Python/PyTorch getpass.getuser() and home-dir failures when running
+		// with an arbitrary non-root UID absent from /etc/passwd.
+		defaults = append(defaults,
+			corev1.EnvVar{Name: "USER", Value: "inference"},
+			corev1.EnvVar{Name: "HOME", Value: "/tmp"},
+		)
+	}
 	for _, d := range defaults {
 		if _, exists := userNames[d.Name]; !exists {
 			env = append(env, d)
@@ -1184,9 +1218,16 @@ func mergeEnvFrom(base, extra []corev1.EnvFromSource) []corev1.EnvFromSource {
 	return out
 }
 
+func isNonRootSecurityContext(sc *v1.PodSecurityContextSpec) bool {
+	if sc == nil {
+		return false
+	}
+	return (sc.RunAsNonRoot != nil && *sc.RunAsNonRoot) || (sc.RunAsUser != nil && *sc.RunAsUser != 0)
+}
+
 func auxMatchesRole(roles []string, leaderOnly bool, roleName string, mn MultiNodeRole) bool {
-	if leaderOnly {
-		return mn != MultiNodeRoleWorker
+	if leaderOnly && mn == MultiNodeRoleWorker {
+		return false
 	}
 	if len(roles) == 0 {
 		return true
@@ -1425,12 +1466,11 @@ func buildModelFetcherInitContainer(
 				corev1.ResourceMemory: defaultFetcherMemLim.DeepCopy(),
 			},
 		},
-		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: new(false),
-			ReadOnlyRootFilesystem:   new(true),
-			RunAsNonRoot:             new(true),
-			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
-		},
+		SecurityContext: func() *corev1.SecurityContext {
+			sc := hardenedAuxSecurityContext(svc.Spec.SecurityContext)
+			sc.ReadOnlyRootFilesystem = new(true)
+			return sc
+		}(),
 	}, nil
 }
 
@@ -1451,7 +1491,10 @@ func applyRoleSchedulingSpec(
 	if svc.Spec.Scheduling.PriorityClassName != "" {
 		podSpec.PriorityClassName = svc.Spec.Scheduling.PriorityClassName
 	}
-	if svc.Spec.Scheduling.RuntimeClassName != nil {
+	if rp.RuntimeClassName != "" {
+		rc := rp.RuntimeClassName
+		podSpec.RuntimeClassName = &rc
+	} else if svc.Spec.Scheduling.RuntimeClassName != nil {
 		rc := *svc.Spec.Scheduling.RuntimeClassName
 		podSpec.RuntimeClassName = &rc
 	}

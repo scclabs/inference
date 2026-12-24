@@ -38,6 +38,7 @@ type FlavorSpec struct {
 	EnvOverrides              map[string]string
 	NodeSelector              map[string]string
 	Tolerations               []corev1.Toleration
+	RuntimeClassName          string
 }
 
 // FlavorFromClusterInferenceFlavor converts a built-in ClusterInferenceFlavor into
@@ -54,6 +55,7 @@ func FlavorFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (FlavorSpec,
 		EnvOverrides:              maps.Clone(f.Spec.EnvOverrides),
 		NodeSelector:              maps.Clone(f.Spec.NodeSelector),
 		Tolerations:               dedupeTolerations(f.Spec.Tolerations),
+		RuntimeClassName:          strings.TrimSpace(f.Spec.RuntimeClassName),
 	}
 	if len(f.Spec.Resources) > 0 {
 		spec.Resources = make(corev1.ResourceList, len(f.Spec.Resources))

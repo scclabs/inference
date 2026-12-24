@@ -146,6 +146,10 @@ func renderRouterDeployment(
 		addDefaultEnv("KV_TRANSFER_BACKEND", svc.Spec.KVTransferBackend)
 		addDefaultEnv(envInferenceKVTransferBackend, svc.Spec.KVTransferBackend)
 	}
+	if isNonRootSecurityContext(svc.Spec.SecurityContext) {
+		addDefaultEnv("USER", "inference")
+		addDefaultEnv("HOME", "/tmp")
+	}
 
 	res := corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
@@ -172,6 +176,8 @@ func renderRouterDeployment(
 		args = append(args, rp.ExtraArgs...)
 	}
 
+	volumes, volumeMounts, initContainers := buildRouterVolumesAndAux(svc, rp.Role)
+
 	readiness, startup, liveness := engineHTTPProbesWithRegistry(svc, opts.EngineProfiles)
 	ports := buildWorkerContainerPorts(svc, rp)
 	container := corev1.Container{
@@ -184,6 +190,7 @@ func renderRouterDeployment(
 		Env:             env,
 		EnvFrom:         slices.Clone(rp.EnvFrom),
 		Resources:       res,
+		VolumeMounts:    volumeMounts,
 		ReadinessProbe:  readiness,
 		StartupProbe:    startup,
 		LivenessProbe:   liveness,
@@ -202,7 +209,9 @@ func renderRouterDeployment(
 		ImagePullSecrets:              svc.Spec.Engine.ImagePullSecrets,
 		TerminationGracePeriodSeconds: resolveTerminationGracePeriod(svc),
 		SecurityContext:               buildPodSecurityContext(svc.Spec.SecurityContext),
+		InitContainers:                initContainers,
 		Containers:                    []corev1.Container{container},
+		Volumes:                       volumes,
 	}
 	if len(rp.NodeSelector) > 0 {
 		podSpec.NodeSelector = rp.NodeSelector
@@ -242,6 +251,39 @@ func renderRouterDeployment(
 			},
 		},
 	}
+}
+
+func buildRouterVolumesAndAux(
+	svc *v1.InferenceDeployment,
+	roleName string,
+) ([]corev1.Volume, []corev1.VolumeMount, []corev1.Container) {
+	var volumes []corev1.Volume
+	var volumeMounts []corev1.VolumeMount
+	for _, ev := range svc.Spec.Volumes {
+		if len(ev.Roles) == 0 || !slices.Contains(ev.Roles, roleName) {
+			continue
+		}
+		vol, vm := buildExtraVolume(ev)
+		volumes = append(volumes, vol)
+		volumeMounts = append(volumeMounts, vm)
+	}
+	sharedMounts := sharedAuxiliaryVolumeMounts(volumeMounts)
+	var initContainers []corev1.Container
+	for i := range svc.Spec.InitContainers {
+		ic := &svc.Spec.InitContainers[i]
+		if len(ic.Roles) == 0 || !auxMatchesRole(ic.Roles, ic.LeaderOnly, roleName, "") {
+			continue
+		}
+		initContainers = append(initContainers, renderInitContainer(ic, sharedMounts, svc.Spec.SecurityContext))
+	}
+	for i := range svc.Spec.Sidecars {
+		sc := &svc.Spec.Sidecars[i]
+		if len(sc.Roles) == 0 || !auxMatchesRole(sc.Roles, sc.LeaderOnly, roleName, "") {
+			continue
+		}
+		initContainers = append(initContainers, renderNativeSidecar(sc, sharedMounts, svc.Spec.SecurityContext))
+	}
+	return volumes, volumeMounts, initContainers
 }
 
 func renderRoleDeployment(

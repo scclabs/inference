@@ -81,6 +81,7 @@ type RolePlan struct {
 	FlavorEnvOverrides        map[string]string
 	NodeSelector              map[string]string
 	Tolerations               []corev1.Toleration
+	RuntimeClassName          string
 	Ports                     []v1.ContainerPortSpec
 	Env                       []corev1.EnvVar
 	EnvFrom                   []corev1.EnvFromSource
@@ -353,7 +354,7 @@ func buildSingleRolePlan(
 	}
 	minRep, desired, maxRep := resolveRoleReplicaBounds(role, as, stopped)
 
-	var flavorClaimTpl, flavorShmRatio, flavorRDMAMode string
+	var flavorClaimTpl, flavorShmRatio, flavorRDMAMode, flavorRuntimeClass string
 	var flavorEnvOverrides map[string]string
 	podLabels := mergeStringMaps(svc.Spec.PodLabels, role.PodLabels)
 	podAnnotations := mergeStringMaps(svc.Spec.PodAnnotations, role.PodAnnotations)
@@ -361,10 +362,16 @@ func buildSingleRolePlan(
 		flavorClaimTpl = roleFlavor.ResourceClaimTemplateName
 		flavorShmRatio = roleFlavor.ShmRatio
 		flavorRDMAMode = roleFlavor.RDMAMode
+		flavorRuntimeClass = roleFlavor.RuntimeClassName
 		// Cluster flavor annotations (e.g. Multus CNI) take precedence over user annotations.
 		podAnnotations = mergeStringMaps(podAnnotations, roleFlavor.PodAnnotations)
 		flavorEnvOverrides = maps.Clone(roleFlavor.EnvOverrides)
 	}
+	specRuntimeClass := ""
+	if svc.Spec.Scheduling.RuntimeClassName != nil {
+		specRuntimeClass = strings.TrimSpace(*svc.Spec.Scheduling.RuntimeClassName)
+	}
+	runtimeClassName := firstNonEmptyTrimmed(specRuntimeClass, flavorRuntimeClass)
 
 	rdmaExplicit := role.RDMA
 	if rdmaExplicit == nil {
@@ -421,6 +428,7 @@ func buildSingleRolePlan(
 		FlavorEnvOverrides: flavorEnvOverrides,
 		NodeSelector:       mergeRoleNodeSelector(svc.Spec.Scheduling.NodeSelector, role.NodeSelector, roleFlavor),
 		Tolerations:        mergeRoleTolerations(svc.Spec.Scheduling.Tolerations, role.Tolerations, roleFlavor),
+		RuntimeClassName:   runtimeClassName,
 		Ports:              ports,
 		Env:                slices.Clone(role.Env),
 		EnvFrom:            slices.Clone(role.EnvFrom),

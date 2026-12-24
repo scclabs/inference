@@ -26,6 +26,7 @@ spec:
     - key: nvidia.com/gpu
       operator: Exists
       effect: NoSchedule
+  runtimeClassName: nvidia                # 可选：为引用此规格的引擎 Pod 指定 RuntimeClass（不影响 CPU Router）
   podAnnotations:                         # 可选：如 Multus 网络注解
     k8s.v1.cni.cncf.io/networks: rdma-net
   envOverrides:                           # 可选：硬件相关环境变量覆盖

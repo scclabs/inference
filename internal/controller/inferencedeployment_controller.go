@@ -56,6 +56,7 @@ import (
 const (
 	condLifecycleAutoStopped     = "LifecycleAutoStopped"
 	condGangSchedulingReady      = "GangSchedulingReady"
+	condLeaderWorkerSetReady     = "LeaderWorkerSetReady"
 	condAutoscalingReady         = "AutoscalingReady"
 	condWorkloadDiagnosis        = "WorkloadDiagnosis"
 	condHardwareHealth           = "HardwareHealth"

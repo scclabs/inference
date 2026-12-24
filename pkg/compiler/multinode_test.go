@@ -134,9 +134,13 @@ func TestMultiNodeExtraArgsAppendToServe(t *testing.T) {
 	}
 }
 
-// Only vLLM implements the Ray multi-node protocol. Other engines keep their
-// single-node arguments and are not wrapped in a shell.
+// Only vLLM implements the Ray multi-node shell wrapper. Other engines keep their
+// declarative DefaultCommand (not wrapped in /bin/sh -c) and engine arguments.
 func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
+	wantCmds := map[v1.EngineType][]string{
+		v1.EngineSGLang: {"python3", "-m", "sglang.launch_server"},
+		v1.EngineTriton: {"tritonserver"},
+	}
 	for _, engine := range []v1.EngineType{v1.EngineSGLang, v1.EngineTriton} {
 		t.Run(string(engine), func(t *testing.T) {
 			svc := multiNodeService()
@@ -145,11 +149,11 @@ func TestMultiNodeOtherEnginesKeepSingleNodeArgs(t *testing.T) {
 			lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 			for _, template := range []string{"leaderTemplate", "workerTemplate"} {
 				c := lwsContainers(t, lws, template)[0]
-				if cmd, ok := c["command"]; ok {
-					t.Errorf("%s command = %v, want none for %s", template, cmd, engine)
+				if got := containerCommand(t, c); !slices.Equal(got, wantCmds[engine]) {
+					t.Errorf("%s command = %v, want %v for %s", template, got, wantCmds[engine], engine)
 				}
 				if args := containerArgs(t, c); len(args) == 0 {
-					t.Errorf("%s has no args, want single-node engine args", template)
+					t.Errorf("%s has no args, want engine args", template)
 				}
 			}
 		})
