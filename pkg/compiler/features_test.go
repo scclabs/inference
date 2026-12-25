@@ -41,7 +41,7 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		PreStopSleepSeconds:           &preStop,
 	}
 
-	pdbs := RenderPodDisruptionBudgets(svc)
+	pdbs := renderPodDisruptionBudgetsFromPlans(svc, BuildRolePlans(svc))
 	if len(pdbs) != 1 {
 		t.Fatalf("pdbs len = %d, want 1", len(pdbs))
 	}
@@ -60,16 +60,15 @@ func TestF1PDBAndGracefulShutdown(t *testing.T) {
 		t.Errorf("preStop = %+v, want native Sleep(20)", lc)
 	}
 
-	svc.Spec.Autoscaling = nil
 	svc.Spec.Roles = []v1.RoleSpec{
 		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
 		{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 2},
 	}
-	if got := RenderPodDisruptionBudgets(svc); len(got) != 2 {
+	if got := renderPodDisruptionBudgetsFromPlans(svc, BuildRolePlans(svc)); len(got) != 2 {
 		t.Errorf("disaggregated pdbs = %d, want 2", len(got))
 	}
 
-	if err := ValidatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: "1", MaxUnavailable: "1"}); err == nil {
+	if err := validatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: "1", MaxUnavailable: "1"}); err == nil {
 		t.Errorf("expected error when both minAvailable and maxUnavailable are set")
 	}
 }
@@ -88,7 +87,7 @@ func TestF2CustomProbesAndValidation(t *testing.T) {
 	if c.LivenessProbe != nil {
 		t.Errorf("expected livenessProbe to be disabled, got %+v", c.LivenessProbe)
 	}
-	if err := ValidateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: "no-slash"}}); err == nil {
+	if err := validateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: "no-slash"}}); err == nil {
 		t.Errorf("expected error for probe path missing leading slash")
 	}
 }
@@ -123,7 +122,7 @@ func TestF3AdvancedScheduling(t *testing.T) {
 func TestF5AutoscalingPrometheusAndCronTransition(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Engine.Type = v1.EngineSGLang
-	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+	svc.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 		MaxReplicas:                    6,
 		ScaleUpQueueDepthThreshold:     10,
 		ScaleUpKVCacheThresholdPercent: 80,
@@ -241,7 +240,7 @@ func TestF9NetworkPolicy(t *testing.T) {
 func TestF10ScaleToZeroHTTPScaledObject(t *testing.T) {
 	svc := baseService()
 	zero := int32(0)
-	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+	svc.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 		MinReplicas:                 &zero,
 		MaxReplicas:                 4,
 		IdleTimeoutSeconds:          300,
@@ -273,7 +272,6 @@ func TestF11SGLangMultiNodeAndDisaggregatedAutoscaling(t *testing.T) {
 	}
 
 	disagg := baseService()
-	disagg.Spec.Autoscaling = nil
 	disagg.Spec.Roles = []v1.RoleSpec{
 		{
 			Name:     "prefill",

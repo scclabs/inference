@@ -72,8 +72,6 @@ const (
 	// LabelAllowSecretMount opts a Secret into being mounted by InferenceDeployment
 	// credentialsSecretRef or volumes[].secret.secretName when strict secret mount labels are enforced.
 	LabelAllowSecretMount = "inference.scclabs.dev/allow-mount"
-	// LabelShard tags resources with their deterministic shard index for shard-scoped informer filtering.
-	LabelShard = "inference.scclabs.dev/shard"
 
 	// AnnotationSpecHash records a deterministic content hash on managed resources so controllers
 	// can skip redundant APIServer applies and reflection in steady state.

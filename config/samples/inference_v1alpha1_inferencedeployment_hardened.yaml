@@ -26,6 +26,11 @@ spec:
         nvidia.com/gpu: "1"
         cpu: "8"
         memory: 32Gi
+      autoscaling:
+        minReplicas: 0
+        maxReplicas: 6
+        scaleUpQueueDepthThreshold: 8
+        idleTimeoutSeconds: 300
   rollout:
     maxSurge: 1
     maxUnavailable: 0
@@ -40,8 +45,3 @@ spec:
     allowedIngressNamespaces:
       - gateway-system
     monitoringNamespace: monitoring
-  autoscaling:
-    minReplicas: 0
-    maxReplicas: 6
-    scaleUpQueueDepthThreshold: 8
-    idleTimeoutSeconds: 300

@@ -554,7 +554,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		if origPhase != v1.DeploymentPhasePreempting {
 			recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "SpotPreemptionDetected", "Preemption", svc.Status.Message)
 		}
-	case desiredPods == 0 && w.readyReplicas == 0 && (w.hasAutoscaledRole || svc.Spec.Autoscaling != nil):
+	case desiredPods == 0 && w.readyReplicas == 0 && (w.hasAutoscaledRole || hasAnyRoleAutoscaling(svc)):
 		svc.Status.Phase = v1.DeploymentPhaseScaledToZero
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
 		svc.Status.ReadySince = nil
@@ -741,6 +741,15 @@ func equalCondition(a, b metav1.Condition) bool {
 		a.Reason == b.Reason &&
 		a.Message == b.Message &&
 		a.LastTransitionTime.Equal(&b.LastTransitionTime)
+}
+
+func hasAnyRoleAutoscaling(svc *v1.InferenceDeployment) bool {
+	for i := range svc.Spec.Roles {
+		if svc.Spec.Roles[i].Autoscaling != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func patchDeploymentStatus(

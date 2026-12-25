@@ -467,8 +467,8 @@ func TestEcosystemSPIContracts(t *testing.T) {
 				WorkloadMode: v1.RoleWorkloadMultiNode,
 				Replicas:     1,
 				Parallelism:  &v1.ParallelismSpec{TP: 8, PP: 2},
+				Ports:        []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
 			}},
-			Ports:     []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
 			Discovery: &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
 			Availability: &v1.InferAvailabilitySpec{
 				HardwareFaultHealing: &v1.InferHardwareFaultHealingSpec{

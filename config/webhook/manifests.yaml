@@ -24,26 +24,6 @@ webhooks:
     resources:
     - inferencedeployments
   sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
-      path: /mutate-inference-scclabs-dev-v1alpha1-inferenceroute
-  failurePolicy: Ignore
-  name: minferenceroute.kb.io
-  rules:
-  - apiGroups:
-    - inference.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - inferenceroutes
-  sideEffects: None
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration

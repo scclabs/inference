@@ -83,7 +83,7 @@ func TestE2E_Matrix_M01_MultiNodeVLLMRayAndVLLMMP(t *testing.T) {
 		t.Fatalf("create vllm-mp deployment: %v", err)
 	}
 
-	lwsName := compiler.RoleLeaderWorkerSetName(vllmMP.Name, "serving", true)
+	lwsName := vllmMP.Name + "-lws"
 	var lwsObj *unstructured.Unstructured
 	eventually(t, defaultE2ETimeout, "vllm-mp LWS created", func() error {
 		var err error
@@ -200,7 +200,7 @@ func TestE2E_Matrix_M02_MultiNodeSGLangTritonAndNonRootCPU(t *testing.T) {
 	if err := sharedSuite.cl.Create(ctx, sglang); err != nil {
 		t.Fatalf("create sglang MultiNode: %v", err)
 	}
-	sglangLWSName := compiler.RoleLeaderWorkerSetName(sglang.Name, "serving", true)
+	sglangLWSName := sglang.Name + "-lws"
 	var sglangLWS *unstructured.Unstructured
 	eventually(t, defaultE2ETimeout, "sglang LWS created", func() error {
 		var err error
@@ -347,16 +347,20 @@ func TestE2E_Matrix_M03_HeterogeneousDisaggPDWithRouterVolumesAndAuxSecurity(t *
 			}},
 			Sidecars: []v1.SidecarSpec{
 				{
-					Name:   "decode-agent",
-					Image:  "ghcr.io/trusted/agent:v1",
-					Roles:  []string{"decode"},
-					Script: "sleep 3600",
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:   "decode-agent",
+						Image:  "ghcr.io/trusted/agent:v1",
+						Roles:  []string{"decode"},
+						Script: "sleep 3600",
+					},
 				},
 				{
-					Name:       "leader-agent",
-					Image:      "ghcr.io/trusted/agent:v1",
-					LeaderOnly: true,
-					Script:     "sleep 3600",
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:       "leader-agent",
+						Image:      "ghcr.io/trusted/agent:v1",
+						LeaderOnly: true,
+						Script:     "sleep 3600",
+					},
 				},
 			},
 			Roles: []v1.RoleSpec{
@@ -388,17 +392,17 @@ func TestE2E_Matrix_M03_HeterogeneousDisaggPDWithRouterVolumesAndAuxSecurity(t *
 
 	var prefillDep, routerDep appsv1.Deployment
 	eventually(t, defaultE2ETimeout, "prefill & router Deployments created", func() error {
-		prefillKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(pd.Name, "prefill", false)}
+		prefillKey := types.NamespacedName{Namespace: ns, Name: pd.Name + "-prefill"}
 		if err := sharedSuite.cl.Get(ctx, prefillKey, &prefillDep); err != nil {
 			return err
 		}
-		routerKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(pd.Name, "router", false)}
+		routerKey := types.NamespacedName{Namespace: ns, Name: pd.Name + "-router"}
 		return sharedSuite.cl.Get(ctx, routerKey, &routerDep)
 	})
 	var decodeLWS *unstructured.Unstructured
 	eventually(t, defaultE2ETimeout, "decode LWS created", func() error {
 		var err error
-		decodeName := compiler.RoleLeaderWorkerSetName(pd.Name, "decode", false)
+		decodeName := pd.Name + "-decode-lws"
 		decodeLWS, err = getUnstructured(ctx, sharedSuite.cl, compiler.LeaderWorkerSetGVK, ns, decodeName)
 		return err
 	})

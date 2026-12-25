@@ -101,15 +101,7 @@ func EffectiveGangMinMemberFromPlans(svc *v1.InferenceDeployment, plans []RolePl
 	return max(total, 1)
 }
 
-// EffectiveGangMinMember calculates the minimum co-scheduled Pod count for a PodGroup.
-func EffectiveGangMinMember(svc *v1.InferenceDeployment) int32 {
-	return EffectiveGangMinMemberFromPlans(svc, BuildRolePlans(svc))
-}
-
-// EffectiveGangMinResourcesFromPlans computes the aggregate resource request for the
-// PodGroup directly from the same RolePlans used by CalculateResourceBill, ensuring
-// 100% parity between quota preflight and scheduler reservation (including MultiNode RDMA).
-func EffectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) corev1.ResourceList {
+func effectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) corev1.ResourceList {
 	if gs := svc.Spec.Scheduling.GangScheduling; gs != nil && len(gs.MinResources) > 0 {
 		out := make(corev1.ResourceList, len(gs.MinResources))
 		for k, q := range gs.MinResources {
@@ -157,7 +149,7 @@ func accumulateRoleResources(
 	members int64,
 	totalMilliCPU, totalMemBytes *int64,
 ) {
-	rb := buildRoleResourceBillForService(svc, rp)
+	rb := roleEffectivePodResources(svc, rp)
 	*totalMilliCPU += rb.CPUPerPod.MilliValue() * members
 	*totalMemBytes += rb.MemoryPerPod.Value() * members
 	if rb.AcceleratorsPerPod > 0 && rb.AcceleratorName != "" {
@@ -172,13 +164,7 @@ func accumulateRoleResources(
 	}
 }
 
-// EffectiveGangMinResources returns the aggregate resource request for the PodGroup.
-func EffectiveGangMinResources(svc *v1.InferenceDeployment) corev1.ResourceList {
-	return EffectiveGangMinResourcesFromPlans(svc, BuildRolePlans(svc))
-}
-
-// ValidateGangScheduling validates spec.scheduling.gangScheduling fields.
-func ValidateGangScheduling(gs *v1.InferGangSchedulingSpec) error {
+func validateGangScheduling(gs *v1.InferGangSchedulingSpec) error {
 	if gs == nil {
 		return nil
 	}
@@ -209,7 +195,7 @@ func renderPodGroupFromPlans(
 	}
 	provider := EffectiveGangProvider(svc, detectedProvider)
 	minMember := int64(EffectiveGangMinMemberFromPlans(svc, plans))
-	minRes := resourceListToMap(EffectiveGangMinResourcesFromPlans(svc, plans))
+	minRes := resourceListToMap(effectiveGangMinResourcesFromPlans(svc, plans))
 
 	switch provider {
 	case GangProviderSchedulerPlugins:
@@ -222,13 +208,13 @@ func renderPodGroupFromPlans(
 			SchedulerPluginsPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			WorkloadLabels(svc, roleServing),
+			workloadLabels(svc, roleServing),
 			specMap,
 		)
 	default:
 		queue := strings.TrimSpace(svc.Spec.Scheduling.GangScheduling.Queue)
 		if queue == "" {
-			queue = EffectiveQueueName(svc)
+			queue = effectiveQueueName(svc)
 		}
 		if queue == "" {
 			queue = "default"
@@ -246,7 +232,7 @@ func renderPodGroupFromPlans(
 			VolcanoPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			WorkloadLabels(svc, roleServing),
+			workloadLabels(svc, roleServing),
 			specMap,
 		)
 	}

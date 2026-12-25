@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -213,73 +211,65 @@ func TestInferenceRouteResolvesCustomServingPortAndZeroFallbackWeight(t *testing
 	}
 }
 
-func TestPodIndexConcurrentO1AndShardOrdinal(t *testing.T) {
-	if got := ResolveShardID(-1, "inference-3"); got != 3 {
-		t.Fatalf("ResolveShardID(-1, inference-3) = %d, want 3", got)
-	}
-	if got := ResolveShardID(2, "inference-0"); got != 2 {
-		t.Fatalf("ResolveShardID(2, inference-0) = %d, want 2", got)
-	}
+func TestServicesForNodeAndListServicePodsUseNativeFieldIndexes(t *testing.T) {
+	ctx := context.Background()
+	s := hardeningTestScheme(t)
 
-	podIdx := NewPodHealthIndex()
-	podIdx.MarkInitialized()
-
-	var wg sync.WaitGroup
-	for g := range 8 {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			for i := range 50 {
-				nodeName := fmt.Sprintf("node-%d", i%5)
-				svcName := fmt.Sprintf("svc-%d", (worker*50+i)%20)
-				pod := &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      fmt.Sprintf("pod-%d-%d", worker, i),
-						Namespace: "ns-a",
-						Labels: map[string]string{
-							v1.LabelDeployment: svcName,
-							v1.LabelRole:       "serving",
-						},
-					},
-					Spec:   corev1.PodSpec{NodeName: nodeName},
-					Status: corev1.PodStatus{Phase: corev1.PodRunning},
-				}
-				podIdx.Upsert(pod)
-				_, _ = podIdx.Summary("ns-a", svcName)
-				_ = podIdx.ServicesOnNode(nodeName)
-			}
-		}(g)
-	}
-	wg.Wait()
-
-	if len(podIdx.ServicesOnNode("node-0")) == 0 {
-		t.Fatal("expected services indexed on node-0")
-	}
-}
-
-func BenchmarkPodHealthIndexSummary_10000Pods(b *testing.B) {
-	idx := NewPodHealthIndex()
-	idx.MarkInitialized()
-	for i := range 10000 {
-		idx.Upsert(&corev1.Pod{
+	pods := []client.Object{
+		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      fmt.Sprintf("pod-%d", i),
-				Namespace: fmt.Sprintf("ns-%d", i%50),
-				Labels: map[string]string{
-					v1.LabelDeployment: fmt.Sprintf("svc-%d", i%2500),
-					v1.LabelRole:       "serving",
-				},
+				Name: "svc-a-0", Namespace: "ns-a",
+				Labels: map[string]string{v1.LabelDeployment: "svc-a", v1.LabelRole: "serving"},
 			},
-			Spec:   corev1.PodSpec{NodeName: fmt.Sprintf("node-%d", i%100)},
+			Spec:   corev1.PodSpec{NodeName: "node-1"},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		})
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "svc-a-1", Namespace: "ns-a",
+				Labels: map[string]string{v1.LabelDeployment: "svc-a", v1.LabelRole: "serving"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-1"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "svc-a-epp-0", Namespace: "ns-a",
+				Labels: map[string]string{v1.LabelDeployment: "svc-a", v1.LabelRole: "epp"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-1"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "svc-b-0", Namespace: "ns-b",
+				Labels: map[string]string{v1.LabelDeployment: "svc-b", v1.LabelRole: "serving"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-2"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
 	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		_, nodes := idx.Summary("ns-0", "svc-0")
-		if len(nodes) == 0 {
-			b.Fatal("expected host nodes")
-		}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(pods...).
+		WithIndex(&corev1.Pod{}, podNodeIndex, indexPodNode).
+		WithIndex(&corev1.Pod{}, podServiceIndex, indexPodService).
+		Build()
+	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s}
+
+	reqs := r.servicesForNode(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}})
+	if len(reqs) != 1 || reqs[0].Namespace != "ns-a" || reqs[0].Name != "svc-a" {
+		t.Fatalf("servicesForNode(node-1) = %+v, want [ns-a/svc-a]", reqs)
+	}
+
+	gotPods, err := r.listServicePods(ctx, &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc-a", Namespace: "ns-a"},
+	})
+	if err != nil {
+		t.Fatalf("listServicePods: %v", err)
+	}
+	if len(gotPods) != 3 {
+		t.Fatalf("listServicePods(ns-a/svc-a) returned %d pods, want 3", len(gotPods))
 	}
 }

@@ -63,12 +63,12 @@ var _ = Describe("Inference controllers", func() {
 					Resources: corev1.ResourceList{
 						"nvidia.com/gpu": resource.MustParse("1"),
 					},
+					Autoscaling: &v1.AutoscalingSpec{
+						MinReplicas:                &minRep,
+						MaxReplicas:                4,
+						ScaleUpQueueDepthThreshold: 8,
+					},
 				}},
-				Autoscaling: &v1.AutoscalingSpec{
-					MinReplicas:                &minRep,
-					MaxReplicas:                4,
-					ScaleUpQueueDepthThreshold: 8,
-				},
 				Rollout: &v1.RolloutSpec{
 					MaxSurge:       1,
 					MaxUnavailable: 0,

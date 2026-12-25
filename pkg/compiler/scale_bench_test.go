@@ -121,7 +121,7 @@ func BenchmarkWorkloadLabels(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_ = WorkloadLabels(svc, roleServing)
+		_ = workloadLabels(svc, roleServing)
 	}
 }
 

@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,10 +121,14 @@ func TestReviewP0_ScaleToZeroWakeupReachesReadyAndDisaggScaledToZero(t *testing.
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-wake", Namespace: "ai", UID: "uid-s2z", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: testEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name:        "serving",
+				Kind:        v1.RoleKindServing,
+				Replicas:    1,
+				Autoscaling: &v1.AutoscalingSpec{MinReplicas: new(int32(0)), MaxReplicas: 4},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Autoscaling:     &v1.AutoscalingSpec{MinReplicas: new(int32(0)), MaxReplicas: 4},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc).WithStatusSubresource(svc).Build()
@@ -280,7 +283,7 @@ func TestReviewP1_TransientCrossNamespaceErrorPreservesLiveHTTPRoute(t *testing.
 	}
 }
 
-func TestReviewP1_PredicatesRollingOutShardValidatorAndSPI(t *testing.T) {
+func TestReviewP1_PredicatesRollingOutAndSPI(t *testing.T) {
 	// 1. deploymentChangedPredicate does NOT mark drift on status-only ReadyReplicas update.
 	fp := NewFingerprintCache()
 	pred := deploymentChangedPredicate(fp)
@@ -321,26 +324,14 @@ func TestReviewP1_PredicatesRollingOutShardValidatorAndSPI(t *testing.T) {
 		t.Fatal("expected replicas=1 surge rollout (Replicas=2, Updated=1, Ready=1) to report rollingOut=true")
 	}
 
-	// 3. Shard label validator rejects metadata.generateName (empty Name) when shard filtering enabled.
-	vDep := &InferenceDeploymentValidator{TotalShards: 4, RequireShardLabel: true}
-	if _, err := vDep.ValidateCreate(context.Background(), &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{GenerateName: "gen-", Namespace: "ai"},
-		Spec: v1.InferenceDeploymentSpec{
-			Engine: v1.InferEngineSpec{Image: testEngineImage},
-			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
-		},
-	}); err == nil || !strings.Contains(err.Error(), "generateName") {
-		t.Fatalf("expected generateName rejection under shard label filtering, got: %v", err)
-	}
-
-	// 4. ScaledToZero deployment stays healthy for InferenceRoute traffic (no permanent failover trap).
+	// 3. ScaledToZero deployment stays healthy for InferenceRoute traffic (no permanent failover trap).
 	if !isServiceHealthyForTraffic(&v1.InferenceDeployment{
 		Status: v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseScaledToZero, ReadyReplicas: 0},
 	}) {
 		t.Fatal("expected ScaledToZero backend to remain healthy for InferenceRoute")
 	}
 
-	// 5. DispatchFlavorResolver forwards ExtraFlavorLabelKey.
+	// 4. DispatchFlavorResolver forwards ExtraFlavorLabelKey.
 	extRes := &customSPIFlavorResolver{}
 	dispatch := &spi.DispatchFlavorResolver{
 		Handlers: map[schema.GroupKind]spi.FlavorResolver{

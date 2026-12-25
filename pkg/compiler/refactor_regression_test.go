@@ -30,7 +30,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 	t.Run("SEC-02 enforces hardened SecurityContext on sidecars/initContainers and rejects unsafe PodSecurityContext", func(t *testing.T) {
 		svc := baseService()
 		svc.Spec.InitContainers = []v1.InitContainerSpec{{Name: "init-1", Image: "ghcr.io/example/init:v1"}}
-		svc.Spec.Sidecars = []v1.SidecarSpec{{Name: "side", Image: "ghcr.io/example/side:v1"}}
+		svc.Spec.Sidecars = []v1.SidecarSpec{{AuxContainerSpec: v1.AuxContainerSpec{Name: "side", Image: "ghcr.io/example/side:v1"}}}
 		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 		if len(dep.Spec.Template.Spec.InitContainers) != 2 {
 			t.Fatalf("expected 2 initContainers (init + native sidecar), got %d", len(dep.Spec.Template.Spec.InitContainers))
@@ -94,8 +94,8 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 			`avg(vllm:kv_cache_usage_perc)`,
 		}
 		for _, q := range bypasses {
-			if err := ValidateCustomMetricQuery("team-a", q); err == nil {
-				t.Errorf("ValidateCustomMetricQuery(%q) = nil, want rejection", q)
+			if err := validateCustomMetricQuery("team-a", q); err == nil {
+				t.Errorf("validateCustomMetricQuery(%q) = nil, want rejection", q)
 			}
 		}
 	})
@@ -115,7 +115,6 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 
 	t.Run("SEC-07 NetworkPolicy isolates EPP role and emits dedicated EPP policy + Disaggregated MultiNode ports", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Roles = []v1.RoleSpec{
 			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1, Parallelism: &v1.ParallelismSpec{TP: 2}},
 			{
@@ -158,7 +157,7 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		if !hasRayPort {
 			t.Errorf("disaggregated MultiNode worker NetworkPolicy missing port 6379: %+v", workerNP.Spec.Ingress[0].Ports)
 		}
-		if eppNP.Name != EPPNetworkPolicyName(svc.Name) || eppNP.Spec.PodSelector.MatchLabels[v1.LabelRole] != roleEPP {
+		if eppNP.Name != eppNetworkPolicyName(svc.Name) || eppNP.Spec.PodSelector.MatchLabels[v1.LabelRole] != roleEPP {
 			t.Errorf("unexpected EPP NetworkPolicy: %+v", eppNP)
 		}
 	})
@@ -203,7 +202,7 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 			DefaultEPPMode:              v1.EPPModeDisabled,
 			EnableLWS:                   true,
 			EnableKEDA:                  true,
-			ExistingAutoscaledWorkloads: map[string]bool{LeaderWorkerSetName(mn.Name): true},
+			ExistingAutoscaledWorkloads: map[string]bool{leaderWorkerSetName(mn.Name): true},
 		})
 		if err != nil {
 			t.Fatalf("Compile LWS: %v", err)
@@ -222,7 +221,7 @@ func TestCPUOnlyZeroGPUsAndKEDAOmitReplicasAndFullPrune(t *testing.T) {
 
 	t.Run("EPPMode=Disabled and removing autoscaling populate prune/keep sets accurately", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles[0].Autoscaling = nil
 		plan, err := Compile(svc, CompileInput{
 			IncludeWorkloads: true,
 			DefaultEPPMode:   v1.EPPModeDisabled,

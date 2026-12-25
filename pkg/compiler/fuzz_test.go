@@ -41,8 +41,8 @@ func TestValidatePrometheusAddressBlocksSSRF(t *testing.T) {
 		"",
 	}
 	for _, raw := range blocked {
-		if err := ValidatePrometheusAddress(raw); err == nil {
-			t.Errorf("ValidatePrometheusAddress(%q) = nil, want SSRF error", raw)
+		if err := validatePrometheusAddress(raw); err == nil {
+			t.Errorf("validatePrometheusAddress(%q) = nil, want SSRF error", raw)
 		}
 	}
 
@@ -51,8 +51,8 @@ func TestValidatePrometheusAddressBlocksSSRF(t *testing.T) {
 		"https://vmselect.mon.svc.cluster.local:8481/select/0/prometheus",
 	}
 	for _, raw := range allowed {
-		if err := ValidatePrometheusAddress(raw); err != nil {
-			t.Errorf("ValidatePrometheusAddress(%q) = %v, want nil", raw, err)
+		if err := validatePrometheusAddress(raw); err != nil {
+			t.Errorf("validatePrometheusAddress(%q) = %v, want nil", raw, err)
 		}
 	}
 }
@@ -109,15 +109,15 @@ func FuzzValidatorsNeverPanic(f *testing.F) {
 	f.Add("https://models.example.com/a", "http://[::1]:9090", "1", "/v2/health/ready", "0.5")
 	f.Fuzz(func(_ *testing.T, uri, promURL, pdbVal, probePath, gpuUtil string) {
 		_ = validateStorageURI(uri)
-		_ = ValidatePrometheusAddress(promURL)
-		_ = ValidatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: pdbVal})
-		_ = ValidateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: probePath}})
+		_ = validatePrometheusAddress(promURL)
+		_ = validatePDBSpec(&v1.InferPDBSpec{Enabled: true, MinAvailable: pdbVal})
+		_ = validateProbesSpec(&v1.InferProbesSpec{Startup: &v1.InferProbeSpec{Path: probePath}})
 		svc := baseService()
 		svc.Spec.Engine.GPUMemoryUtilization = gpuUtil
 		svc.Spec.ModelSource.StorageURI = uri
-		svc.Spec.ShmRatio = gpuUtil
-		svc.Spec.PodLabels = map[string]string{probePath: pdbVal}
-		svc.Spec.PodAnnotations = map[string]string{probePath: uri}
+		svc.Spec.Roles[0].ShmRatio = gpuUtil
+		svc.Spec.Roles[0].PodLabels = map[string]string{probePath: pdbVal}
+		svc.Spec.Roles[0].PodAnnotations = map[string]string{probePath: uri}
 		svc.Spec.Roles[0].Script = uri
 		_ = ValidateInferenceDeployment(svc)
 	})

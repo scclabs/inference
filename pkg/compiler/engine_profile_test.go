@@ -74,13 +74,13 @@ func TestHeterogeneousAMDAndEFAWithCustomTRTLLMProfile(t *testing.T) {
 				),
 				NodeSelector: map[string]string{"amd.com/gpu.product": "MI300X"},
 				Env:          []corev1.EnvVar{{Name: "FI_PROVIDER", Value: "efa"}},
+				Autoscaling: &v1.AutoscalingSpec{
+					MaxReplicas:                    4,
+					ScaleUpKVCacheThresholdPercent: 75,
+				},
 			}},
 			Scheduling: v1.InferSchedulingSpec{
 				GangScheduling: &v1.InferGangSchedulingSpec{Enabled: true, Provider: "volcano"},
-			},
-			Autoscaling: &v1.AutoscalingSpec{
-				MaxReplicas:                    4,
-				ScaleUpKVCacheThresholdPercent: 75,
 			},
 		},
 	}
@@ -191,7 +191,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 
 	t.Run("unsupported capability fails validation explicitly when args not overridden", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles[0].Autoscaling = nil
 		svc.Spec.Engine.Type = v1.EngineTriton
 		svc.Spec.Engine.Args = nil
 		svc.Spec.RoutingAndCache.CPUOffloadGiB = 16
@@ -204,7 +204,7 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 			t.Fatalf("expected explicit args override to pass validation, got: %v", err)
 		}
 		// Triton has no built-in KV cache PromQL, so kvCache autoscaling requires customMetricQueries["kvCache"].
-		svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+		svc.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 			MaxReplicas:                    4,
 			ScaleUpKVCacheThresholdPercent: 80,
 		}
@@ -213,13 +213,8 @@ func TestVLLMMPMultiNodeProfileAndDRAClaimAndCapabilityRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("DenyTenantHostNetwork blocks spec and role rdmaMode=HostNetwork", func(t *testing.T) {
+	t.Run("DenyTenantHostNetwork blocks role rdmaMode=HostNetwork", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.RDMAMode = v1.RDMAModeHostNetwork
-		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{DenyTenantHostNetwork: true}, nil); err == nil {
-			t.Fatal("expected DenyTenantHostNetwork to block spec.rdmaMode=HostNetwork")
-		}
-		svc.Spec.RDMAMode = ""
 		svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 		if err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{DenyTenantHostNetwork: true}, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to block role.rdmaMode=HostNetwork")

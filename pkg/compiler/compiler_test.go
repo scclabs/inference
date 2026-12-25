@@ -63,6 +63,13 @@ func baseService() *v1.InferenceDeployment {
 					"memory", "64Gi",
 					"nvidia.com/gpu", "2",
 				),
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                    &minRep,
+					MaxReplicas:                    8,
+					ScaleUpQueueDepthThreshold:     12,
+					ScaleUpKVCacheThresholdPercent: 82,
+					StabilizationWindowSeconds:     180,
+				},
 			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{
 				KVCacheRoutingMode:     v1.KVCacheRoutingPreciseEvents,
@@ -70,13 +77,6 @@ func baseService() *v1.InferenceDeployment {
 				CPUOffloadGiB:          32,
 				TargetTTFTMilliseconds: 800,
 				TargetTPOTMilliseconds: 40,
-			},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:                    &minRep,
-				MaxReplicas:                    8,
-				ScaleUpQueueDepthThreshold:     12,
-				ScaleUpKVCacheThresholdPercent: 82,
-				StabilizationWindowSeconds:     180,
 			},
 		},
 	}
@@ -86,11 +86,11 @@ func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
 	svc := baseService()
 	svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu.h800.2x"}
 	minRep := int32(2)
-	svc.Spec.Autoscaling.MinReplicas = &minRep
+	svc.Spec.Roles[0].Autoscaling.MinReplicas = &minRep
 	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0}
 
-	if got := EffectiveTopology(svc); got != v1.TopologySingleNode {
-		t.Fatalf("EffectiveTopology = %q, want SingleNode", got)
+	if got := EffectiveTopologyFromPlans(svc, BuildRolePlans(svc)); got != v1.TopologySingleNode {
+		t.Fatalf("EffectiveTopologyFromPlans = %q, want SingleNode", got)
 	}
 	deps := testCompileDeployments(t, svc, ModelMountSpec{
 		PVCName:   "model-cache-pvc",
@@ -123,15 +123,14 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 	svc := baseService()
 	svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 4, PP: 2}
 	svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("4")
-	if got := EffectiveTopology(svc); got != v1.TopologyMultiNode {
-		t.Fatalf("EffectiveTopology = %q, want MultiNode", got)
+	if got := EffectiveTopologyFromPlans(svc, BuildRolePlans(svc)); got != v1.TopologyMultiNode {
+		t.Fatalf("EffectiveTopologyFromPlans = %q, want MultiNode", got)
 	}
 	lws := testCompileLWS(t, svc, ModelMountSpec{})
 	if lws.GetKind() != "LeaderWorkerSet" {
 		t.Fatalf("kind = %q", lws.GetKind())
 	}
 
-	svc.Spec.Autoscaling = nil
 	svc.Spec.KVTransferBackend = "nixl-rdma"
 	svc.Spec.Roles = []v1.RoleSpec{
 		{
@@ -181,7 +180,7 @@ func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
 func TestAutoscalingOvernightCronAndGateway(t *testing.T) {
 	svc := baseService()
 	peakMin := int32(4)
-	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{{
+	svc.Spec.Roles[0].Autoscaling.CronSchedules = []v1.InferCronSchedule{{
 		Name: "peak-window", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &peakMin, DaysOfWeek: []int32{1, 3, 5},
 	}}
 	plan, err := Compile(svc, CompileInput{

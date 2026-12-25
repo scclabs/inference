@@ -47,7 +47,7 @@ var _ = Describe("Pod watch filtering", func() {
 	}
 
 	Describe("predicate", func() {
-		p := workloadPodPredicate(nil)
+		p := workloadPodPredicate()
 
 		It("admits workload-role Pods on create and delete", func() {
 			for _, role := range []string{"serving", "prefill", "decode", "pd-router"} {

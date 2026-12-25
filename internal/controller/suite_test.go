@@ -104,7 +104,6 @@ var _ = BeforeSuite(func() {
 		DefaultGatewayName:             "test-gateway",
 		DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
 		Fingerprints:                   NewFingerprintCache(),
-		PodIndex:                       NewPodHealthIndex(),
 	}).SetupWithManager(mgr)).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
@@ -115,7 +114,6 @@ var _ = BeforeSuite(func() {
 		Complete()).To(Succeed())
 
 	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
-		WithDefaulter(&InferenceRouteDefaulter{}).
 		WithValidator(&InferenceRouteValidator{}).
 		Complete()).To(Succeed())
 

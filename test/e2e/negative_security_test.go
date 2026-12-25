@@ -117,21 +117,21 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			},
 		},
 		{
-			name: "CEL: reserved spec.podLabels prefix rejected",
+			name: "CEL: reserved role.podLabels inference prefix rejected",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.PodLabels = map[string]string{v1.LabelServing: v1.LabelServingValue}
+				s.Spec.Roles[0].PodLabels = map[string]string{v1.LabelServing: v1.LabelServingValue}
 			},
 		},
 		{
-			name: "CEL: reserved role.podLabels prefix rejected",
+			name: "CEL: reserved role.podLabels kueue prefix rejected",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Roles[0].PodLabels = map[string]string{v1.LabelQueueName: "hijack"}
 			},
 		},
 		{
-			name: "CEL: reserved spec.podAnnotations prefix rejected",
+			name: "CEL: reserved role.podAnnotations prefix rejected",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.PodAnnotations = map[string]string{v1.AnnotationSpecHash: "spoof"}
+				s.Spec.Roles[0].PodAnnotations = map[string]string{v1.AnnotationSpecHash: "spoof"}
 			},
 		},
 		{
@@ -151,7 +151,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		{
 			name: "CEL: ports[].exposeTarget requires expose=true",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Ports = []v1.ContainerPortSpec{{
+				s.Spec.Roles[0].Ports = []v1.ContainerPortSpec{{
 					Name:          "metrics",
 					ContainerPort: 9091,
 					ExposeTarget:  v1.PortExposeTargetAll,
@@ -172,10 +172,10 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		{
 			name: "SEC-01: direct tenant HostNetwork blocked",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Resources = corev1.ResourceList{
+				s.Spec.Roles[0].Resources = corev1.ResourceList{
 					corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
 				}
-				s.Spec.RDMAMode = v1.RDMAModeHostNetwork
+				s.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 			},
 		},
 		{
@@ -201,10 +201,12 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			name: "SEC-02: sidecar requesting accelerator device rejected",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name:  "gpu-sidecar",
-					Image: "ghcr.io/trusted/sidecar:v1",
-					Resources: corev1.ResourceList{
-						corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:  "gpu-sidecar",
+						Image: "ghcr.io/trusted/sidecar:v1",
+						Resources: corev1.ResourceList{
+							corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+						},
 					},
 				}}
 			},
@@ -225,8 +227,10 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			name: "SEC-02: untrusted sidecar image prefix rejected",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name:  "untrusted-sidecar",
-					Image: "docker.io/evil/sidecar:v1",
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:  "untrusted-sidecar",
+						Image: "docker.io/evil/sidecar:v1",
+					},
 				}}
 			},
 		},
@@ -264,7 +268,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		{
 			name: "SEC-05: custom prometheusAddress denied by default fail-closed policy",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Autoscaling = &v1.AutoscalingSpec{
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 					MaxReplicas:       4,
 					PrometheusAddress: "http://prom.monitoring.svc:9090",
 				}
@@ -273,7 +277,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		{
 			name: "SEC-05: customMetricQueries denied by default fail-closed policy",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Autoscaling = &v1.AutoscalingSpec{
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 					MaxReplicas:         4,
 					CustomMetricQueries: map[string]string{"queueDepth": fmt.Sprintf(`avg(q{namespace=%q})`, ns)},
 				}
@@ -321,16 +325,6 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 				}}
 			},
 		},
-		{
-			name: "CEL/Validator: Multi-role top-level spec.autoscaling rejected",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Roles = []v1.RoleSpec{
-					{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
-					{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
-				}
-				s.Spec.Autoscaling = &v1.AutoscalingSpec{MaxReplicas: 4}
-			},
-		},
 	}
 
 	for i, tc := range rejectCases {
@@ -355,7 +349,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		RunAsNonRoot: new(true),
 		RunAsUser:    new(int64(1000)),
 	}
-	okSvc.Spec.PodLabels = map[string]string{"team": "ml-platform"}
+	okSvc.Spec.Roles[0].PodLabels = map[string]string{"team": "ml-platform"}
 	okSvc.Spec.ModelSource = v1.ModelSource{
 		StorageURI:           "s3://bucket/model",
 		CredentialsSecretRef: labeledSecret.Name,
@@ -368,8 +362,10 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		},
 	}}
 	okSvc.Spec.Sidecars = []v1.SidecarSpec{{
-		Name:  "lora-syncer",
-		Image: "ghcr.io/trusted/sidecar:v1",
+		AuxContainerSpec: v1.AuxContainerSpec{
+			Name:  "lora-syncer",
+			Image: "ghcr.io/trusted/sidecar:v1",
+		},
 		ReadyCheck: &v1.ReadyCheckSpec{
 			TCPSocket: &v1.TCPSocketProbeSpec{Port: 9099},
 		},

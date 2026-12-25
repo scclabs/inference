@@ -39,7 +39,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 			Replicas:  2, // Kind omitted -> defaults to Serving
 			Resources: testResourceList("cpu", "8", "memory", "32Gi", "nvidia.com/gpu", "1"),
 		}}
-		svc.Spec.Autoscaling = nil
 
 		if err := ValidateInferenceDeployment(svc); err != nil {
 			t.Fatalf("ValidateInferenceDeployment: %v", err)
@@ -65,7 +64,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 	t.Run("Auto, MultiNode, SingleNode workloadMode and GroupSize override", func(t *testing.T) {
 		// Auto with PP>1 and no GPUs -> MultiNode LWS with size=PP.
 		autoNoGPU := baseService()
-		autoNoGPU.Spec.Autoscaling = nil
 		autoNoGPU.Spec.Roles = []v1.RoleSpec{{
 			Name:        "serving",
 			Parallelism: &v1.ParallelismSpec{TP: 1, PP: 3},
@@ -78,7 +76,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 
 		// Explicit MultiNode with GroupSize=4 (e.g. external webhook injects GPUs).
 		explicitMN := baseService()
-		explicitMN.Spec.Autoscaling = nil
 		explicitMN.Spec.Roles = []v1.RoleSpec{{
 			Name:         "serving",
 			WorkloadMode: v1.RoleWorkloadMultiNode,
@@ -98,7 +95,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 
 		// Explicit SingleNode forces Deployment even when TP*PP > GPUs.
 		forcedSN := baseService()
-		forcedSN.Spec.Autoscaling = nil
 		forcedSN.Spec.Roles = []v1.RoleSpec{{
 			Name:         "serving",
 			WorkloadMode: v1.RoleWorkloadSingleNode,
@@ -106,14 +102,13 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 			Resources:    testResourceList("nvidia.com/gpu", "2"),
 		}}
 		snPlans := BuildRolePlans(forcedSN)
-		if snPlans[0].WorkloadKind != WorkloadKindDeployment || EffectiveTopology(forcedSN) != v1.TopologySingleNode {
+		if snPlans[0].WorkloadKind != WorkloadKindDeployment || EffectiveTopologyFromPlans(forcedSN, snPlans) != v1.TopologySingleNode {
 			t.Fatalf("forced SingleNode plan = %+v, want Deployment", snPlans[0])
 		}
 	})
 
 	t.Run("Disaggregated Prefill+Decode+Worker+Router arbitrary names and env discovery", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Engine.Image = "" // Every role supplies its own image.
 		svc.Spec.KVTransferBackend = "mooncake-rdma"
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{HeadlessService: true}
@@ -224,7 +219,7 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 			}
 		}
 		for _, wantSvc := range []string{
-			svc.Name, WorkersHeadlessServiceName(svc.Name), svc.Name + "-vision-enc", svc.Name + "-prefill", svc.Name + "-decode", EPPName(svc.Name),
+			svc.Name, workersHeadlessServiceName(svc.Name), svc.Name + "-vision-enc", svc.Name + "-prefill", svc.Name + "-decode", EPPName(svc.Name),
 		} {
 			if _, ok := plan.KeepServices[wantSvc]; !ok {
 				t.Errorf("KeepServices missing %q: %+v", wantSvc, plan.KeepServices)
@@ -234,7 +229,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 
 	t.Run("standalone Worker role is not primary single serving", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Roles = []v1.RoleSpec{{Name: "draft", Kind: v1.RoleKindWorker, Replicas: 1}}
 		plans := BuildRolePlans(svc)
 		if plans[0].IsPrimarySingle || plans[0].ServesTraffic || plans[0].WorkloadName != svc.Name+"-draft" {
@@ -249,7 +243,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 		}{
 			{"empty roles", func(s *v1.InferenceDeployment) { s.Spec.Roles = nil }},
 			{"exceeds 8 roles", func(s *v1.InferenceDeployment) {
-				s.Spec.Autoscaling = nil
 				s.Spec.Roles = make([]v1.RoleSpec, 9)
 				for i := range 9 {
 					s.Spec.Roles[i] = v1.RoleSpec{Name: "r" + string(rune('a'+i))}
@@ -257,7 +250,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 			}},
 			{"reserved role name epp", func(s *v1.InferenceDeployment) { s.Spec.Roles[0].Name = roleEPP }},
 			{"duplicate role names", func(s *v1.InferenceDeployment) {
-				s.Spec.Autoscaling = nil
 				s.Spec.Roles = []v1.RoleSpec{{Name: "dup"}, {Name: "dup"}}
 			}},
 			{"missing image on role when engine.image empty", func(s *v1.InferenceDeployment) {
@@ -266,12 +258,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 			}},
 			{"router with MultiNode", func(s *v1.InferenceDeployment) {
 				s.Spec.Roles[0] = v1.RoleSpec{Name: "router", Kind: v1.RoleKindRouter, WorkloadMode: v1.RoleWorkloadMultiNode}
-			}},
-			{"top-level autoscaling on multi-role", func(s *v1.InferenceDeployment) {
-				s.Spec.Roles = []v1.RoleSpec{
-					{Name: "prefill", Kind: v1.RoleKindPrefill},
-					{Name: "decode", Kind: v1.RoleKindDecode},
-				}
 			}},
 			{"groupSize < 2", func(s *v1.InferenceDeployment) {
 				s.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{GroupSize: new(int32(1))}
@@ -294,7 +280,6 @@ func TestUnifiedRolesSingleMultiDisaggregatedAndCustomWorker(t *testing.T) {
 func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 	t.Run("OmitDefaultResources omits CPU/Memory defaults and uses DefaultShmSize fallback", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Resources = nil
 		svc.Spec.Roles[0].Resources = nil
 		svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 1}
 
@@ -322,7 +307,6 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 
 	t.Run("DefaultWorkerCPU and DefaultWorkerMemory override built-in defaults", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Resources = nil
 		svc.Spec.Roles[0].Resources = nil
 
 		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{
@@ -339,7 +323,7 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 		}
 	})
 
-	t.Run("spec.resources + role.resources + ClusterInferenceFlavor merge without mutating input", func(t *testing.T) {
+	t.Run("role.resources + ClusterInferenceFlavor merge without mutating input", func(t *testing.T) {
 		cif := &v1.ClusterInferenceFlavor{
 			ObjectMeta: metav1.ObjectMeta{Name: "h100-4x-multus"},
 			Spec: v1.ClusterInferenceFlavorSpec{
@@ -368,8 +352,7 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 
 		svc := baseService()
 		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: cif.Name}
-		svc.Spec.Resources = testResourceList("cpu", "4", "ephemeral-storage", "100Gi")
-		svc.Spec.Roles[0].Resources = testResourceList("cpu", "8", "memory", "32Gi")
+		svc.Spec.Roles[0].Resources = testResourceList("cpu", "8", "memory", "32Gi", "ephemeral-storage", "100Gi")
 		svc.Spec.Scheduling.NodeSelector = map[string]string{"zone": "spec-zone"}
 		svc.Spec.Roles[0].NodeSelector = map[string]string{"rack": "r1"}
 
@@ -377,10 +360,6 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 		origCopy := svc.DeepCopy()
 
 		flavors := map[string]FlavorSpec{cif.Name: flavor}
-		bill, err := CalculateResourceBill(svc, flavors)
-		if err != nil {
-			t.Fatalf("CalculateResourceBill: %v", err)
-		}
 		plan, err := Compile(svc, CompileInput{
 			Flavors:          flavors,
 			IncludeWorkloads: true,
@@ -408,9 +387,6 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 		// Requests == Limits (Guaranteed QoS).
 		if !reflect.DeepEqual(c.Resources.Requests, c.Resources.Limits) {
 			t.Errorf("expected symmetric Requests == Limits, got req=%v lim=%v", c.Resources.Requests, c.Resources.Limits)
-		}
-		if bill.DesiredAccelerators["nvidia.com/gpu"] != 4 || bill.DesiredNetworkDevices["rdma/hca"] != 2 {
-			t.Errorf("unexpected bill: %+v", bill)
 		}
 
 		// Flavor EnvOverrides applied (skipping reserved INFERENCE_NAME / VLLM_CACHE_SALT).
@@ -455,17 +431,17 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 	t.Run("explicit RDMA bool toggle forces or disables fabric attachment", func(t *testing.T) {
 		// Force RDMA=true on 1-GPU single-node role -> attaches rdma/hca=1.
 		forceOn := baseService()
-		forceOn.Spec.RDMA = new(true)
+		forceOn.Spec.Roles[0].RDMA = new(true)
 		depOn := testCompileDeployments(t, forceOn, ModelMountSpec{}, RenderOptions{})[0]
 		if qty := depOn.Spec.Template.Spec.Containers[0].Resources.Requests["rdma/hca"]; qty.Value() != 1 {
-			t.Errorf("expected rdma/hca=1 when spec.rdma=true, got %v", qty)
+			t.Errorf("expected rdma/hca=1 when role.rdma=true, got %v", qty)
 		}
 
 		// Force RDMA=false on 8-GPU multi-node role -> suppresses auto-RDMA.
 		forceOff := multiNodeService()
 		forceOff.Spec.Roles[0].RDMA = new(false)
 		plans := BuildRolePlans(forceOff)
-		if netDev := ResolveRoleFabric(plans[0], ""); netDev.Enabled {
+		if netDev := resolveRoleFabric(plans[0], ""); netDev.Enabled {
 			t.Errorf("expected role.rdma=false to suppress auto-RDMA, got %+v", netDev)
 		}
 	})
@@ -474,20 +450,14 @@ func TestResourceListOmitDefaultsFlavorMergeAndImmutability(t *testing.T) {
 func TestPodLabelsAnnotationsPassthroughAndReservedPrefixes(t *testing.T) {
 	svc := baseService()
 	svc.Annotations = map[string]string{"kueue.x-k8s.io/workload-priority": "p0"}
-	svc.Spec.PodLabels = map[string]string{
-		"team.example.com/owner": "ml-infra",
-		"tier":                   "from-spec",
-	}
-	svc.Spec.PodAnnotations = map[string]string{
-		"app.kubernetes.io/note":      "allowed-annotation",
-		"k8s.v1.cni.cncf.io/networks": "spec-net",
-		"prometheus.io/scrape":        "true",
-	}
 	svc.Spec.Roles[0].PodLabels = map[string]string{
-		"tier": "from-role",
+		"team.example.com/owner": "ml-infra",
+		"tier":                   "from-role",
 	}
 	svc.Spec.Roles[0].PodAnnotations = map[string]string{
+		"app.kubernetes.io/note":      "allowed-annotation",
 		"k8s.v1.cni.cncf.io/networks": "role-net",
+		"prometheus.io/scrape":        "true",
 	}
 
 	if err := ValidateInferenceDeployment(svc); err != nil {
@@ -509,38 +479,28 @@ func TestPodLabelsAnnotationsPassthroughAndReservedPrefixes(t *testing.T) {
 		t.Errorf("podAnnotations merge failed: %+v", anns)
 	}
 
-	// Reserved label prefixes rejected on both spec and role.
+	// Reserved label prefixes rejected on role.
 	for _, badKey := range []string{
 		"kueue.x-k8s.io/queue-name",
 		"inference.scclabs.dev/deployment",
 		"app.kubernetes.io/managed-by",
 		"leaderworkerset.x-k8s.io/size",
 	} {
-		s1 := baseService()
-		s1.Spec.PodLabels = map[string]string{badKey: "x"}
-		if err := ValidateInferenceDeployment(s1); err == nil {
-			t.Errorf("expected spec.podLabels[%q] to be rejected", badKey)
-		}
-		s2 := baseService()
-		s2.Spec.Roles[0].PodLabels = map[string]string{badKey: "x"}
-		if err := ValidateInferenceDeployment(s2); err == nil {
+		s := baseService()
+		s.Spec.Roles[0].PodLabels = map[string]string{badKey: "x"}
+		if err := ValidateInferenceDeployment(s); err == nil {
 			t.Errorf("expected role.podLabels[%q] to be rejected", badKey)
 		}
 	}
-	// Reserved annotation prefixes rejected on both spec and role.
+	// Reserved annotation prefixes rejected on role.
 	for _, badKey := range []string{
 		"kueue.x-k8s.io/foo",
 		"inference.scclabs.dev/spec-hash",
 		"leaderworkerset.x-k8s.io/exclusive-topology",
 	} {
-		s1 := baseService()
-		s1.Spec.PodAnnotations = map[string]string{badKey: "x"}
-		if err := ValidateInferenceDeployment(s1); err == nil {
-			t.Errorf("expected spec.podAnnotations[%q] to be rejected", badKey)
-		}
-		s2 := baseService()
-		s2.Spec.Roles[0].PodAnnotations = map[string]string{badKey: "x"}
-		if err := ValidateInferenceDeployment(s2); err == nil {
+		s := baseService()
+		s.Spec.Roles[0].PodAnnotations = map[string]string{badKey: "x"}
+		if err := ValidateInferenceDeployment(s); err == nil {
 			t.Errorf("expected role.podAnnotations[%q] to be rejected", badKey)
 		}
 	}
@@ -548,7 +508,6 @@ func TestPodLabelsAnnotationsPassthroughAndReservedPrefixes(t *testing.T) {
 
 func TestPodSecurityContextAndRequireNonRootPolicy(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Autoscaling = nil
 	svc.Spec.SecurityContext = &v1.PodSecurityContextSpec{
 		RunAsUser:    new(int64(1000)),
 		RunAsGroup:   new(int64(1000)),
@@ -590,7 +549,6 @@ func TestPodSecurityContextAndRequireNonRootPolicy(t *testing.T) {
 func TestScriptVsCommandArgsMutualExclusivityAndRendering(t *testing.T) {
 	t.Run("engine, role, initContainer, and sidecar scripts render /bin/sh -c", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Engine.Script = "exec python3 -m my_engine"
 		svc.Spec.Roles = []v1.RoleSpec{
 			{Name: "prefill", Kind: v1.RoleKindPrefill},
@@ -603,9 +561,11 @@ func TestScriptVsCommandArgsMutualExclusivityAndRendering(t *testing.T) {
 			Script: "echo preparing",
 		}}
 		svc.Spec.Sidecars = []v1.SidecarSpec{{
-			Name:   "watcher",
-			Image:  "busybox:1.36",
-			Script: "while true; do sleep 5; done",
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:   "watcher",
+				Image:  "busybox:1.36",
+				Script: "while true; do sleep 5; done",
+			},
 		}}
 		if err := ValidateInferenceDeployment(svc); err != nil {
 			t.Fatalf("ValidateInferenceDeployment: %v", err)
@@ -671,7 +631,7 @@ func TestScriptVsCommandArgsMutualExclusivityAndRendering(t *testing.T) {
 			}},
 			{"sidecar script + args", func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name: "s1", Image: "img", Script: "echo hi", Args: []string{"hi"},
+					AuxContainerSpec: v1.AuxContainerSpec{Name: "s1", Image: "img", Script: "echo hi", Args: []string{"hi"}},
 				}}
 			}},
 		}
@@ -689,7 +649,6 @@ func TestScriptVsCommandArgsMutualExclusivityAndRendering(t *testing.T) {
 
 func TestRoleScopedVolumesAllSourcesAndValidation(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Autoscaling = nil
 	svc.Spec.Roles = []v1.RoleSpec{
 		{Name: "prefill", Kind: v1.RoleKindPrefill},
 		{Name: "decode", Kind: v1.RoleKindDecode},
@@ -843,7 +802,7 @@ func TestContainerPortsExposeTargetAppProtocolAndEndpoints(t *testing.T) {
 	t.Run("MultiNode LWS ExposeTarget Leader vs All and AppProtocol endpoints", func(t *testing.T) {
 		svc := multiNodeService()
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{HeadlessService: true}
-		svc.Spec.Ports = []v1.ContainerPortSpec{
+		svc.Spec.Roles[0].Ports = []v1.ContainerPortSpec{
 			{
 				Name:          "ctrl",
 				ContainerPort: 9100,
@@ -864,8 +823,10 @@ func TestContainerPortsExposeTargetAppProtocolAndEndpoints(t *testing.T) {
 			},
 		}
 		svc.Spec.Sidecars = []v1.SidecarSpec{{
-			Name:  "lora-syncer",
-			Image: "ghcr.io/example/lora:v1",
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:  "lora-syncer",
+				Image: "ghcr.io/example/lora:v1",
+			},
 			Ports: []v1.ContainerPortSpec{{
 				Name:          "lora-api",
 				ContainerPort: 9400,
@@ -969,7 +930,7 @@ func TestContainerPortsExposeTargetAppProtocolAndEndpoints(t *testing.T) {
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
 				s := baseService()
-				s.Spec.Ports = tc.ports
+				s.Spec.Roles[0].Ports = tc.ports
 				if err := ValidateInferenceDeployment(s); err == nil {
 					t.Fatalf("expected port validation error for %s", tc.name)
 				}
@@ -982,9 +943,11 @@ func TestNativeSidecarReadyChecksLeaderOnlyAndMultiNodePreservation(t *testing.T
 	svc := multiNodeService()
 	svc.Spec.Sidecars = []v1.SidecarSpec{
 		{
-			Name:       "tcp-sidecar",
-			Image:      "ghcr.io/example/tcp:v1",
-			LeaderOnly: true,
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:       "tcp-sidecar",
+				Image:      "ghcr.io/example/tcp:v1",
+				LeaderOnly: true,
+			},
 			ReadyCheck: &v1.ReadyCheckSpec{
 				TCPSocket:           &v1.TCPSocketProbeSpec{Port: 9101},
 				InitialDelaySeconds: 3,
@@ -994,15 +957,19 @@ func TestNativeSidecarReadyChecksLeaderOnlyAndMultiNodePreservation(t *testing.T
 			},
 		},
 		{
-			Name:  "http-sidecar",
-			Image: "ghcr.io/example/http:v1",
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:  "http-sidecar",
+				Image: "ghcr.io/example/http:v1",
+			},
 			ReadyCheck: &v1.ReadyCheckSpec{
 				HTTPGet: &v1.HTTPGetProbeSpec{Port: 9102, Scheme: corev1.URISchemeHTTPS}, // empty path defaults to "/"
 			},
 		},
 		{
-			Name:  "exec-sidecar",
-			Image: "ghcr.io/example/exec:v1",
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:  "exec-sidecar",
+				Image: "ghcr.io/example/exec:v1",
+			},
 			ReadyCheck: &v1.ReadyCheckSpec{
 				Exec: &v1.ExecProbeSpec{Command: []string{"/bin/check", "--ready"}},
 			},
@@ -1099,14 +1066,16 @@ func TestNativeSidecarReadyChecksLeaderOnlyAndMultiNodePreservation(t *testing.T
 		EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "init-sec"}}}},
 	}}
 	secSvc.Spec.Sidecars = []v1.SidecarSpec{{
-		Name:  "s1",
-		Image: "img",
-		Env: []corev1.EnvVar{{
-			Name: "SC_TOK",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sidecar-sec"}, Key: "k"},
-			},
-		}},
+		AuxContainerSpec: v1.AuxContainerSpec{
+			Name:  "s1",
+			Image: "img",
+			Env: []corev1.EnvVar{{
+				Name: "SC_TOK",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sidecar-sec"}, Key: "k"},
+				},
+			}},
+		},
 	}}
 	refs := SecretNamesReferencedByService(secSvc)
 	for _, want := range []string{"eng-sec", "role-sec", "init-sec", "sidecar-sec"} {
@@ -1152,16 +1121,14 @@ func TestFlavorResourceMergePreventsCrossKeyDeviceSmuggling(t *testing.T) {
 			"vpc.amazonaws.com/efa", "1",
 		),
 	}
-	specRes := testResourceList(
-		"amd.com/gpu", "8",
-		"rdma/hca", "8",
-	)
 	roleRes := testResourceList(
+		"amd.com/gpu", "8",
 		"huawei.com/Ascend910", "4",
+		"rdma/hca", "8",
 		"custom.io/roce", "2",
 	)
 
-	merged := mergeRoleResourcesWithFlavor(specRes, roleRes, flavor)
+	merged := mergeRoleResourcesWithFlavor(roleRes, flavor)
 	if _, leaked := merged["amd.com/gpu"]; leaked {
 		t.Errorf("tenant amd.com/gpu leaked alongside flavor nvidia.com/gpu: %v", merged)
 	}
@@ -1179,9 +1146,9 @@ func TestFlavorResourceMergePreventsCrossKeyDeviceSmuggling(t *testing.T) {
 	if accName != "nvidia.com/gpu" || accCount != 1 {
 		t.Errorf("PrimaryAccelerator = %s/%d, want nvidia.com/gpu/1", accName, accCount)
 	}
-	fabName, fabCount := PrimaryFabric(merged)
+	fabName, fabCount := primaryFabric(merged)
 	if fabName != "vpc.amazonaws.com/efa" || fabCount != 1 {
-		t.Errorf("PrimaryFabric = %s/%d, want vpc.amazonaws.com/efa/1", fabName, fabCount)
+		t.Errorf("primaryFabric = %s/%d, want vpc.amazonaws.com/efa/1", fabName, fabCount)
 	}
 
 	// DRA flavor (ResourceClaimTemplateName) must also strip tenant accelerator requests.
@@ -1189,7 +1156,7 @@ func TestFlavorResourceMergePreventsCrossKeyDeviceSmuggling(t *testing.T) {
 		ResourceClaimTemplateName: "gpu-dra-tpl",
 		Resources:                 testResourceList("cpu", "16", "memory", "64Gi"),
 	}
-	mergedDRA := mergeRoleResourcesWithFlavor(specRes, nil, draFlavor)
+	mergedDRA := mergeRoleResourcesWithFlavor(roleRes, draFlavor)
 	if acc, cnt := PrimaryAccelerator(mergedDRA); acc != "" || cnt != 0 {
 		t.Errorf("DRA flavor must strip tenant accelerator keys, got %s/%d (%v)", acc, cnt, mergedDRA)
 	}
@@ -1236,7 +1203,6 @@ func TestLiveClusterFixRegressions(t *testing.T) {
 
 	t.Run("Router role mounts role-targeted volumes, initContainers, and native sidecars", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Roles = []v1.RoleSpec{
 			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
 			{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
@@ -1258,10 +1224,12 @@ func TestLiveClusterFixRegressions(t *testing.T) {
 			Script: "echo init",
 		}}
 		svc.Spec.Sidecars = []v1.SidecarSpec{{
-			Name:   "router-sidecar",
-			Image:  "busybox:1.36",
-			Roles:  []string{"router"},
-			Script: "sleep 3600",
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:   "router-sidecar",
+				Image:  "busybox:1.36",
+				Roles:  []string{"router"},
+				Script: "sleep 3600",
+			},
 		}}
 		deps := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
 		var routerDep *appsv1.Deployment
@@ -1321,7 +1289,6 @@ func TestLiveClusterFixRegressions(t *testing.T) {
 			t.Fatalf("FlavorFromClusterInferenceFlavor: %v", err)
 		}
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu-nvidia"}
 		svc.Spec.Roles = []v1.RoleSpec{
 			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
@@ -1354,7 +1321,7 @@ func TestLiveClusterFixRegressions(t *testing.T) {
 			FetcherImage: "ghcr.io/example/fetcher:v1",
 		}
 		svc.Spec.InitContainers = []v1.InitContainerSpec{{Name: "prep", Image: "busybox:1.36", Script: "echo ok"}}
-		svc.Spec.Sidecars = []v1.SidecarSpec{{Name: "sc", Image: "busybox:1.36", Script: "sleep 3600"}}
+		svc.Spec.Sidecars = []v1.SidecarSpec{{AuxContainerSpec: v1.AuxContainerSpec{Name: "sc", Image: "busybox:1.36", Script: "sleep 3600"}}}
 
 		dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
 		if len(dep.Spec.Template.Spec.InitContainers) != 3 {

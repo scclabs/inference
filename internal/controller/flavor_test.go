@@ -119,7 +119,6 @@ var _ = Describe("ClusterInferenceFlavor and native OCIImage", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: "default"}, &cur)).To(Succeed())
 			g.Expect(cur.Status.Flavor).To(Equal(cif.Name))
 			g.Expect(cur.Status.ResolvedTotalGPUs).To(Equal(int32(8)))
-			g.Expect(cur.Spec.Resources).To(BeEmpty(), "stored spec must remain untouched")
 			g.Expect(cur.Spec.Roles[0].Resources).To(BeEmpty(), "stored role spec must remain untouched")
 			g.Expect(cur.Status.Conditions).To(ContainElement(And(
 				HaveField("Type", "FlavorReady"),

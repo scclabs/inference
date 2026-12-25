@@ -1,4 +1,5 @@
-# Production HA overlay: 2 replicas with leader election, PDB, cert-manager admission webhook, and HTTPS metrics.
+# Production HA overlay: 2 replicas with leader election, PDB, cert-manager admission webhook,
+# HTTPS metrics, ServiceMonitor, and mandatory non-root workloads.
 replicas: 2
 leaderElection: true
 
@@ -9,6 +10,9 @@ pdb:
 webhook:
   enabled: true
   failurePolicy: Fail
+
+security:
+  requireNonRoot: true
 
 metrics:
   enabled: true

@@ -22,7 +22,7 @@ kubeAPI:
 # whenever webhook.enabled=true or replicas>1 to prevent admission outages, and Recreate otherwise.
 strategy: {}
 
-# Optional PodDisruptionBudget for the controller-manager Deployment/StatefulSet.
+# Optional PodDisruptionBudget for the controller-manager Deployment.
 pdb:
   enabled: false
   minAvailable: 1
@@ -49,15 +49,6 @@ gateway:
   defaultNamespace: ""
   defaultSectionName: ""
   defaultModelHeader: "X-Gateway-Model-Name"
-
-# Horizontal sharding for 100,000+ InferenceDeployment scale.
-# When totalShards > 1 and useStatefulSet is true, deploys a StatefulSet with automatic
-# POD_NAME ordinal shard detection (--shard-id=-1).
-sharding:
-  shardID: 0
-  totalShards: 1
-  useStatefulSet: true
-  enableShardLabelFilter: false
 
 # Optional namespace-scoped mode (empty watches cluster-wide). When non-empty,
 # creates per-namespace Roles and RoleBindings instead of cluster-wide permissions

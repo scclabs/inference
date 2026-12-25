@@ -139,8 +139,8 @@ var _ = Describe("InferencePool on the served v1 schema", func() {
 					Resources: corev1.ResourceList{
 						"nvidia.com/gpu": resource.MustParse("1"),
 					},
+					Autoscaling: &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 2},
 				}},
-				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 2},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())

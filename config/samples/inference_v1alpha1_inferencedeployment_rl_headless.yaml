@@ -28,13 +28,13 @@ spec:
         rdma/hca: "1"
         cpu: "64"
         memory: 512Gi
-  ports:
-    - name: rl-ctrl
-      containerPort: 19000
-      appProtocol: tcp
-    - name: nixl-rdzv
-      containerPort: 29500
-      appProtocol: tcp
+      ports:
+        - name: rl-ctrl
+          containerPort: 19000
+          appProtocol: tcp
+        - name: nixl-rdzv
+          containerPort: 29500
+          appProtocol: tcp
   scheduling:
     gangScheduling:
       enabled: true

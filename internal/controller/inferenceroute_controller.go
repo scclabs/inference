@@ -70,9 +70,6 @@ type InferenceRouteReconciler struct {
 	Scheme                    *runtime.Scheme
 	Recorder                  events.EventRecorder
 	MaxConcurrentReconciles   int
-	ShardID                   int
-	TotalShards               int
-	EnableShardLabelFilter    bool
 	DisableGatewayIntegration bool
 	DefaultEPPMode            v1.EPPMode
 	DefaultGatewayName        string
@@ -84,10 +81,6 @@ type InferenceRouteReconciler struct {
 }
 
 func (r *InferenceRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if !OwnsShard(req.Namespace, req.Name, r.ShardID, r.TotalShards) {
-		return ctrl.Result{}, nil
-	}
-
 	var route v1.InferenceRoute
 	if err := r.Get(ctx, req.NamespacedName, &route); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -413,15 +406,6 @@ func (r *InferenceRouteReconciler) getBackendDeployment(
 	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &svc)
 	if err == nil {
 		return &svc, true, nil
-	}
-	// When shard label filtering is enabled, a backend owned by another shard is absent
-	// from this shard's filtered cache; fall back cleanly to direct APIReader.
-	if apierrors.IsNotFound(err) && r.EnableShardLabelFilter && r.TotalShards > 1 &&
-		!OwnsShard(ns, name, r.ShardID, r.TotalShards) && r.APIReader != nil {
-		err = r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &svc)
-		if err == nil {
-			return &svc, true, nil
-		}
 	}
 	if apierrors.IsNotFound(err) {
 		return nil, false, nil
@@ -867,7 +851,7 @@ func (r *InferenceRouteReconciler) routesForIndex(ctx context.Context, field, va
 			Namespace: routes.Items[i].Namespace, Name: routes.Items[i].Name,
 		}})
 	}
-	return filterRequestsByShard(reqs, r.ShardID, r.TotalShards)
+	return reqs
 }
 
 func (r *InferenceRouteReconciler) routesForService(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -938,7 +922,6 @@ func (r *InferenceRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceRoute{}, builder.WithPredicates(
 			specOrMetaChangedPredicate(),
-			shardPredicate(r.ShardID, r.TotalShards),
 			cleanupOnDelete,
 		)).
 		Watches(&v1.InferenceDeployment{},

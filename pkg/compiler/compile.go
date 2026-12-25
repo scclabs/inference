@@ -153,7 +153,7 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		planHash = computeFallbackPlanHash(svc, rev, in)
 	}
 	stamp := func(obj metav1.Object, kind string) {
-		StampDerivedSpecHash(obj, planHash, kind, obj.GetName())
+		stampDerivedSpecHash(obj, planHash, kind, obj.GetName())
 	}
 
 	plan := &CompiledPlan{
@@ -252,7 +252,7 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		plan.InferenceObjective = renderInferenceObjective(svc, eppMode, in.EffectiveStopped)
 		if plan.InferenceObjective == nil {
 			plan.PruneUnstructured = append(plan.PruneUnstructured,
-				UnstructuredTarget{GVK: InferenceObjectiveGVK, Name: InferenceObjectiveName(svc.Name)},
+				UnstructuredTarget{GVK: InferenceObjectiveGVK, Name: inferenceObjectiveName(svc.Name)},
 			)
 		}
 		compileServiceExposure(svc, in, plan)
@@ -290,7 +290,7 @@ func compileAutoscaling(
 	}
 	if plan.HTTPScaledObject == nil {
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: HTTPScaledObjectGVK, Name: HTTPScaledObjectName(svc.Name)})
+			UnstructuredTarget{GVK: HTTPScaledObjectGVK, Name: httpScaledObjectName(svc.Name)})
 	}
 }
 
@@ -316,7 +316,7 @@ func compileAvailabilityAndNetwork(
 		stamp(np, "NetworkPolicy")
 		keepNP[np.Name] = struct{}{}
 	}
-	for _, name := range []string{NetworkPolicyName(svc.Name), EPPNetworkPolicyName(svc.Name)} {
+	for _, name := range []string{networkPolicyName(svc.Name), eppNetworkPolicyName(svc.Name)} {
 		if _, ok := keepNP[name]; !ok {
 			plan.PruneNetworkPolicies = append(plan.PruneNetworkPolicies, name)
 		}
@@ -327,12 +327,12 @@ func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *
 	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
 		in.EffectiveStopped || svc.Spec.Suspend {
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
-			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+			UnstructuredTarget{GVK: HTTPRouteGVK, Name: serviceHTTPRouteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: serviceModelRewriteName(svc.Name)},
 		)
 		return
 	}
-	hr := renderServiceHTTPRoute(svc, ServiceExposeOptions{
+	hr := renderServiceHTTPRoute(svc, serviceExposeOptions{
 		DefaultEPPMode:            in.DefaultEPPMode,
 		DefaultGatewayName:        in.DefaultGatewayName,
 		DefaultGatewayNamespace:   in.DefaultGatewayNamespace,
@@ -342,8 +342,8 @@ func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *
 	if hr == nil {
 		plan.ExposeGatewayMissing = true
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name)},
-			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+			UnstructuredTarget{GVK: HTTPRouteGVK, Name: serviceHTTPRouteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: serviceModelRewriteName(svc.Name)},
 		)
 		return
 	}
@@ -354,7 +354,7 @@ func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *
 	if emitRewrite {
 		plan.InferenceModelRewrite = RenderInferenceModelRewrite(
 			svc.Namespace,
-			ServiceModelRewriteName(svc.Name),
+			serviceModelRewriteName(svc.Name),
 			InferencePoolName(svc.Name),
 			EffectiveServiceExposeModelNames(svc),
 			map[string]any{
@@ -365,7 +365,7 @@ func compileServiceExposure(svc *v1.InferenceDeployment, in CompileInput, plan *
 		)
 	} else {
 		plan.PruneUnstructured = append(plan.PruneUnstructured,
-			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: ServiceModelRewriteName(svc.Name)},
+			UnstructuredTarget{GVK: InferenceModelRewriteGVK, Name: serviceModelRewriteName(svc.Name)},
 		)
 	}
 }
@@ -395,10 +395,10 @@ func compileWorkloads(
 			return err
 		}
 		for _, d := range deps {
-			StampDerivedSpecHash(d, planHash, "Deployment", d.Name)
+			stampDerivedSpecHash(d, planHash, "Deployment", d.Name)
 		}
 		for _, lws := range lwsList {
-			StampDerivedSpecHash(lws, planHash, WorkloadKindLeaderWorkerSet, lws.Name)
+			stampDerivedSpecHash(lws, planHash, WorkloadKindLeaderWorkerSet, lws.Name)
 		}
 		plan.Deployments = deps
 		plan.LeaderWorkerSets = lwsList
@@ -406,12 +406,9 @@ func compileWorkloads(
 	return nil
 }
 
-// StampDerivedSpecHash writes a zero-reflection deterministic 64-bit FNV-1a spec hash
-// derived from the compiled plan fingerprint and child identity, eliminating per-object
-// JSON reflection encoding on the compilation hot path.
-func StampDerivedSpecHash(obj metav1.Object, planFingerprint, kind, name string) string {
+func stampDerivedSpecHash(obj metav1.Object, planFingerprint, kind, name string) {
 	if obj == nil {
-		return ""
+		return
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(planFingerprint))
@@ -429,7 +426,6 @@ func StampDerivedSpecHash(obj metav1.Object, planFingerprint, kind, name string)
 		ann[v1.AnnotationSpecHash] = hash
 	}
 	obj.SetAnnotations(ann)
-	return hash
 }
 
 func computeFallbackPlanHash(svc *v1.InferenceDeployment, rev string, in CompileInput) string {

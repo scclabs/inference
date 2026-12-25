@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/pkg/compiler"
 )
 
 var leaderWorkerSetGVK = schema.GroupVersionKind{
@@ -61,7 +60,8 @@ var _ = Describe("MultiNode replica status", func() {
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, svc) })
 
 		By("rendering the LeaderWorkerSet with group count and group size")
-		lws := getLeaderWorkerSet(compiler.LeaderWorkerSetName(name), ns)
+		lwsName := name + "-lws"
+		lws := getLeaderWorkerSet(lwsName, ns)
 		groups, found, err := unstructured.NestedInt64(lws.Object, "spec", "replicas")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue())
@@ -80,7 +80,7 @@ var _ = Describe("MultiNode replica status", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("reporting one ready group as two ready Pods while still Starting")
-		setLeaderWorkerSetReadyGroups(compiler.LeaderWorkerSetName(name), ns, 1)
+		setLeaderWorkerSetReadyGroups(lwsName, ns, 1)
 		Eventually(func(g Gomega) {
 			cur := getInferenceDeployment(name, ns)
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(2)), "1 ready group x 2 Pods")
@@ -89,7 +89,7 @@ var _ = Describe("MultiNode replica status", func() {
 		}, testTimeout, testInterval).Should(Succeed())
 
 		By("becoming Ready when every desired Pod is ready")
-		setLeaderWorkerSetReadyGroups(compiler.LeaderWorkerSetName(name), ns, 2)
+		setLeaderWorkerSetReadyGroups(lwsName, ns, 2)
 		Eventually(func(g Gomega) {
 			cur := getInferenceDeployment(name, ns)
 			g.Expect(cur.Status.ReadyReplicas).To(Equal(int32(4)))

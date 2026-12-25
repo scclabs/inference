@@ -41,12 +41,6 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 	return controller.CacheOptions(cfg)
 }
 
-// ResolveShardID resolves the active horizontal shard index, supporting -1 for
-// automatic StatefulSet POD_NAME ordinal parsing.
-func ResolveShardID(configuredShardID int, podName string) int {
-	return controller.ResolveShardID(configuredShardID, podName)
-}
-
 // DefaultUnhealthyNodeTaints returns a copy of the built-in node taint rules
 // treated as fatal hardware faults.
 func DefaultUnhealthyNodeTaints() []string {
@@ -66,9 +60,6 @@ type Options struct {
 	DefaultGatewayNamespace        string
 	DefaultGatewaySectionName      string
 	DefaultModelHeader             string
-	ShardID                        int
-	TotalShards                    int
-	EnableShardLabelFilter         bool
 	EnableWebhooks                 bool
 	EnableGangIntegration          bool
 	EnableLWSIntegration           bool
@@ -112,9 +103,6 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 	default:
 		return fmt.Errorf("invalid DefaultRDMAMode %q: must be IB, Multus, or HostNetwork", opts.DefaultRDMAMode)
 	}
-	if opts.TotalShards > 1 && (opts.ShardID < 0 || opts.ShardID >= opts.TotalShards) {
-		return fmt.Errorf("invalid ShardID %d for TotalShards %d", opts.ShardID, opts.TotalShards)
-	}
 	recorder := mgr.GetEventRecorder("inference")
 
 	activityProbe := opts.ActivityProbe
@@ -146,9 +134,6 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultGatewaySectionName:      opts.DefaultGatewaySectionName,
 		DefaultModelHeader:             opts.DefaultModelHeader,
 		Fingerprints:                   controller.NewFingerprintCache(),
-		PodIndex:                       controller.NewPodHealthIndex(),
-		ShardID:                        opts.ShardID,
-		TotalShards:                    opts.TotalShards,
 		DisableGangIntegration:         !opts.EnableGangIntegration,
 		DisableLWSIntegration:          !opts.EnableLWSIntegration,
 		DisableGatewayIntegration:      !opts.EnableGatewayIntegration,
@@ -181,9 +166,6 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		Scheme:                    mgr.GetScheme(),
 		Recorder:                  recorder,
 		MaxConcurrentReconciles:   opts.MaxConcurrentReconciles,
-		ShardID:                   opts.ShardID,
-		TotalShards:               opts.TotalShards,
-		EnableShardLabelFilter:    opts.EnableShardLabelFilter,
 		DisableGatewayIntegration: !opts.EnableGatewayIntegration,
 		DefaultEPPMode:            opts.DefaultEPPMode,
 		DefaultGatewayName:        opts.DefaultGatewayName,
@@ -197,32 +179,19 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 	}
 
 	if opts.EnableWebhooks {
-		requireShardLabel := opts.EnableShardLabelFilter && opts.TotalShards > 1
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
-			WithDefaulter(&controller.InferenceDeploymentDefaulter{
-				TotalShards:     opts.TotalShards,
-				StampShardLabel: opts.EnableShardLabelFilter,
-			}).
+			WithDefaulter(&controller.InferenceDeploymentDefaulter{}).
 			WithValidator(&controller.InferenceDeploymentValidator{
 				Reader:                         mgr.GetAPIReader(),
 				SecurityPolicy:                 opts.SecurityPolicy,
 				EngineProfiles:                 opts.EngineProfiles,
 				DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
-				TotalShards:                    opts.TotalShards,
-				RequireShardLabel:              requireShardLabel,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
 		}
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
-			WithDefaulter(&controller.InferenceRouteDefaulter{
-				TotalShards:     opts.TotalShards,
-				StampShardLabel: opts.EnableShardLabelFilter,
-			}).
-			WithValidator(&controller.InferenceRouteValidator{
-				TotalShards:       opts.TotalShards,
-				RequireShardLabel: requireShardLabel,
-			}).
+			WithValidator(&controller.InferenceRouteValidator{}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferenceroute webhook: %w", err)
 		}

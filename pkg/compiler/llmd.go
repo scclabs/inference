@@ -68,8 +68,7 @@ func EPPServiceEndpoint(svc *v1.InferenceDeployment, defaultMode v1.EPPMode) str
 	return fmt.Sprintf("%s.%s.svc:%d", EPPName(svc.Name), svc.Namespace, DefaultEPPPort)
 }
 
-// InferenceObjectiveName returns the deterministic GAIE InferenceObjective name for svc.
-func InferenceObjectiveName(svcName string) string {
+func inferenceObjectiveName(svcName string) string {
 	return "iobj-" + svcName
 }
 
@@ -105,9 +104,9 @@ func renderInferenceObjective(
 	u := newNamespacedUnstructured(
 		"inference.networking.x-k8s.io/v1alpha2",
 		"InferenceObjective",
-		InferenceObjectiveName(svc.Name),
+		inferenceObjectiveName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, primaryRoleLabel(svc)),
+		workloadLabels(svc, primaryRoleLabel(svc)),
 		specMap,
 	)
 	if len(ann) > 0 {
@@ -123,15 +122,11 @@ func primaryRoleLabel(svc *v1.InferenceDeployment) string {
 	return roleServing
 }
 
-// WorkersHeadlessServiceName returns the deterministic Headless Service name
-// selecting every real engine worker Pod across all roles.
-func WorkersHeadlessServiceName(svcName string) string {
+func workersHeadlessServiceName(svcName string) string {
 	return svcName + "-workers"
 }
 
-// ExposedPortServiceName returns the deterministic ClusterIP Service name for an
-// exposed role or sidecar ContainerPortSpec.
-func ExposedPortServiceName(svcName, roleName string, isPrimarySingle bool, portName string) string {
+func exposedPortServiceName(svcName, roleName string, isPrimarySingle bool, portName string) string {
 	var base string
 	if isPrimarySingle {
 		base = svcName + "-" + portName
@@ -146,7 +141,7 @@ func ExposedPortServiceName(svcName, roleName string, isPrimarySingle bool, port
 
 func collectAllExtraServicePorts(svc *v1.InferenceDeployment, plans []RolePlan) []corev1.ServicePort {
 	servingPort := EffectiveServingPort(svc)
-	ports := make([]corev1.ServicePort, 0, 1+len(svc.Spec.Ports))
+	ports := make([]corev1.ServicePort, 0, 4)
 	ports = append(ports, corev1.ServicePort{
 		Name:       portNameHTTP,
 		Port:       servingPort,
@@ -181,9 +176,6 @@ func collectAllExtraServicePorts(svc *v1.InferenceDeployment, plans []RolePlan) 
 		}
 		ports = append(ports, sp)
 	}
-	for _, ep := range svc.Spec.Ports {
-		addPort(ep)
-	}
 	for _, rp := range plans {
 		for _, ep := range rp.Ports {
 			addPort(ep)
@@ -203,7 +195,7 @@ func renderWorkersHeadlessService(
 	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      WorkersHeadlessServiceName(svc.Name),
+			Name:      workersHeadlessServiceName(svc.Name),
 			Namespace: svc.Namespace,
 			Labels:    workloadLabelsWithOptions(svc, primaryRoleLabel(svc), v1.RoleKindServing, rev, opts),
 		},
@@ -318,7 +310,7 @@ func renderExposedPortServices(
 		if !p.Expose {
 			return
 		}
-		svcName := ExposedPortServiceName(svc.Name, rp.Role, rp.IsPrimarySingle, p.Name)
+		svcName := exposedPortServiceName(svc.Name, rp.Role, rp.IsPrimarySingle, p.Name)
 		if _, dup := seenSvcNames[svcName]; dup {
 			return
 		}
@@ -421,7 +413,7 @@ func buildDeploymentEndpoints(
 		})
 	}
 	if svc.Spec.Discovery != nil && svc.Spec.Discovery.HeadlessService {
-		wName := WorkersHeadlessServiceName(svc.Name)
+		wName := workersHeadlessServiceName(svc.Name)
 		out = append(out, v1.ServiceEndpoint{
 			Name:        "workers",
 			ServiceName: wName,
@@ -628,7 +620,7 @@ func renderInferencePool(svc *v1.InferenceDeployment, plans []RolePlan, eppMode 
 		kindInferencePool,
 		InferencePoolName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, primaryRoleLabel(svc)),
+		workloadLabels(svc, primaryRoleLabel(svc)),
 		map[string]any{
 			"selector": map[string]any{
 				"matchLabels": map[string]any{
@@ -642,7 +634,7 @@ func renderInferencePool(svc *v1.InferenceDeployment, plans []RolePlan, eppMode 
 			"endpointPickerRef": eppRef,
 		},
 	)
-	if IsDisaggregatedDeployment(svc) {
+	if isDisaggregatedDeployment(svc) {
 		ann := map[string]string{
 			"inference.scclabs.dev/disaggregated": "true",
 		}

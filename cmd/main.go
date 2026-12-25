@@ -19,9 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
-	"fmt"
 	"os"
-	"strings"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -71,8 +69,7 @@ func main() {
 		cfg = loaded
 	}
 
-	resolvedShardID, err := validateManagerConfig(cfg, os.Getenv("POD_NAME"))
-	if err != nil {
+	if err := validateManagerConfig(cfg); err != nil {
 		setupLog.Error(err, "Invalid manager configuration")
 		os.Exit(1)
 	}
@@ -99,24 +96,16 @@ func main() {
 	restCfg.QPS = float32(cfg.KubeAPIQPS)
 	restCfg.Burst = cfg.KubeAPIBurst
 
-	leaderElectionID := "inference.scclabs.dev"
-	if cfg.TotalShards > 1 {
-		leaderElectionID = fmt.Sprintf("inference.scclabs.dev-shard-%d", resolvedShardID)
-	}
-
 	mgrOpts := ctrl.Options{
 		Scheme: scheme,
 		Cache: inferencemanager.CacheOptions(inferencemanager.CacheConfig{
-			EnableNodeCache:        cfg.EnableHardwareFaultHealing,
-			WatchNamespaces:        splitCSV(cfg.WatchNamespaces),
-			ShardID:                resolvedShardID,
-			TotalShards:            cfg.TotalShards,
-			EnableShardLabelFilter: cfg.EnableShardLabelFilter,
+			EnableNodeCache: cfg.EnableHardwareFaultHealing,
+			WatchNamespaces: cfg.WatchNamespaces,
 		}),
 		Metrics:                       metricsOpts,
 		HealthProbeBindAddress:        cfg.ProbeAddr,
 		LeaderElection:                cfg.EnableLeaderElection,
-		LeaderElectionID:              leaderElectionID,
+		LeaderElectionID:              "inference.scclabs.dev",
 		LeaderElectionNamespace:       cfg.LeaderElectionNamespace,
 		LeaderElectionReleaseOnCancel: true,
 	}
@@ -143,9 +132,6 @@ func main() {
 		DefaultGatewayNamespace:       cfg.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:     cfg.DefaultGatewaySectionName,
 		DefaultModelHeader:            cfg.DefaultModelHeader,
-		ShardID:                       resolvedShardID,
-		TotalShards:                   cfg.TotalShards,
-		EnableShardLabelFilter:        cfg.EnableShardLabelFilter,
 		EnableWebhooks:                cfg.EnableWebhooks,
 		EnableGangIntegration:         cfg.EnableGangIntegration,
 		EnableLWSIntegration:          cfg.EnableLWSIntegration,
@@ -156,21 +142,21 @@ func main() {
 		ActivityProbePromQL:           cfg.ActivityProbePromQL,
 		ActivityProbeWindow:           cfg.ActivityProbeWindow.Duration(),
 		SecurityPolicy: compiler.SecurityPolicy{
-			AllowedEngineImagePrefixes:  splitCSV(cfg.AllowedEnginePrefixes),
-			AllowedFetcherImagePrefixes: splitCSV(cfg.AllowedFetcherPrefixes),
-			AllowedEPPImagePrefixes:     splitCSV(cfg.AllowedEPPPrefixes),
-			AllowedSidecarImagePrefixes: splitCSV(cfg.AllowedSidecarPrefixes),
-			AllowedPrometheusHosts:      splitCSV(cfg.AllowedPromHosts),
-			AllowedCSIDrivers:           splitCSV(cfg.AllowedCSIDrivers),
-			EnforceCSIDriverAllowlist:   cfg.EnforceCSIDriverAllowlist || len(splitCSV(cfg.AllowedCSIDrivers)) > 0,
+			AllowedEngineImagePrefixes:  cfg.AllowedEnginePrefixes,
+			AllowedFetcherImagePrefixes: cfg.AllowedFetcherPrefixes,
+			AllowedEPPImagePrefixes:     cfg.AllowedEPPPrefixes,
+			AllowedSidecarImagePrefixes: cfg.AllowedSidecarPrefixes,
+			AllowedPrometheusHosts:      cfg.AllowedPromHosts,
+			AllowedCSIDrivers:           cfg.AllowedCSIDrivers,
+			EnforceCSIDriverAllowlist:   cfg.EnforceCSIDriverAllowlist || len(cfg.AllowedCSIDrivers) > 0,
 			DenyCustomPrometheusAddress: !cfg.AllowCustomPromAddr,
 			DenyCustomMetricQueries:     !cfg.AllowCustomMetricQueries,
 			DenyTenantHostNetwork:       !cfg.AllowTenantHostNetwork,
 			RequireSecretMountLabel:     cfg.RequireSecretMountLabel,
 			RequireNonRoot:              cfg.RequireNonRoot,
 		},
-		PropagateLabelPrefixes:         splitCSV(cfg.PropagateLabelPrefixes),
-		PropagateAnnotationPrefixes:    splitCSV(cfg.PropagateAnnotationPrefixes),
+		PropagateLabelPrefixes:         cfg.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes:    cfg.PropagateAnnotationPrefixes,
 		TenantLabelKey:                 cfg.TenantLabelKey,
 		SpotTolerationKey:              cfg.SpotTolerationKey,
 		DefaultRDMAMode:                cfg.DefaultRDMAMode,
@@ -180,7 +166,7 @@ func main() {
 		DefaultWorkerCPU:               cfg.DefaultWorkerCPU,
 		DefaultWorkerMemory:            cfg.DefaultWorkerMemory,
 		DefaultShmSize:                 cfg.DefaultShmSize,
-		UnhealthyNodeTaints:            splitCSV(cfg.UnhealthyNodeTaints),
+		UnhealthyNodeTaints:            cfg.UnhealthyNodeTaints,
 	}); err != nil {
 		setupLog.Error(err, "Failed to register controllers")
 		os.Exit(1)
@@ -195,23 +181,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager", "shardID", resolvedShardID, "totalShards", cfg.TotalShards)
+	setupLog.Info("Starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
-}
-
-func splitCSV(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

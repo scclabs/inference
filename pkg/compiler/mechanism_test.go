@@ -29,7 +29,6 @@ import (
 
 func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Autoscaling = nil
 	svc.Spec.Roles = []v1.RoleSpec{
 		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
 		{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
@@ -51,17 +50,21 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 	noShare := false
 	svc.Spec.Sidecars = []v1.SidecarSpec{
 		{
-			Name:  "lora-syncer",
-			Image: "ghcr.io/llm-d/lora-sidecar:v0.2.0",
-			Roles: []string{"decode"},
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:  "lora-syncer",
+				Image: "ghcr.io/llm-d/lora-sidecar:v0.2.0",
+				Roles: []string{"decode"},
+			},
 			ReadyCheck: &v1.ReadyCheckSpec{
 				HTTPGet: &v1.HTTPGetProbeSpec{Path: "/ready", Port: 9095},
 			},
 		},
 		{
-			Name:             "metrics-agent",
-			Image:            "ghcr.io/llm-d/metrics:v1",
-			ShareModelVolume: &noShare,
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:             "metrics-agent",
+				Image:            "ghcr.io/llm-d/metrics:v1",
+				ShareModelVolume: &noShare,
+			},
 		},
 	}
 
@@ -145,7 +148,7 @@ func TestSidecarsInitContainersHardeningAndRoleFiltering(t *testing.T) {
 func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 	t.Run("MultiNode LWS stamps engine-worker on both leader and worker", func(t *testing.T) {
 		svc := multiNodeService()
-		svc.Spec.Ports = []v1.ContainerPortSpec{{Name: "rl-ctrl", ContainerPort: 19000}}
+		svc.Spec.Roles[0].Ports = []v1.ContainerPortSpec{{Name: "rl-ctrl", ContainerPort: 19000}}
 		svc.Spec.Discovery = &v1.InferDiscoverySpec{
 			HeadlessService:          true,
 			PublishNotReadyAddresses: true,
@@ -160,12 +163,12 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 		}
 		var workersSvc *corev1.Service
 		for _, s := range plan.Services {
-			if s.Name == WorkersHeadlessServiceName(svc.Name) {
+			if s.Name == workersHeadlessServiceName(svc.Name) {
 				workersSvc = s
 			}
 		}
 		if workersSvc == nil {
-			t.Fatalf("expected headless workers Service %s", WorkersHeadlessServiceName(svc.Name))
+			t.Fatalf("expected headless workers Service %s", workersHeadlessServiceName(svc.Name))
 		}
 		if workersSvc.Spec.ClusterIP != corev1.ClusterIPNone || !workersSvc.Spec.PublishNotReadyAddresses {
 			t.Errorf("unexpected headless service spec: %+v", workersSvc.Spec)
@@ -198,7 +201,6 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 
 	t.Run("Disaggregated stamps engine-worker on prefill+decode and excludes pd-router and epp", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.Autoscaling = nil
 		svc.Spec.Roles = []v1.RoleSpec{
 			{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
 			{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 1},
@@ -232,15 +234,15 @@ func TestWorkersHeadlessDiscoveryAcrossAllTopologies(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, kept := plan.KeepServices[WorkersHeadlessServiceName(svc.Name)]; kept {
-			t.Errorf("expected %s excluded from KeepServices, got %v", WorkersHeadlessServiceName(svc.Name), plan.KeepServices)
+		if _, kept := plan.KeepServices[workersHeadlessServiceName(svc.Name)]; kept {
+			t.Errorf("expected %s excluded from KeepServices, got %v", workersHeadlessServiceName(svc.Name), plan.KeepServices)
 		}
 	})
 }
 
 func TestNetworkPolicyExtraIngressRulesIsolateExtraPorts(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Ports = []v1.ContainerPortSpec{
+	svc.Spec.Roles[0].Ports = []v1.ContainerPortSpec{
 		{Name: "rl-ctrl", ContainerPort: 19000},
 		{Name: "nixl-rdzv", ContainerPort: 29500},
 	}

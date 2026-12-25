@@ -47,10 +47,6 @@ control-plane: controller-manager
 {{- printf "%s-metrics" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{- define "inference.headlessServiceName" -}}
-{{- printf "%s-headless" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
-{{- end }}
-
 {{- define "inference.dedicatedEPPEnabled" -}}
 {{- if and (eq .Values.epp.defaultMode "Dedicated") (eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true") }}true{{- else }}false{{- end }}
 {{- end }}

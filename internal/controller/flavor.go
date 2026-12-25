@@ -180,7 +180,7 @@ func (r *InferenceDeploymentReconciler) markFlavorFailed(svc *v1.InferenceDeploy
 }
 
 // servicesForFlavor maps a flavor change to the InferenceDeployments that reference it
-// using the spec.flavorRef.name field index in O(k), filtered by shard.
+// using the spec.flavorRef.name field index in O(k).
 func (r *InferenceDeploymentReconciler) servicesForFlavor(ctx context.Context, obj client.Object) []reconcile.Request {
 	list := &v1.InferenceDeploymentList{}
 	if err := r.List(ctx, list, client.MatchingFields{flavorRefIndex: obj.GetName()}); err != nil {
@@ -189,9 +189,6 @@ func (r *InferenceDeploymentReconciler) servicesForFlavor(ctx context.Context, o
 	out := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		svc := &list.Items[i]
-		if !OwnsShard(svc.Namespace, svc.Name, r.ShardID, r.TotalShards) {
-			continue
-		}
 		if r.Fingerprints != nil {
 			r.Fingerprints.Invalidate(svc.UID)
 		}

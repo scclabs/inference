@@ -130,11 +130,9 @@ jobs:
         run: |
           make helm-lint helm-template
           helm template inference charts/inference --namespace inference-system \
-            --set webhook.enabled=true \
-            --set monitoring.serviceMonitor.enabled=true \
-            --set sharding.totalShards=4 --set sharding.useStatefulSet=true \
-            --set sharding.enableShardLabelFilter=true \
-            --set metrics.secureServing=true --set pdb.enabled=true >/dev/null
+            -f charts/inference/values-production.yaml >/dev/null
+          helm template inference charts/inference --namespace inference-system \
+            -f charts/inference/values-external-webhook.yaml >/dev/null
           helm template inference charts/inference --namespace inference-system \
             --set watchNamespaces='{ns-a,ns-b}' \
             --set webhook.enabled=true \

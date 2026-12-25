@@ -35,6 +35,7 @@ import (
 // volumes, env, ports, nodeSelector, tolerations, imagePullSecrets and dnsPolicy.
 func multiNodeService() *v1.InferenceDeployment {
 	svc := baseService()
+	as := svc.Spec.Roles[0].Autoscaling
 	svc.Spec.Roles = []v1.RoleSpec{{
 		Name:         roleServing,
 		Kind:         v1.RoleKindServing,
@@ -46,12 +47,13 @@ func multiNodeService() *v1.InferenceDeployment {
 			"memory", "32Gi",
 			"nvidia.com/gpu", "8",
 		),
+		Ports:        []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 8080}},
 		NodeSelector: map[string]string{"nvidia.com/gpu.product": "H800-80G"},
+		Autoscaling:  as,
 	}}
 	svc.Spec.KVTransferBackend = "nixl-rdma"
 	svc.Spec.Engine.Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/models/.hf"}}
 	svc.Spec.Engine.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry-cred"}}
-	svc.Spec.Ports = []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 8080}}
 	svc.Spec.Volumes = []v1.InferVolume{{
 		Name:                  "cache",
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "cache-pvc", ReadOnly: true},
@@ -340,7 +342,7 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 		{
 			name: "single node keeps replicas",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles[0].Autoscaling = nil
 				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadSingleNode
 				svc.Spec.Roles[0].Replicas = 2
 			},
@@ -351,14 +353,14 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 			mutate: func(svc *v1.InferenceDeployment) {
 				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadSingleNode
 				svc.Spec.Roles[0].Replicas = 1
-				svc.Spec.Autoscaling = &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 6}
+				svc.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{MinReplicas: &minRep, MaxReplicas: 6}
 			},
 			want: 3,
 		},
 		{
 			name: "multi node multiplies groups by pipeline parallel size",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles[0].Autoscaling = nil
 				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
 				svc.Spec.Roles[0].Replicas = 2
 				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 3}
@@ -368,7 +370,7 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 		{
 			name: "multi node defaults to leader plus one worker",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
+				svc.Spec.Roles[0].Autoscaling = nil
 				svc.Spec.Roles[0].WorkloadMode = v1.RoleWorkloadMultiNode
 				svc.Spec.Roles[0].Replicas = 2
 				svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 2, PP: 0}
@@ -378,7 +380,6 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 		{
 			name: "disaggregated sums both pools",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
 				svc.Spec.Roles = []v1.RoleSpec{
 					{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2},
 					{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 3},
@@ -401,8 +402,8 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := baseService()
 			tc.mutate(svc)
-			if got := ComputeDesiredPods(svc); got != tc.want {
-				t.Errorf("ComputeDesiredPods() = %d, want %d", got, tc.want)
+			if got := ComputeDesiredPodsFromPlans(BuildRolePlans(svc)); got != tc.want {
+				t.Errorf("ComputeDesiredPodsFromPlans() = %d, want %d", got, tc.want)
 			}
 		})
 	}
@@ -413,27 +414,28 @@ func TestComputeDesiredPodsCountsPods(t *testing.T) {
 func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 	for _, pp := range []int32{0, 2, 3} {
 		svc := multiNodeService()
-		svc.Spec.Autoscaling = nil
+		svc.Spec.Roles[0].Autoscaling = nil
 		svc.Spec.Roles[0].Replicas = 2
 		svc.Spec.Roles[0].Parallelism.PP = pp
+		plans := BuildRolePlans(svc)
 		lws := mustRenderLeaderWorkerSet(t, svc, multiNodeMount())
 
 		groups, found, err := unstructured.NestedInt64(lws.Object, "spec", "replicas")
 		if err != nil || !found {
 			t.Fatalf("spec.replicas not found: found=%v err=%v", found, err)
 		}
-		if want := int64(ComputeDesiredReplicas(svc)); groups != want {
+		if want := int64(plans[0].DesiredReplicas); groups != want {
 			t.Errorf("pp=%d: spec.replicas = %d, want group count %d", pp, groups, want)
 		}
 		size, found, err := unstructured.NestedInt64(lws.Object, "spec", "leaderWorkerTemplate", "size")
 		if err != nil || !found {
 			t.Fatalf("spec.leaderWorkerTemplate.size not found: found=%v err=%v", found, err)
 		}
-		if want := int64(LeaderWorkerGroupSize(svc)); size != want {
+		if want := int64(plans[0].PodsPerReplica); size != want {
 			t.Errorf("pp=%d: spec.leaderWorkerTemplate.size = %d, want %d", pp, size, want)
 		}
-		if got, want := ComputeDesiredPods(svc), groups*size; got != int32(want) {
-			t.Errorf("pp=%d: ComputeDesiredPods() = %d, want groups*size = %d", pp, got, want)
+		if got, want := ComputeDesiredPodsFromPlans(plans), groups*size; got != int32(want) {
+			t.Errorf("pp=%d: ComputeDesiredPodsFromPlans() = %d, want groups*size = %d", pp, got, want)
 		}
 	}
 }
@@ -443,7 +445,7 @@ func TestRenderLeaderWorkerSetKeepsGroupReplicas(t *testing.T) {
 func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 	svc := baseService()
 	for _, role := range []string{roleServing, "prefill", "decode", roleEPP} {
-		labels := WorkloadLabels(svc, role)
+		labels := workloadLabels(svc, role)
 		for key, want := range map[string]string{
 			v1.LabelAppName:      svc.Name,
 			v1.LabelAppComponent: role,
@@ -471,7 +473,7 @@ func TestWorkloadLabelsCarryMeteringParentRefs(t *testing.T) {
 	if !reflect.DeepEqual(dep.Spec.Selector.MatchLabels, wantSelector) {
 		t.Errorf("deployment selector = %#v, want %#v", dep.Spec.Selector.MatchLabels, wantSelector)
 	}
-	for key, want := range WorkloadLabels(svc, roleServing) {
+	for key, want := range workloadLabels(svc, roleServing) {
 		if dep.Spec.Template.Labels[key] != want {
 			t.Errorf("pod labels[%s] = %q, want %q", key, dep.Spec.Template.Labels[key], want)
 		}

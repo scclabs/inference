@@ -22,16 +22,11 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/types"
 )
 
-const (
-	defaultFingerprintCacheCapacity = 100_000
-	fingerprintShardCount           = 64
-	fingerprintShardMask            = fingerprintShardCount - 1
-)
+const defaultFingerprintCacheCapacity = 16_384
 
 // Fingerprint is a compact, allocation-free 128-bit digest of desired-state inputs.
 type Fingerprint [16]byte
@@ -46,83 +41,42 @@ func (f Fingerprint) IsZero() bool {
 	return f == Fingerprint{}
 }
 
-type sieveSlot struct {
-	uid     types.UID
-	fp      Fingerprint
-	visited atomic.Bool
-	inUse   bool
-}
-
-type fingerprintShard struct {
+// FingerprintCache memoizes the last applied desired-state Fingerprint per object UID
+// and tracks external child drift marks so mutated child objects bypass AnnotationSpecHash
+// shortcuts and self-heal immediately via Server-Side Apply.
+type FingerprintCache struct {
 	mu       sync.RWMutex
 	capacity int
-	hand     int
-	slots    []sieveSlot
-	index    map[types.UID]int
+	entries  map[types.UID]Fingerprint
 	drifted  map[types.UID]struct{}
-	freeList []int
 }
 
-// FingerprintCache memoizes the last applied desired-state Fingerprint per object UID
-// across 64 concurrent shards using the pointer-free SIEVE replacement algorithm.
-// Read hits acquire only an RLock and set an atomic visited bit (zero linked-list
-// mutation, zero GC pointer scanning, linear multi-core scalability).
-// It also tracks external child drift marks so mutated child objects bypass
-// AnnotationSpecHash shortcuts and self-heal immediately via Server-Side Apply.
-type FingerprintCache struct {
-	shards [fingerprintShardCount]fingerprintShard
-}
-
-// NewFingerprintCache constructs a bounded 64-shard SIEVE cache (default 100,000 entries).
+// NewFingerprintCache constructs a bounded FingerprintCache.
 func NewFingerprintCache() *FingerprintCache {
 	return NewFingerprintCacheWithCapacity(defaultFingerprintCacheCapacity)
 }
 
-// NewFingerprintCacheWithCapacity constructs a bounded 64-shard SIEVE cache with total capacity.
+// NewFingerprintCacheWithCapacity constructs a bounded FingerprintCache with the given capacity.
 func NewFingerprintCacheWithCapacity(capacity int) *FingerprintCache {
 	if capacity <= 0 {
 		capacity = defaultFingerprintCacheCapacity
 	}
-	perShard := max((capacity+fingerprintShardCount-1)/fingerprintShardCount, 2)
-	fc := &FingerprintCache{}
-	for i := range fc.shards {
-		fc.shards[i].capacity = perShard
-		fc.shards[i].index = make(map[types.UID]int)
-		fc.shards[i].drifted = make(map[types.UID]struct{})
+	return &FingerprintCache{
+		capacity: capacity,
+		entries:  make(map[types.UID]Fingerprint),
+		drifted:  make(map[types.UID]struct{}),
 	}
-	return fc
 }
 
-func (f *FingerprintCache) shardFor(uid types.UID) *fingerprintShard {
-	h := fnvOffset32
-	for i := 0; i < len(uid); i++ {
-		h ^= uint32(uid[i])
-		h *= fnvPrime32
-	}
-	return &f.shards[h&fingerprintShardMask]
-}
-
-// Matches reports whether uid was already applied with fp (RLock + atomic visited bit).
+// Matches reports whether uid was already applied with fp.
 func (f *FingerprintCache) Matches(uid types.UID, fp Fingerprint) bool {
 	if f == nil || uid == "" || fp.IsZero() {
 		return false
 	}
-	s := f.shardFor(uid)
-	s.mu.RLock()
-	idx, ok := s.index[uid]
-	if !ok {
-		s.mu.RUnlock()
-		return false
-	}
-	if s.slots[idx].fp != fp {
-		s.mu.RUnlock()
-		return false
-	}
-	if !s.slots[idx].visited.Load() {
-		s.slots[idx].visited.Store(true)
-	}
-	s.mu.RUnlock()
-	return true
+	f.mu.RLock()
+	got, ok := f.entries[uid]
+	f.mu.RUnlock()
+	return ok && got == fp
 }
 
 // Set records fp as successfully applied for uid.
@@ -130,54 +84,17 @@ func (f *FingerprintCache) Set(uid types.UID, fp Fingerprint) {
 	if f == nil || uid == "" || fp.IsZero() {
 		return
 	}
-	s := f.shardFor(uid)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if idx, ok := s.index[uid]; ok {
-		s.slots[idx].fp = fp
-		s.slots[idx].visited.Store(true)
-		return
-	}
-
-	var slotIdx int
-	switch {
-	case len(s.freeList) > 0:
-		n := len(s.freeList) - 1
-		slotIdx = s.freeList[n]
-		s.freeList = s.freeList[:n]
-	case len(s.slots) < s.capacity:
-		slotIdx = len(s.slots)
-		s.slots = append(s.slots, sieveSlot{})
-	default:
-		// SIEVE eviction sweep: advance hand until finding an unvisited slot.
-		for {
-			if s.hand >= len(s.slots) {
-				s.hand = 0
-			}
-			cur := &s.slots[s.hand]
-			if !cur.inUse {
-				slotIdx = s.hand
-				s.hand++
+	f.mu.Lock()
+	if _, exists := f.entries[uid]; !exists && len(f.entries) >= f.capacity {
+		for k := range f.entries {
+			delete(f.entries, k)
+			if len(f.entries) < f.capacity {
 				break
 			}
-			if cur.visited.Load() {
-				cur.visited.Store(false)
-				s.hand++
-				continue
-			}
-			delete(s.index, cur.uid)
-			slotIdx = s.hand
-			s.hand++
-			break
 		}
 	}
-
-	s.slots[slotIdx].uid = uid
-	s.slots[slotIdx].fp = fp
-	s.slots[slotIdx].visited.Store(false)
-	s.slots[slotIdx].inUse = true
-	s.index[uid] = slotIdx
+	f.entries[uid] = fp
+	f.mu.Unlock()
 }
 
 // Invalidate drops the cached fingerprint for uid (on error or deletion).
@@ -185,17 +102,9 @@ func (f *FingerprintCache) Invalidate(uid types.UID) {
 	if f == nil || uid == "" {
 		return
 	}
-	s := f.shardFor(uid)
-	s.mu.Lock()
-	if idx, ok := s.index[uid]; ok {
-		delete(s.index, uid)
-		s.slots[idx].uid = ""
-		s.slots[idx].fp = Fingerprint{}
-		s.slots[idx].visited.Store(false)
-		s.slots[idx].inUse = false
-		s.freeList = append(s.freeList, idx)
-	}
-	s.mu.Unlock()
+	f.mu.Lock()
+	delete(f.entries, uid)
+	f.mu.Unlock()
 }
 
 // MarkDrift invalidates uid's cached fingerprint AND records a drift flag so the next
@@ -204,26 +113,18 @@ func (f *FingerprintCache) MarkDrift(uid types.UID) {
 	if f == nil || uid == "" {
 		return
 	}
-	s := f.shardFor(uid)
-	s.mu.Lock()
-	if idx, ok := s.index[uid]; ok {
-		delete(s.index, uid)
-		s.slots[idx].uid = ""
-		s.slots[idx].fp = Fingerprint{}
-		s.slots[idx].visited.Store(false)
-		s.slots[idx].inUse = false
-		s.freeList = append(s.freeList, idx)
-	}
-	if len(s.drifted) >= s.capacity {
-		for k := range s.drifted {
-			delete(s.drifted, k)
-			if len(s.drifted) < s.capacity {
+	f.mu.Lock()
+	delete(f.entries, uid)
+	if len(f.drifted) >= f.capacity {
+		for k := range f.drifted {
+			delete(f.drifted, k)
+			if len(f.drifted) < f.capacity {
 				break
 			}
 		}
 	}
-	s.drifted[uid] = struct{}{}
-	s.mu.Unlock()
+	f.drifted[uid] = struct{}{}
+	f.mu.Unlock()
 }
 
 // ConsumeDrift reports and clears whether uid had external child drift marked.
@@ -231,17 +132,16 @@ func (f *FingerprintCache) ConsumeDrift(uid types.UID) bool {
 	if f == nil || uid == "" {
 		return false
 	}
-	s := f.shardFor(uid)
-	s.mu.RLock()
-	_, ok := s.drifted[uid]
-	s.mu.RUnlock()
+	f.mu.RLock()
+	_, ok := f.drifted[uid]
+	f.mu.RUnlock()
 	if !ok {
 		return false
 	}
-	s.mu.Lock()
-	_, ok = s.drifted[uid]
-	delete(s.drifted, uid)
-	s.mu.Unlock()
+	f.mu.Lock()
+	_, ok = f.drifted[uid]
+	delete(f.drifted, uid)
+	f.mu.Unlock()
 	return ok
 }
 
@@ -250,32 +150,21 @@ func (f *FingerprintCache) ClearAll(uid types.UID) {
 	if f == nil || uid == "" {
 		return
 	}
-	s := f.shardFor(uid)
-	s.mu.Lock()
-	if idx, ok := s.index[uid]; ok {
-		delete(s.index, uid)
-		s.slots[idx].uid = ""
-		s.slots[idx].fp = Fingerprint{}
-		s.slots[idx].visited.Store(false)
-		s.slots[idx].inUse = false
-		s.freeList = append(s.freeList, idx)
-	}
-	delete(s.drifted, uid)
-	s.mu.Unlock()
+	f.mu.Lock()
+	delete(f.entries, uid)
+	delete(f.drifted, uid)
+	f.mu.Unlock()
 }
 
-// Len returns the current number of cached UID fingerprints across all shards.
+// Len returns the current number of cached UID fingerprints.
 func (f *FingerprintCache) Len() int {
 	if f == nil {
 		return 0
 	}
-	total := 0
-	for i := range f.shards {
-		f.shards[i].mu.RLock()
-		total += len(f.shards[i].index)
-		f.shards[i].mu.RUnlock()
-	}
-	return total
+	f.mu.RLock()
+	n := len(f.entries)
+	f.mu.RUnlock()
+	return n
 }
 
 type deploymentFingerprintInput struct {

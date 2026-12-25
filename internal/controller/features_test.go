@@ -32,7 +32,6 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/pkg/compiler"
 )
 
 func newFeaturesScheme(t *testing.T) *runtime.Scheme {
@@ -55,11 +54,21 @@ var _ = Describe("Recommended features envtest", func() {
 			Spec: v1.InferenceDeploymentSpec{
 				ModelSource: v1.ModelSource{StorageURI: "s3://bucket/qwen"},
 				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
-				Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
+				Roles: []v1.RoleSpec{{
+					Name:     "serving",
+					Kind:     v1.RoleKindServing,
+					Replicas: 2,
+					Ports:    []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
+					Autoscaling: &v1.AutoscalingSpec{
+						MaxReplicas: 4,
+						CronSchedules: []v1.InferCronSchedule{
+							{Name: "peak", StartHourUTC: 9, EndHourUTC: 18},
+						},
+					},
+				}},
 				Availability: &v1.InferAvailabilitySpec{
 					PDB: &v1.InferPDBSpec{Enabled: true, MinAvailable: "1"},
 				},
-				Ports: []v1.ContainerPortSpec{{Name: "nixl", ContainerPort: 29500}},
 				NetworkPolicy: &v1.InferNetworkPolicySpec{
 					Enabled:                  true,
 					AllowedIngressNamespaces: []string{"gateway-ns"},
@@ -72,12 +81,6 @@ var _ = Describe("Recommended features envtest", func() {
 					}},
 				},
 				Rollout: &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0},
-				Autoscaling: &v1.AutoscalingSpec{
-					MaxReplicas: 4,
-					CronSchedules: []v1.InferCronSchedule{
-						{Name: "peak", StartHourUTC: 9, EndHourUTC: 18},
-					},
-				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
@@ -85,11 +88,11 @@ var _ = Describe("Recommended features envtest", func() {
 
 		Eventually(func(g Gomega) {
 			var pdb policyv1.PodDisruptionBudget
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving", true)}, &pdb)).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-pdb"}, &pdb)).To(Succeed())
 			var np networkingv1.NetworkPolicy
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np)).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-netpol"}, &np)).To(Succeed())
 			var eppNP networkingv1.NetworkPolicy
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.EPPNetworkPolicyName(name)}, &eppNP)).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-epp-netpol"}, &eppNP)).To(Succeed())
 			var dep appsv1.Deployment
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name}, &dep)).To(Succeed())
 			g.Expect(dep.Spec.Template.Spec.InitContainers).To(HaveLen(1))
@@ -107,11 +110,11 @@ var _ = Describe("Recommended features envtest", func() {
 
 		Eventually(func(g Gomega) {
 			var pdb policyv1.PodDisruptionBudget
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.PDBName(name, "serving", true)}, &pdb))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-pdb"}, &pdb))).To(BeTrue())
 			var np networkingv1.NetworkPolicy
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.NetworkPolicyName(name)}, &np))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-netpol"}, &np))).To(BeTrue())
 			var eppNP networkingv1.NetworkPolicy
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: compiler.EPPNetworkPolicyName(name)}, &eppNP))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-epp-netpol"}, &eppNP))).To(BeTrue())
 		}, testTimeout, testInterval).Should(Succeed())
 	})
 
@@ -123,8 +126,12 @@ var _ = Describe("Recommended features envtest", func() {
 			Spec: v1.InferenceDeploymentSpec{
 				ModelSource: v1.ModelSource{PVC: &v1.PVCModelSource{ClaimName: "models"}},
 				Engine:      v1.InferEngineSpec{Type: v1.EngineVLLM, Image: "vllm/vllm-openai:v0.9.2"},
-				Roles:       []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
-				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
+				Roles: []v1.RoleSpec{{
+					Name:        "serving",
+					Kind:        v1.RoleKindServing,
+					Replicas:    1,
+					Autoscaling: &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
+				}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
@@ -159,7 +166,6 @@ func TestAllAdmissionWebhooks(t *testing.T) {
 		svc.Spec.Roles[0].Kind != v1.RoleKindServing ||
 		svc.Spec.Roles[0].WorkloadMode != v1.RoleWorkloadAuto ||
 		svc.Spec.Roles[0].Replicas != 1 ||
-		len(svc.Spec.Resources) != 0 ||
 		len(svc.Spec.Roles[0].Resources) != 0 {
 		t.Errorf("unexpected defaulted svc: %+v", svc.Spec)
 	}

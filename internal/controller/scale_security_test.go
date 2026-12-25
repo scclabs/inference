@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -64,30 +63,6 @@ func TestFingerprintCacheLifecycle(t *testing.T) {
 	}
 }
 
-func TestHorizontalShardingUniformDistribution(t *testing.T) {
-	const shards = 8
-	counts := make([]int, shards)
-	for i := range 8000 {
-		ns := fmt.Sprintf("tenant-%d", i%40)
-		name := fmt.Sprintf("isvc-%d", i)
-		matched := 0
-		for s := range shards {
-			if OwnsShard(ns, name, s, shards) {
-				counts[s]++
-				matched++
-			}
-		}
-		if matched != 1 {
-			t.Fatalf("object %s/%s matched %d shards, want exactly 1", ns, name, matched)
-		}
-	}
-	for s, c := range counts {
-		if c < 800 || c > 1200 {
-			t.Errorf("shard %d count = %d, expected near 1000", s, c)
-		}
-	}
-}
-
 func TestSecurityAllowlistsInValidator(t *testing.T) {
 	v := &InferenceDeploymentValidator{
 		SecurityPolicy: compiler.SecurityPolicy{
@@ -117,7 +92,7 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 	}
 
 	svc.Spec.RoutingAndCache.EPPImage = "registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0"
-	svc.Spec.Autoscaling = &v1.AutoscalingSpec{
+	svc.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 		MaxReplicas:       4,
 		PrometheusAddress: "http://evil-prom.other.svc:9090",
 	}
@@ -125,7 +100,7 @@ func TestSecurityAllowlistsInValidator(t *testing.T) {
 		t.Errorf("expected non-allowlisted prometheus host to be rejected")
 	}
 
-	svc.Spec.Autoscaling.PrometheusAddress = "http://mrm-prom-server.mon.svc:80"
+	svc.Spec.Roles[0].Autoscaling.PrometheusAddress = "http://mrm-prom-server.mon.svc:80"
 	if _, err := v.ValidateCreate(ctx, svc); err != nil {
 		t.Errorf("expected allowlisted config to pass, got %v", err)
 	}
