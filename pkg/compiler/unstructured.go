@@ -36,16 +36,30 @@ func newNamespacedUnstructured(
 	labels any,
 	spec map[string]any,
 ) *unstructured.Unstructured {
+	metaMap := map[string]any{
+		fieldName:      name,
+		fieldNamespace: namespace,
+	}
+	switch l := labels.(type) {
+	case map[string]any:
+		if len(l) > 0 {
+			metaMap[fieldLabels] = l
+		}
+	case map[string]string:
+		if len(l) > 0 {
+			lm := make(map[string]any, len(l))
+			for k, v := range l {
+				lm[k] = v
+			}
+			metaMap[fieldLabels] = lm
+		}
+	}
 	return &unstructured.Unstructured{
 		Object: map[string]any{
-			"apiVersion": apiVersion,
-			fieldKind:    kind,
-			fieldMetadata: map[string]any{
-				fieldName:      name,
-				fieldNamespace: namespace,
-				fieldLabels:    labels,
-			},
-			fieldSpec: spec,
+			"apiVersion":  apiVersion,
+			fieldKind:     kind,
+			fieldMetadata: metaMap,
+			fieldSpec:     spec,
 		},
 	}
 }

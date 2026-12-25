@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +37,7 @@ import (
 type CompileInput struct {
 	RenderOptions               RenderOptions
 	DefaultEPPEnabled           bool
+	ForceDisableEPP             bool
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
@@ -150,7 +152,7 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 
 	if in.EnableGang {
 		if !in.EffectiveStopped && IsGangSchedulingEnabled(svc) && in.RenderOptions.GangProvider != "" {
-			plan.PodGroup = renderPodGroupFromPlans(svc, rolePlans, in.RenderOptions.GangProvider, in.EffectiveStopped)
+			plan.PodGroup = renderPodGroupFromPlans(svc, rolePlans, rev, in.RenderOptions, in.EffectiveStopped)
 			if plan.PodGroup != nil {
 				if plan.PodGroup.GroupVersionKind() == VolcanoPodGroupGVK {
 					plan.PruneUnstructured = append(plan.PruneUnstructured,
@@ -194,7 +196,7 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 		plan.KeepServices[s.Name] = struct{}{}
 	}
 
-	eppEnabled := in.EnableGateway && EffectiveEPPEnabled(svc, in.DefaultEPPEnabled)
+	eppEnabled := !in.ForceDisableEPP && in.EnableGateway && EffectiveEPPEnabled(svc, in.DefaultEPPEnabled)
 	if eppEnabled {
 		for _, item := range []struct {
 			kind string
@@ -220,13 +222,13 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 	}
 
 	if in.EnableGateway {
-		plan.InferencePool = renderInferencePool(svc, eppEnabled)
+		plan.InferencePool = renderInferencePool(svc, rev, in.RenderOptions, eppEnabled)
 		if plan.InferencePool == nil {
 			plan.PruneUnstructured = append(plan.PruneUnstructured,
 				UnstructuredTarget{GVK: InferencePoolGVK, Name: InferencePoolName(svc.Name)},
 			)
 		}
-		plan.InferenceObjective = renderInferenceObjective(svc, eppEnabled, in.EffectiveStopped)
+		plan.InferenceObjective = renderInferenceObjective(svc, rev, in.RenderOptions, eppEnabled, in.EffectiveStopped)
 		if plan.InferenceObjective == nil {
 			plan.PruneUnstructured = append(plan.PruneUnstructured,
 				UnstructuredTarget{GVK: InferenceObjectiveGVK, Name: inferenceObjectiveName(svc.Name)},
@@ -236,14 +238,17 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 	}
 
 	if in.EnableKEDA && !in.EffectiveStopped && !svc.Spec.Suspend {
-		for _, so := range renderScaledObjectsFromPlans(svc, rolePlans, in.DefaultPrometheusAddress, in.EffectiveStopped) {
+		scaledObjs := renderScaledObjectsFromPlans(
+			svc, rolePlans, rev, in.RenderOptions, in.DefaultPrometheusAddress, in.EffectiveStopped,
+		)
+		for _, so := range scaledObjs {
 			plan.ScaledObjects = append(plan.ScaledObjects, so)
 			plan.KeepScaledObjects[so.GetName()] = struct{}{}
 		}
 	}
 
 	if !in.EffectiveStopped {
-		plan.PDBs = renderPodDisruptionBudgetsFromPlans(svc, rolePlans)
+		plan.PDBs = renderPodDisruptionBudgetsFromPlans(svc, rolePlans, rev, in.RenderOptions)
 	}
 	for _, pdb := range plan.PDBs {
 		stamp(pdb, "PodDisruptionBudget")
@@ -352,28 +357,83 @@ func stampDerivedSpecHash(obj metav1.Object, planFingerprint, kind, name string)
 }
 
 func computeFallbackPlanHash(svc *v1.InferenceDeployment, rev string, in CompileInput) string {
-	h := fnv.New128a()
-	writeStr := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{'|'})
-	}
-	writeStr(svc.Namespace)
-	writeStr(svc.Name)
-	writeStr(rev)
-	if svc.Spec.Suspend {
-		writeStr("suspended")
-	}
-	if EffectiveEPPEnabled(svc, in.DefaultEPPEnabled) {
-		writeStr("epp:1")
-	} else {
-		writeStr("epp:0")
-	}
-	writeStr(in.RenderOptions.GangProvider)
-	writeStr(in.DefaultGatewayName)
-	writeStr(in.DefaultPrometheusAddress)
-	if in.EffectiveStopped {
-		writeStr("stopped")
-	}
+	hw := revisionHasher{d: fnv.New128a()}
+	hw.pipe(svc.Namespace)
+	hw.pipe(svc.Name)
+	hw.pipe(rev)
+	hw.flag(svc.Spec.Suspend)
+	hw.flag(svc.Spec.HeadlessService)
+	hw.flag(in.EffectiveStopped)
+	hw.flag(!in.ForceDisableEPP && EffectiveEPPEnabled(svc, in.DefaultEPPEnabled))
+	hw.pipe(in.DefaultGatewayName + "/" + in.DefaultGatewayNamespace + "#" + in.DefaultGatewaySectionName)
+	hw.pipe(in.DefaultModelHeader)
+	hw.pipe(in.DefaultPrometheusAddress)
+	hashRenderOptions(&hw, in.RenderOptions)
+	hw.strMap(workloadLabelsWithOptions(svc, primaryRoleLabel(svc), rev, in.RenderOptions))
+	hw.strMap(propagatedAnnotationsWithOptions(svc, in.RenderOptions.PropagateAnnotationPrefixes))
+	hashNonTemplateSpec(&hw, svc, in.ExistingAutoscaledWorkloads)
+
 	var sum [16]byte
-	return hex.EncodeToString(h.Sum(sum[:0]))
+	return hex.EncodeToString(hw.d.Sum(sum[:0]))
+}
+
+func hashRenderOptions(hw *revisionHasher, opts RenderOptions) {
+	hw.pipe(opts.GangProvider)
+	hw.strList(opts.PropagateLabelPrefixes)
+	hw.strList(opts.PropagateAnnotationPrefixes)
+	hw.flag(opts.UseExecPreStop)
+	hw.flag(opts.OmitDefaultResources)
+	hw.flag(opts.RequireNonRoot)
+	hw.pipe(opts.DefaultWorkerCPU + ":" + opts.DefaultWorkerMemory + ":" + opts.DefaultShmSize)
+}
+
+func hashNonTemplateSpec(hw *revisionHasher, svc *v1.InferenceDeployment, autoscaled map[string]bool) {
+	for i := range svc.Spec.Roles {
+		r := &svc.Spec.Roles[i]
+		hw.optInt32(r.Replicas)
+		if as := r.Autoscaling; as != nil {
+			hw.optInt32(as.MinReplicas)
+			hw.int(int64(as.MaxReplicas))
+			hw.optInt32(as.PollingInterval)
+			hw.optInt32(as.CooldownPeriod)
+			hw.optInt32(as.ScaleDownStabilizationSeconds)
+			hw.optInt32(as.MaxScaleDownPods)
+			for _, tr := range as.Triggers {
+				hw.pipe(tr.Type + ":" + tr.Name)
+				hw.flag(tr.UseCachedMetrics)
+				hw.strMap(tr.Metadata)
+			}
+		}
+	}
+	if len(autoscaled) > 0 {
+		keys := make([]string, 0, len(autoscaled))
+		for k, v := range autoscaled {
+			if v {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		hw.strList(keys)
+	}
+	if epp := svc.Spec.EPP; epp != nil {
+		hw.optBool(epp.Enabled)
+		hw.optInt32(epp.Replicas)
+		hw.pipe(string(epp.FailureMode) + ":" + epp.Image)
+		hw.optInt32(epp.Priority)
+		if epp.ConfigMapRef != nil {
+			hw.pipe(epp.ConfigMapRef.Name)
+		}
+		hw.strList(epp.Args)
+		hashEnvVars(hw, epp.Env)
+		hw.resources(epp.Resources)
+	}
+	if av := svc.Spec.Availability; av != nil {
+		if ro := av.Rollout; ro != nil {
+			hw.int(int64(ro.MaxSurge))
+			hw.int(int64(ro.MaxUnavailable))
+		}
+		if pdb := av.PDB; pdb != nil {
+			hw.pipe("pdb:" + pdb.MinAvailable + ":" + pdb.MaxUnavailable)
+		}
+	}
 }

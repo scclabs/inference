@@ -238,4 +238,51 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 			t.Fatalf("expected Invalid error for role.worker with groupSize=1, got: %v", err)
 		}
 	})
+
+	t.Run("rejects rollout with both maxSurge=0 and maxUnavailable=0", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-rollout-zero")
+		_ = unstructured.SetNestedMap(obj.Object, map[string]any{
+			"rollout": map[string]any{"maxSurge": int64(0), "maxUnavailable": int64(0)},
+		}, "spec", "availability")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for zero rollout bounds, got: %v", err)
+		}
+	})
+
+	t.Run("rejects leaderOnly sidecar port with exposeTarget=All", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-leaderonly-expose-all")
+		_ = unstructured.SetNestedSlice(obj.Object, []any{
+			map[string]any{
+				"name":       "proxy",
+				"image":      "ghcr.io/llm-d/proxy:v1",
+				"leaderOnly": true,
+				"ports": []any{
+					map[string]any{
+						"name":          "p",
+						"containerPort": int64(9095),
+						"expose":        true,
+						"exposeTarget":  "All",
+					},
+				},
+			},
+		}, "spec", "sidecars")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for leaderOnly sidecar exposeTarget=All, got: %v", err)
+		}
+	})
+
+	t.Run("rejects multi-role deployment naming role workers when headlessService=true", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment_pd_router.yaml"))
+		obj.SetName("invalid-workers-role-headless")
+		_ = unstructured.SetNestedField(obj.Object, true, "spec", "headlessService")
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		roles[0].(map[string]any)["name"] = "workers"
+		unstructured.RemoveNestedField(obj.Object, "spec", "volumes")
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for multi-role 'workers' with headlessService=true, got: %v", err)
+		}
+	})
 }

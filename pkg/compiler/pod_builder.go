@@ -108,6 +108,9 @@ type RenderOptions struct {
 	DefaultWorkerMemory string
 	// DefaultShmSize sets fallback /dev/shm sizeLimit when memory is omitted (default "8Gi").
 	DefaultShmSize string
+	// RequireNonRoot enforces PodSecurityContext.RunAsNonRoot=true on workload Pods
+	// when cluster security policy mandates non-root execution.
+	RequireNonRoot bool
 }
 
 // EffectiveServingPorts returns deduplicated positive ports from spec.servingPorts,
@@ -142,93 +145,341 @@ func IsWorkloadRole(role string) bool {
 // RevisionHash computes a deterministic 8-hex-char revision tag covering all
 // Pod-template-impacting fields for rollout tracking.
 func RevisionHash(svc *v1.InferenceDeployment) string {
-	h := sha256.New()
-	writePipe := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{'|'})
-	}
-	writeInt := func(v int64) {
-		var numBuf [24]byte
-		_, _ = h.Write(strconv.AppendInt(numBuf[:0], v, 10))
-		_, _ = h.Write([]byte{'|'})
-	}
-	writeStrList := func(items []string) {
-		for _, item := range items {
-			_, _ = h.Write([]byte(item))
-			_, _ = h.Write([]byte{'\x1f'})
-		}
-		_, _ = h.Write([]byte{'|'})
-	}
-	writeRes := func(res corev1.ResourceList) {
-		if len(res) == 0 {
-			writePipe("")
-			return
-		}
-		keys := make([]string, 0, len(res))
-		for k := range res {
-			keys = append(keys, string(k))
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			q := res[corev1.ResourceName(k)]
-			writePipe(k + "=" + q.String())
-		}
-	}
-
+	hw := newRevisionHasher()
 	for _, p := range EffectiveServingPorts(svc) {
-		writeInt(int64(p))
+		hw.int(int64(p))
 	}
-	writePipe("|")
-	writePipe(svc.Spec.PriorityClassName)
-	for _, c := range svc.Spec.InitContainers {
-		writePipe("init:" + c.Name + ":" + c.Image + ":" + c.Script)
-		writeStrList(c.Command)
-		writeStrList(c.Args)
+	hw.pipe("|")
+	hashTopLevelPodSpec(&hw, svc)
+	for i := range svc.Spec.InitContainers {
+		hw.pipe("init")
+		hashAuxContainer(&hw, &svc.Spec.InitContainers[i])
 	}
-	for _, sc := range svc.Spec.Sidecars {
-		writePipe("sidecar:" + sc.Name + ":" + sc.Image + ":" + sc.Script)
-		writeStrList(sc.Command)
-		writeStrList(sc.Args)
+	for i := range svc.Spec.Sidecars {
+		sc := &svc.Spec.Sidecars[i]
+		hw.pipe("sidecar")
+		hashAuxContainer(&hw, &sc.AuxContainerSpec)
+		hashPortSpecs(&hw, sc.Ports)
+		hashProbe(&hw, sc.ReadyCheck)
 	}
-	for _, vol := range svc.Spec.Volumes {
-		writePipe("vol:" + vol.Name + ":" + vol.MountPath + ":" + vol.SubPath)
-		if vol.Image != nil {
-			writePipe("img:" + vol.Image.Reference)
-		}
-		if vol.PersistentVolumeClaim != nil {
-			writePipe("pvc:" + vol.PersistentVolumeClaim.ClaimName)
-		}
+	for i := range svc.Spec.Volumes {
+		hashVolumeSpec(&hw, &svc.Spec.Volumes[i])
 	}
 	for i := range svc.Spec.Roles {
-		r := &svc.Spec.Roles[i]
-		writePipe("role:" + r.Name + ":" + r.Image + ":" + string(r.ImagePullPolicy))
-		writeInt(int64(r.EffectiveGroupSize()))
-		if r.Ingress != nil && *r.Ingress {
-			writePipe("in:1")
-		} else {
-			writePipe("in:0")
+		hashRolePodSpec(&hw, &svc.Spec.Roles[i])
+	}
+	return hw.sum8Hex()
+}
+
+type revisionHasher struct {
+	d      hashWriter
+	numBuf [24]byte
+}
+
+type hashWriter interface {
+	Write([]byte) (int, error)
+	Sum([]byte) []byte
+}
+
+func newRevisionHasher() revisionHasher {
+	return revisionHasher{d: sha256.New()}
+}
+
+func (r *revisionHasher) pipe(s string) {
+	_, _ = r.d.Write([]byte(s))
+	_, _ = r.d.Write([]byte{'|'})
+}
+
+func (r *revisionHasher) int(v int64) {
+	_, _ = r.d.Write(strconv.AppendInt(r.numBuf[:0], v, 10))
+	_, _ = r.d.Write([]byte{'|'})
+}
+
+func (r *revisionHasher) flag(b bool) {
+	if b {
+		r.pipe("1")
+		return
+	}
+	r.pipe("0")
+}
+
+func (r *revisionHasher) optInt64(p *int64) {
+	if p == nil {
+		r.pipe("")
+		return
+	}
+	r.int(*p)
+}
+
+func (r *revisionHasher) optInt32(p *int32) {
+	if p == nil {
+		r.pipe("")
+		return
+	}
+	r.int(int64(*p))
+}
+
+func (r *revisionHasher) optBool(p *bool) {
+	if p == nil {
+		r.pipe("")
+		return
+	}
+	r.flag(*p)
+}
+
+func (r *revisionHasher) strList(items []string) {
+	for _, item := range items {
+		_, _ = r.d.Write([]byte(item))
+		_, _ = r.d.Write([]byte{'\x1f'})
+	}
+	_, _ = r.d.Write([]byte{'|'})
+}
+
+func (r *revisionHasher) sortedSet(items []string) {
+	if len(items) == 0 {
+		r.pipe("")
+		return
+	}
+	cp := slices.Clone(items)
+	slices.Sort(cp)
+	r.strList(cp)
+}
+
+func (r *revisionHasher) strMap(m map[string]string) {
+	if len(m) == 0 {
+		r.pipe("")
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		r.pipe(k + "=" + m[k])
+	}
+}
+
+func (r *revisionHasher) resources(res corev1.ResourceList) {
+	if len(res) == 0 {
+		r.pipe("")
+		return
+	}
+	keys := make([]string, 0, len(res))
+	for k := range res {
+		keys = append(keys, string(k))
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		q := res[corev1.ResourceName(k)]
+		r.pipe(k + "=" + q.String())
+	}
+}
+
+func (r *revisionHasher) sum8Hex() string {
+	var sum [sha256.Size]byte
+	r.d.Sum(sum[:0])
+	return hex.EncodeToString(sum[:4])
+}
+
+func hashTopLevelPodSpec(hw *revisionHasher, svc *v1.InferenceDeployment) {
+	hw.pipe(svc.Spec.PriorityClassName)
+	for _, ips := range svc.Spec.ImagePullSecrets {
+		hw.pipe("ips:" + ips.Name)
+	}
+	if sc := svc.Spec.SecurityContext; sc != nil {
+		hw.pipe("sc")
+		hw.optInt64(sc.RunAsUser)
+		hw.optInt64(sc.RunAsGroup)
+		hw.optInt64(sc.FSGroup)
+		hw.optBool(sc.RunAsNonRoot)
+	} else {
+		hw.pipe("sc:nil")
+	}
+	if av := svc.Spec.Availability; av != nil {
+		hw.optInt64(av.TerminationGracePeriodSeconds)
+		hw.optInt32(av.PreStopSleepSeconds)
+	} else {
+		hw.pipe("av:nil")
+	}
+	if gs := svc.Spec.GangScheduling; gs != nil {
+		hw.pipe("gs:" + gs.Provider + ":" + gs.SchedulerName + ":" + gs.Queue)
+	} else {
+		hw.pipe("gs:nil")
+	}
+}
+
+func hashAuxContainer(hw *revisionHasher, c *v1.AuxContainerSpec) {
+	hw.pipe(c.Name + ":" + c.Image + ":" + c.Script)
+	hw.strList(c.Command)
+	hw.strList(c.Args)
+	hw.optBool(c.ShareVolumes)
+	hw.flag(c.LeaderOnly)
+	hw.sortedSet(c.Roles)
+	hw.resources(c.Resources)
+	hashEnvVars(hw, c.Env)
+	hashEnvFrom(hw, c.EnvFrom)
+}
+
+func hashVolumeSpec(hw *revisionHasher, vol *v1.VolumeSpec) {
+	hw.pipe("vol:" + vol.Name + ":" + vol.MountPath + ":" + vol.SubPath)
+	hw.flag(vol.ReadOnly)
+	hw.sortedSet(vol.Roles)
+	switch {
+	case vol.Image != nil:
+		hw.pipe("img:" + vol.Image.Reference + ":" + string(vol.Image.PullPolicy))
+	case vol.PersistentVolumeClaim != nil:
+		hw.pipe("pvc:" + vol.PersistentVolumeClaim.ClaimName)
+		hw.flag(vol.PersistentVolumeClaim.ReadOnly)
+	case vol.EmptyDir != nil:
+		sz := ""
+		if vol.EmptyDir.SizeLimit != nil {
+			sz = vol.EmptyDir.SizeLimit.String()
 		}
-		if r.HostNetwork {
-			writePipe("hn:1")
+		hw.pipe("ed:" + string(vol.EmptyDir.Medium) + ":" + sz)
+	case vol.ConfigMap != nil:
+		hw.pipe("cm:" + vol.ConfigMap.Name)
+		hw.optInt32(vol.ConfigMap.DefaultMode)
+		hw.optBool(vol.ConfigMap.Optional)
+		hashKeyToPaths(hw, vol.ConfigMap.Items)
+	case vol.Secret != nil:
+		hw.pipe("sec:" + vol.Secret.SecretName)
+		hw.optInt32(vol.Secret.DefaultMode)
+		hw.optBool(vol.Secret.Optional)
+		hashKeyToPaths(hw, vol.Secret.Items)
+	case vol.CSI != nil:
+		hw.pipe("csi:" + vol.CSI.Driver)
+		hw.optBool(vol.CSI.ReadOnly)
+		if vol.CSI.FSType != nil {
+			hw.pipe(*vol.CSI.FSType)
 		}
-		writePipe(r.ResourceClaimTemplateName)
-		writeRes(r.Resources)
-		writeStrList(r.Command)
-		writeStrList(r.Args)
-		writePipe(r.Script)
-		if r.Worker != nil {
-			writeStrList(r.Worker.Command)
-			writeStrList(r.Worker.Args)
-			writePipe(r.Worker.Script)
+		if vol.CSI.NodePublishSecretRef != nil {
+			hw.pipe(vol.CSI.NodePublishSecretRef.Name)
 		}
-		for _, ev := range r.Env {
-			writePipe(ev.Name + "=" + ev.Value)
+		hw.strMap(vol.CSI.VolumeAttributes)
+	}
+}
+
+func hashKeyToPaths(hw *revisionHasher, items []corev1.KeyToPath) {
+	for _, it := range items {
+		hw.pipe(it.Key + "->" + it.Path)
+		hw.optInt32(it.Mode)
+	}
+}
+
+func hashRolePodSpec(hw *revisionHasher, r *v1.RoleSpec) {
+	hw.pipe("role:" + r.Name + ":" + r.Image + ":" + string(r.ImagePullPolicy))
+	hw.int(int64(r.EffectiveGroupSize()))
+	hw.flag(r.Ingress != nil && *r.Ingress)
+	hw.flag(r.HostNetwork)
+	hw.pipe(r.WorkingDir)
+	hw.pipe(r.ShmRatio)
+	if r.RuntimeClassName != nil {
+		hw.pipe(*r.RuntimeClassName)
+	} else {
+		hw.pipe("")
+	}
+	hw.pipe(r.ResourceClaimTemplateName)
+	hw.resources(r.Resources)
+	hw.strList(r.Command)
+	hw.strList(r.Args)
+	hw.pipe(r.Script)
+	if r.Worker != nil {
+		hw.strList(r.Worker.Command)
+		hw.strList(r.Worker.Args)
+		hw.pipe(r.Worker.Script)
+	}
+	hashPortSpecs(hw, r.Ports)
+	hashEnvVars(hw, r.Env)
+	hashEnvFrom(hw, r.EnvFrom)
+	hashProbe(hw, r.StartupProbe)
+	hashProbe(hw, r.ReadinessProbe)
+	hashProbe(hw, r.LivenessProbe)
+	hw.strMap(r.NodeSelector)
+	hashTolerations(hw, r.Tolerations)
+	hw.strMap(r.PodLabels)
+	hw.strMap(r.PodAnnotations)
+}
+
+func hashPortSpecs(hw *revisionHasher, ports []v1.ContainerPortSpec) {
+	for _, p := range ports {
+		hw.pipe(p.Name + ":" + string(p.Protocol) + ":" + p.AppProtocol + ":" + string(p.ExposeTarget))
+		hw.int(int64(p.ContainerPort))
+		hw.flag(p.Expose)
+	}
+}
+
+func hashEnvVars(hw *revisionHasher, envs []corev1.EnvVar) {
+	for _, ev := range envs {
+		hw.pipe(ev.Name + "=" + ev.Value)
+		if vf := ev.ValueFrom; vf != nil {
+			if vf.FieldRef != nil {
+				hw.pipe("fr:" + vf.FieldRef.APIVersion + ":" + vf.FieldRef.FieldPath)
+			}
+			if vf.ResourceFieldRef != nil {
+				hw.pipe("rfr:" + vf.ResourceFieldRef.ContainerName + ":" + vf.ResourceFieldRef.Resource)
+			}
+			if vf.ConfigMapKeyRef != nil {
+				hw.pipe("cmk:" + vf.ConfigMapKeyRef.Name + ":" + vf.ConfigMapKeyRef.Key)
+				hw.optBool(vf.ConfigMapKeyRef.Optional)
+			}
+			if vf.SecretKeyRef != nil {
+				hw.pipe("sk:" + vf.SecretKeyRef.Name + ":" + vf.SecretKeyRef.Key)
+				hw.optBool(vf.SecretKeyRef.Optional)
+			}
 		}
 	}
+}
 
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return hex.EncodeToString(sum[:4])
+func hashEnvFrom(hw *revisionHasher, list []corev1.EnvFromSource) {
+	for _, ef := range list {
+		hw.pipe("ef:" + ef.Prefix)
+		if ef.ConfigMapRef != nil {
+			hw.pipe("cm:" + ef.ConfigMapRef.Name)
+			hw.optBool(ef.ConfigMapRef.Optional)
+		}
+		if ef.SecretRef != nil {
+			hw.pipe("sec:" + ef.SecretRef.Name)
+			hw.optBool(ef.SecretRef.Optional)
+		}
+	}
+}
+
+func hashProbe(hw *revisionHasher, p *v1.ProbeSpec) {
+	if p == nil {
+		hw.pipe("pr:nil")
+		return
+	}
+	switch {
+	case p.HTTPGet != nil:
+		hw.pipe("http:" + p.HTTPGet.Path + ":" + string(p.HTTPGet.Scheme))
+		hw.int(int64(p.HTTPGet.Port))
+	case p.TCPSocket != nil:
+		hw.pipe("tcp")
+		hw.int(int64(p.TCPSocket.Port))
+	case p.GRPC != nil:
+		svc := ""
+		if p.GRPC.Service != nil {
+			svc = *p.GRPC.Service
+		}
+		hw.pipe("grpc:" + svc)
+		hw.int(int64(p.GRPC.Port))
+	case p.Exec != nil:
+		hw.pipe("exec")
+		hw.strList(p.Exec.Command)
+	}
+	hw.int(int64(p.InitialDelaySeconds))
+	hw.int(int64(p.PeriodSeconds))
+	hw.int(int64(p.TimeoutSeconds))
+	hw.int(int64(p.SuccessThreshold))
+	hw.int(int64(p.FailureThreshold))
+}
+
+func hashTolerations(hw *revisionHasher, tols []corev1.Toleration) {
+	for _, t := range tols {
+		hw.pipe(t.Key + ":" + string(t.Operator) + ":" + t.Value + ":" + string(t.Effect))
+		hw.optInt64(t.TolerationSeconds)
+	}
 }
 
 func buildWorkerPodTemplate(
@@ -244,7 +495,7 @@ func buildWorkerPodTemplate(
 
 	sidecarPortNums := collectMatchingSidecarPortNums(svc, rp.Role, mn)
 	ports := buildWorkerContainerPorts(svc, rp, mn, sidecarPortNums)
-	env := buildRoleEnv(svc, rp)
+	env := buildRoleEnv(svc, rp, opts.RequireNonRoot)
 
 	var cmd, args []string
 	if mn == MultiNodeRoleWorker && rp.Worker != nil {
@@ -288,7 +539,7 @@ func buildWorkerPodTemplate(
 		AutomountServiceAccountToken:  new(false),
 		ImagePullSecrets:              slices.Clone(svc.Spec.ImagePullSecrets),
 		TerminationGracePeriodSeconds: resolveTerminationGracePeriod(svc),
-		SecurityContext:               buildPodSecurityContext(svc.Spec.SecurityContext),
+		SecurityContext:               buildPodSecurityContext(svc.Spec.SecurityContext, opts.RequireNonRoot),
 		InitContainers:                initContainers,
 		Containers:                    []corev1.Container{engineContainer},
 		Volumes:                       volumes,
@@ -337,9 +588,12 @@ func collectMatchingSidecarPortNums(
 	return out
 }
 
-func buildPodSecurityContext(sc *v1.PodSecurityContextSpec) *corev1.PodSecurityContext {
+func buildPodSecurityContext(sc *v1.PodSecurityContextSpec, requireNonRoot bool) *corev1.PodSecurityContext {
 	out := &corev1.PodSecurityContext{
 		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	if requireNonRoot {
+		out.RunAsNonRoot = new(true)
 	}
 	if sc == nil {
 		return out
@@ -438,6 +692,12 @@ func buildWorkerContainerPorts(
 			name := servingPortName(idx, sp)
 			if _, nameTaken := seenNames[name]; nameTaken {
 				name = fmt.Sprintf("srv-%d", sp)
+				for seq := 1; ; seq++ {
+					if _, clash := seenNames[name]; !clash {
+						break
+					}
+					name = fmt.Sprintf("s%d-%d", seq, sp)
+				}
 			}
 			seenNames[name] = struct{}{}
 			seenNums[key] = struct{}{}
@@ -452,7 +712,7 @@ func buildWorkerContainerPorts(
 	return ports
 }
 
-func buildRoleEnv(svc *v1.InferenceDeployment, rp RolePlan) []corev1.EnvVar {
+func buildRoleEnv(svc *v1.InferenceDeployment, rp RolePlan, requireNonRoot bool) []corev1.EnvVar {
 	userNames := make(map[string]struct{}, len(rp.Env))
 	env := make([]corev1.EnvVar, 0, len(rp.Env)+8)
 	for _, ev := range rp.Env {
@@ -472,7 +732,7 @@ func buildRoleEnv(svc *v1.InferenceDeployment, rp RolePlan) []corev1.EnvVar {
 			corev1.EnvVar{Name: "NCCL_DEBUG", Value: "WARN"},
 		)
 	}
-	if isNonRootSecurityContext(svc.Spec.SecurityContext) {
+	if requireNonRoot || isNonRootSecurityContext(svc.Spec.SecurityContext) {
 		defaults = append(defaults,
 			corev1.EnvVar{Name: "USER", Value: "inference"},
 			corev1.EnvVar{Name: "HOME", Value: "/tmp"},
@@ -491,10 +751,6 @@ func isNonRootSecurityContext(sc *v1.PodSecurityContextSpec) bool {
 		return false
 	}
 	return (sc.RunAsNonRoot != nil && *sc.RunAsNonRoot) || (sc.RunAsUser != nil && *sc.RunAsUser != 0)
-}
-
-func workloadLabels(svc *v1.InferenceDeployment, role string) map[string]string {
-	return workloadLabelsWithOptions(svc, role, RevisionHash(svc), RenderOptions{})
 }
 
 func workloadLabelsWithOptions(

@@ -173,6 +173,7 @@ type deploymentFingerprintInput struct {
 	PropagatedAnnotations map[string]string
 	EPPEnabled            bool
 	GangProvider          string
+	CRDPresenceMask       uint8
 	AutoStopped           bool
 	DefaultPromAddr       string
 	DefaultGateway        string
@@ -204,6 +205,7 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	writeInt(in.Generation)
 	writeBool(in.EPPEnabled)
 	writeStr(in.GangProvider)
+	writeInt(int64(in.CRDPresenceMask))
 	writeStr(in.DefaultPromAddr)
 	writeStr(in.DefaultGateway)
 	writeStr(in.DefaultModelHeader)

@@ -189,6 +189,16 @@ func diagnosePodContainers(pod *corev1.Pod) (string, string) {
 					fmt.Sprintf("Pod %s initContainer %s failed to start (%s): %s", pod.Name, cs.Name, w.Reason, w.Message)
 			}
 			if w.Reason == "CrashLoopBackOff" {
+				if lt := cs.LastTerminationState.Terminated; lt != nil {
+					if lt.Reason == DiagnosisCategoryOOMKilled || lt.ExitCode == 137 {
+						return DiagnosisCategoryOOMKilled,
+							fmt.Sprintf("Pod %s initContainer %s OOMKilled (exit %d) and in CrashLoopBackOff",
+								pod.Name, cs.Name, lt.ExitCode)
+					}
+					return DiagnosisCategoryInitContainerFailed,
+						fmt.Sprintf("Pod %s initContainer %s CrashLoopBackOff (last exit %d, %s): %s",
+							pod.Name, cs.Name, lt.ExitCode, lt.Reason, strings.TrimSpace(lt.Message))
+				}
 				return DiagnosisCategoryInitContainerFailed,
 					fmt.Sprintf("Pod %s initContainer %s is in CrashLoopBackOff: %s", pod.Name, cs.Name, w.Message)
 			}

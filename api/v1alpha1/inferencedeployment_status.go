@@ -51,6 +51,7 @@ const (
 	ReasonHardwareFaultIsolated    = "HardwareFaultIsolated"
 	ReasonLeaderWorkerSetCRDAbsent = "LeaderWorkerSetCRDAbsent"
 	ReasonEPPDisabled              = "EPPDisabled"
+	ReasonEPPRBACForbidden         = "EPPRBACForbidden"
 )
 
 // Starting steps reported alongside Starting phase for cold-start visibility.

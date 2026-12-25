@@ -355,3 +355,443 @@ func TestEvaluateLifecycleTTL(t *testing.T) {
 		t.Fatalf("after expiry: got %+v, want ShouldStop=true", evalExpired)
 	}
 }
+
+func TestShareVolumesExcludesSecretCredentialVolumes(t *testing.T) {
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "cred-iso", Namespace: "default"},
+		Spec: v1.InferenceDeploymentSpec{
+			Volumes: []v1.VolumeSpec{
+				{
+					Name:      "weights",
+					MountPath: "/models",
+					ReadOnly:  true,
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: "weights-pvc",
+					},
+				},
+				{
+					Name:      "api-secret",
+					MountPath: "/var/secrets/api",
+					Secret:    &corev1.SecretVolumeSource{SecretName: "tenant-api-key"},
+				},
+			},
+			InitContainers: []v1.InitContainerSpec{{
+				Name:  "warmup",
+				Image: "ghcr.io/example/warmup:v1",
+			}},
+			Sidecars: []v1.SidecarSpec{{
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:  "proxy",
+					Image: "ghcr.io/example/proxy:v1",
+				},
+			}},
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+		},
+	}
+	plan, err := Compile(svc, baseCompileInput())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	podSpec := plan.Deployments[0].Spec.Template.Spec
+
+	// Engine container must mount dshm + weights + api-secret.
+	hasEngineSecret := false
+	for _, vm := range podSpec.Containers[0].VolumeMounts {
+		if vm.Name == "api-secret" {
+			hasEngineSecret = true
+		}
+	}
+	if !hasEngineSecret {
+		t.Fatal("expected engine container to mount api-secret volume")
+	}
+
+	// InitContainer and Sidecar must share weights, but MUST NOT mount api-secret.
+	if len(podSpec.InitContainers) != 2 {
+		t.Fatalf("InitContainers len = %d, want 2", len(podSpec.InitContainers))
+	}
+	for _, aux := range podSpec.InitContainers {
+		hasWeights := false
+		for _, vm := range aux.VolumeMounts {
+			if vm.Name == "api-secret" {
+				t.Fatalf("auxiliary container %q leaked Secret volume mount api-secret", aux.Name)
+			}
+			if vm.Name == "weights" {
+				hasWeights = true
+			}
+		}
+		if !hasWeights {
+			t.Fatalf("auxiliary container %q missing non-credential shared volume weights", aux.Name)
+		}
+	}
+}
+
+func TestRequireNonRootEnforcesPodSecurityContextAndEnv(t *testing.T) {
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "nonroot-enforce", Namespace: "default"},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+		},
+	}
+	in := baseCompileInput()
+	in.RenderOptions.RequireNonRoot = true
+
+	plan, err := Compile(svc, in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	podSpec := plan.Deployments[0].Spec.Template.Spec
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.RunAsNonRoot == nil ||
+		!*podSpec.SecurityContext.RunAsNonRoot {
+		t.Fatalf("expected PodSecurityContext.RunAsNonRoot=true, got %+v", podSpec.SecurityContext)
+	}
+	foundHome := false
+	for _, ev := range podSpec.Containers[0].Env {
+		if ev.Name == "HOME" && ev.Value == "/tmp" {
+			foundHome = true
+		}
+	}
+	if !foundHome {
+		t.Fatalf("expected non-root HOME=/tmp env injection, got %+v", podSpec.Containers[0].Env)
+	}
+}
+
+func TestDerivedTopologyAndPortCollisionValidation(t *testing.T) {
+	tr := true
+	cases := []struct {
+		name   string
+		build  func() *v1.InferenceDeployment
+		errSub string
+	}{
+		{
+			name: "multi-role workers collides with headlessService",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "rl-demo", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						HeadlessService: true,
+						Roles: []v1.RoleSpec{
+							{Name: "router", Ingress: &tr, Image: "vllm/vllm-openai:v0.9.2"},
+							{Name: "workers", Image: "vllm/vllm-openai:v0.9.2"},
+						},
+					},
+				}
+			},
+			errSub: "collides with headless workers Service",
+		},
+		{
+			name: "single-role exposed port epp collides with EPP Service",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "svc1", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						Roles: []v1.RoleSpec{{
+							Name:  "serving",
+							Image: "vllm/vllm-openai:v0.9.2",
+							Ports: []v1.ContainerPortSpec{{Name: "epp", ContainerPort: 9091, Expose: true}},
+						}},
+					},
+				}
+			},
+			errSub: "collides with EPP Service",
+		},
+		{
+			name: "multi-role exposed port collides with sibling role Service",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "pd", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						Roles: []v1.RoleSpec{
+							{Name: "foo-bar", Ingress: &tr, Image: "vllm/vllm-openai:v0.9.2"},
+							{
+								Name:  "foo",
+								Image: "vllm/vllm-openai:v0.9.2",
+								Ports: []v1.ContainerPortSpec{{Name: "bar", ContainerPort: 9100, Expose: true}},
+							},
+						},
+					},
+				}
+			},
+			errSub: "collides with spec.roles[0] Service",
+		},
+		{
+			name: "overlong metadata.name exceeds 63-char derived Service limit",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						Namespace: "default",
+					},
+					Spec: v1.InferenceDeploymentSpec{
+						Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+					},
+				}
+			},
+			errSub: "exceeds 63",
+		},
+		{
+			name: "role port collides with matching sidecar port",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "port-clash", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						Sidecars: []v1.SidecarSpec{{
+							AuxContainerSpec: v1.AuxContainerSpec{Name: "sc", Image: "ghcr.io/x/sc:v1"},
+							Ports:            []v1.ContainerPortSpec{{Name: "sc-m", ContainerPort: 9090}},
+						}},
+						Roles: []v1.RoleSpec{{
+							Name:  "serving",
+							Image: "vllm/vllm-openai:v0.9.2",
+							Ports: []v1.ContainerPortSpec{{Name: "m", ContainerPort: 9090}},
+						}},
+					},
+				}
+			},
+			errSub: "collides on role",
+		},
+		{
+			name: "leaderOnly sidecar cannot exposeTarget=All",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "lo-all", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						Sidecars: []v1.SidecarSpec{{
+							AuxContainerSpec: v1.AuxContainerSpec{
+								Name:       "sc",
+								Image:      "ghcr.io/x/sc:v1",
+								LeaderOnly: true,
+							},
+							Ports: []v1.ContainerPortSpec{{
+								Name:          "p",
+								ContainerPort: 9095,
+								Expose:        true,
+								ExposeTarget:  v1.PortExposeTargetAll,
+							}},
+						}},
+						Roles: []v1.RoleSpec{{Name: "serving", GroupSize: 2, Image: "vllm/vllm-openai:v0.9.2"}},
+					},
+				}
+			},
+			errSub: "cannot be All when leaderOnly=true",
+		},
+		{
+			name: "rollout with both maxSurge=0 and maxUnavailable=0 rejected",
+			build: func() *v1.InferenceDeployment {
+				return &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "zero-ro", Namespace: "default"},
+					Spec: v1.InferenceDeploymentSpec{
+						Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+						Availability: &v1.AvailabilitySpec{
+							Rollout: &v1.RolloutSpec{MaxSurge: 0, MaxUnavailable: 0},
+						},
+					},
+				}
+			},
+			errSub: "maxSurge > 0 or maxUnavailable > 0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateInferenceDeployment(tc.build())
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.errSub)
+			}
+		})
+	}
+}
+
+func TestRevisionHashAndFallbackPlanHashSensitivity(t *testing.T) {
+	base := func() *v1.InferenceDeployment {
+		rep := int32(1)
+		uid := int64(1000)
+		return &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "hash-demo", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				SecurityContext: &v1.PodSecurityContextSpec{RunAsUser: &uid},
+				Volumes: []v1.VolumeSpec{{
+					Name:      "cfg",
+					MountPath: "/etc-app",
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "cm-v1"},
+					},
+				}},
+				Sidecars: []v1.SidecarSpec{{
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:  "sc",
+						Image: "ghcr.io/x/sc:v1",
+						Env:   []corev1.EnvVar{{Name: "MODE", Value: "a"}},
+					},
+				}},
+				Roles: []v1.RoleSpec{{
+					Name:     "serving",
+					Replicas: &rep,
+					Image:    "vllm/vllm-openai:v0.9.2",
+					Env: []corev1.EnvVar{{
+						Name: "TOKEN",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "sec-v1"},
+								Key:                  "token",
+							},
+						},
+					}},
+					NodeSelector: map[string]string{"zone": "a"},
+				}},
+				Availability: &v1.AvailabilitySpec{
+					PDB: &v1.PDBSpec{MinAvailable: "1"},
+				},
+			},
+		}
+	}
+
+	origRev := RevisionHash(base())
+	revMutations := []struct {
+		name   string
+		mutate func(*v1.InferenceDeployment)
+	}{
+		{"securityContext.runAsUser", func(s *v1.InferenceDeployment) { u := int64(2000); s.Spec.SecurityContext.RunAsUser = &u }},
+		{"volumes.configMap.name", func(s *v1.InferenceDeployment) { s.Spec.Volumes[0].ConfigMap.Name = "cm-v2" }},
+		{"sidecars.env", func(s *v1.InferenceDeployment) { s.Spec.Sidecars[0].Env[0].Value = "b" }},
+		{"roles.env.secretKeyRef", func(s *v1.InferenceDeployment) { s.Spec.Roles[0].Env[0].ValueFrom.SecretKeyRef.Name = "sec-v2" }},
+		{"roles.nodeSelector", func(s *v1.InferenceDeployment) { s.Spec.Roles[0].NodeSelector["zone"] = "b" }},
+		{"roles.readinessProbe", func(s *v1.InferenceDeployment) {
+			s.Spec.Roles[0].ReadinessProbe = &v1.ProbeSpec{TCPSocket: &v1.TCPSocketProbeSpec{Port: 8000}}
+		}},
+	}
+	for _, m := range revMutations {
+		cand := base()
+		m.mutate(cand)
+		if got := RevisionHash(cand); got == origRev {
+			t.Errorf("RevisionHash did not change after mutating %s (%s)", m.name, got)
+		}
+	}
+
+	// SDK Compile without external PlanFingerprint must update AnnotationSpecHash on non-template changes.
+	in := baseCompileInput()
+	p1, err := Compile(base(), in)
+	if err != nil {
+		t.Fatalf("Compile p1: %v", err)
+	}
+	scaled := base()
+	rep3 := int32(3)
+	scaled.Spec.Roles[0].Replicas = &rep3
+	scaled.Spec.Availability.PDB.MinAvailable = "2"
+	p2, err := Compile(scaled, in)
+	if err != nil {
+		t.Fatalf("Compile p2: %v", err)
+	}
+	if p1.Deployments[0].Annotations[v1.AnnotationSpecHash] == p2.Deployments[0].Annotations[v1.AnnotationSpecHash] {
+		t.Error("expected Deployment AnnotationSpecHash to change when replicas changed")
+	}
+	if p1.PDBs[0].Annotations[v1.AnnotationSpecHash] == p2.PDBs[0].Annotations[v1.AnnotationSpecHash] {
+		t.Error("expected PDB AnnotationSpecHash to change when PDB minAvailable changed")
+	}
+}
+
+func TestGangMinResourcesAndCustomLabelPropagation(t *testing.T) {
+	tr := true
+	prio := int32(50)
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gang-exact",
+			Namespace: "default",
+			Labels:    map[string]string{"tenant.example.io/team": "alpha"},
+		},
+		Spec: v1.InferenceDeploymentSpec{
+			HeadlessService: true,
+			Sidecars: []v1.SidecarSpec{{
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:       "leader-proxy",
+					Image:      "ghcr.io/llm-d/proxy:v1",
+					LeaderOnly: true,
+				},
+				Ports: []v1.ContainerPortSpec{{Name: "admin", ContainerPort: 9099}},
+			}},
+			Roles: []v1.RoleSpec{
+				{
+					Name:      "prefill",
+					Ingress:   &tr,
+					GroupSize: 1,
+					Image:     "vllm/vllm-openai:v0.9.2",
+				},
+				{
+					Name:      "decode",
+					Ingress:   &tr,
+					GroupSize: 2,
+					Image:     "vllm/vllm-openai:v0.9.2",
+					Autoscaling: &v1.AutoscalingSpec{
+						MaxReplicas: 4,
+						Triggers:    []v1.KEDATriggerSpec{{Type: "cpu", Metadata: map[string]string{"value": "80"}}},
+					},
+				},
+			},
+			EPP:            &v1.EPPSpec{Enabled: &tr, Priority: &prio},
+			GangScheduling: &v1.GangSchedulingSpec{Provider: "volcano"},
+			Availability:   &v1.AvailabilitySpec{PDB: &v1.PDBSpec{MinAvailable: "1"}},
+		},
+	}
+
+	in := baseCompileInput()
+	in.RenderOptions.DefaultWorkerCPU = "4"
+	in.RenderOptions.DefaultWorkerMemory = "16Gi"
+	in.RenderOptions.PropagateLabelPrefixes = []string{"tenant.example.io/"}
+
+	plan, err := Compile(svc, in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// 3 pods total: prefill (4.5 CPU, 17Gi) + decode Leader (4.5 CPU, 17Gi) + decode Worker (4 CPU, 16Gi without leaderOnly sidecar)
+	// Total CPU = 13 CPU, Total Memory = 50Gi!
+	minRes, _, _ := unstructured.NestedStringMap(plan.PodGroup.Object, "spec", "minResources")
+	gotCPU := resource.MustParse(minRes["cpu"])
+	gotMem := resource.MustParse(minRes["memory"])
+	if !gotCPU.Equal(resource.MustParse("13")) {
+		t.Fatalf("PodGroup minResources[cpu] = %s, want 13", gotCPU.String())
+	}
+	if !gotMem.Equal(resource.MustParse("50Gi")) {
+		t.Fatalf("PodGroup minResources[memory] = %s, want 50Gi", gotMem.String())
+	}
+
+	// Custom PropagateLabelPrefixes must reach PodGroup, InferencePool, InferenceObjective, ScaledObject, and PDB,
+	// and DeepCopy on rendered Unstructured objects must never panic on non-JSON map types.
+	for _, u := range []*unstructured.Unstructured{
+		plan.PodGroup, plan.InferencePool, plan.InferenceObjective, plan.ScaledObjects[0],
+	} {
+		cp := u.DeepCopy()
+		if cp.GetLabels()["tenant.example.io/team"] != "alpha" {
+			t.Errorf("%s missing propagated label tenant.example.io/team=alpha: %v", u.GetKind(), cp.GetLabels())
+		}
+	}
+	if plan.PDBs[0].Labels["tenant.example.io/team"] != "alpha" {
+		t.Errorf("PDB missing propagated label: %v", plan.PDBs[0].Labels)
+	}
+
+	// Sidecar port 9099 must be included on internal role Service and headless workers Service.
+	foundOnDecodeSvc, foundOnWorkersSvc := false, false
+	for _, s := range plan.Services {
+		switch s.Name {
+		case "gang-exact-decode":
+			for _, sp := range s.Spec.Ports {
+				if sp.Port == 9099 {
+					foundOnDecodeSvc = true
+				}
+			}
+		case "gang-exact-workers":
+			for _, sp := range s.Spec.Ports {
+				if sp.Port == 9099 {
+					foundOnWorkersSvc = true
+				}
+			}
+		}
+	}
+	if !foundOnDecodeSvc || !foundOnWorkersSvc {
+		t.Fatalf("sidecar port 9099 missing: decodeSvc=%v workersSvc=%v", foundOnDecodeSvc, foundOnWorkersSvc)
+	}
+}

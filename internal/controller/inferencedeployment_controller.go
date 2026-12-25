@@ -56,6 +56,7 @@ const (
 	condWorkloadDiagnosis        = "WorkloadDiagnosis"
 	condHardwareHealth           = "HardwareHealth"
 	condExposeReady              = "ExposeReady"
+	condInferencePoolReady       = "InferencePoolReady"
 	condReasonGatewayRefRequired = "GatewayRefRequired"
 	secretValidationTTL          = 30 * time.Second
 	secretValidationMaxEntries   = 10_000
@@ -169,15 +170,26 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 
 	r.populateBaseStatus(&svc, rev, eppEnabled, desiredPods)
 
-	applyRes, fingerprintHit, err := r.syncCompiledPlan(
-		ctx, &svc, rolePlans, rev, autoStopped, effectiveStopped, eppEnabled,
+	applyRes, fp, fingerprintHit, consumedDrift, err := r.syncCompiledPlan(
+		ctx, &svc, origStatus, rolePlans, rev, autoStopped, effectiveStopped, eppEnabled,
 	)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	rollbackFingerprint := func() {
+		if fingerprintHit || r.Fingerprints == nil {
+			return
+		}
+		if consumedDrift {
+			r.Fingerprints.MarkDrift(svc.UID)
+		} else {
+			r.Fingerprints.Invalidate(svc.UID)
+		}
+	}
 
 	readiness, err := r.observeWorkloadReadiness(ctx, &svc, rolePlans)
 	if err != nil {
+		rollbackFingerprint()
 		return ctrl.Result{}, err
 	}
 	if readiness.hasAutoscaledRole {
@@ -190,6 +202,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 
 	podHealth, hwFaultSummary, err := r.reconcilePodHealthAndFaults(ctx, &svc, effectiveStopped)
 	if err != nil {
+		rollbackFingerprint()
 		return ctrl.Result{}, err
 	}
 	svc.Status.IsolatedPods = podHealth.IsolatedPods
@@ -198,8 +211,8 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	r.recordRuntimeConditions(&svc, podHealth, hwFaultSummary, origStatus)
 
 	r.updateServiceStatus(
-		&svc, eppEnabled, !fingerprintHit, applyRes.poolApplied, applyRes.poolErr,
-		readiness, desiredPods, podHealth, autoStopped, autoStopReason, autoStopMsg, now,
+		&svc, origStatus, eppEnabled, !fingerprintHit, applyRes,
+		readiness, desiredPods, podHealth, hwFaultSummary, autoStopped, autoStopReason, autoStopMsg, now,
 	)
 
 	if !effectiveStopped {
@@ -211,7 +224,11 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	r.emitPhaseChangeObservability(&svc, origStatus, now)
 
 	if err := patchDeploymentStatus(ctx, r.Client, origObj, &svc); err != nil {
+		rollbackFingerprint()
 		return ctrl.Result{}, err
+	}
+	if !fingerprintHit && applyRes.poolErr == nil && r.Fingerprints != nil {
+		r.Fingerprints.Set(svc.UID, fp)
 	}
 	if !equalServiceStatus(origStatus, &svc.Status) {
 		log.V(1).Info("Updated InferenceDeployment status", "inferencedeployment", svc.Name, "phase", svc.Status.Phase)
@@ -229,22 +246,27 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
 	rolePlans []compiler.RolePlan,
 	rev string,
 	autoStopped, effectiveStopped, eppEnabled bool,
-) (applyPlanResult, bool, error) {
-	gangProvider := r.detectGangProvider()
-	fp := r.buildDeploymentFingerprint(svc, autoStopped, eppEnabled, gangProvider)
+) (applyPlanResult, Fingerprint, bool, bool, error) {
+	detectedGang := r.detectGangProvider()
+	effectiveGangProvider := ""
+	if !r.DisableGangIntegration && !effectiveStopped && compiler.IsGangSchedulingEnabled(svc) {
+		effectiveGangProvider = r.resolveActiveGangProvider(svc, detectedGang)
+	}
+	fp := r.buildDeploymentFingerprint(svc, autoStopped, eppEnabled, effectiveGangProvider)
 	drifted := r.Fingerprints.ConsumeDrift(svc.UID)
 	fingerprintHit := !drifted && r.Fingerprints != nil && r.Fingerprints.Matches(svc.UID, fp)
 
 	if fingerprintHit {
-		r.preserveFingerprintHitStatus(svc, effectiveStopped)
-		return applyPlanResult{}, true, nil
+		r.preserveFingerprintHitStatus(svc, origStatus, effectiveStopped)
+		return applyPlanResult{}, fp, true, false, nil
 	}
 
 	applyRes, err := r.compileAndApplyPlan(
-		ctx, svc, rolePlans, rev, fp.Hex(), gangProvider, effectiveStopped, drifted,
+		ctx, svc, rolePlans, rev, fp.Hex(), effectiveGangProvider, effectiveStopped, drifted,
 	)
 	if err != nil {
 		if drifted {
@@ -252,32 +274,27 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 		} else {
 			r.Fingerprints.Invalidate(svc.UID)
 		}
-		return applyPlanResult{}, false, err
+		return applyPlanResult{}, fp, false, drifted, err
 	}
 	if !applyRes.poolApplied {
 		svc.Status.InferencePoolName = ""
 	}
-	svc.Status.Endpoints = applyRes.endpoints
-	if applyRes.poolErr == nil {
-		r.Fingerprints.Set(svc.UID, fp)
+	if applyRes.eppForbiddenErr != nil {
+		svc.Status.EPPServiceEndpoint = ""
 	}
+	svc.Status.Endpoints = applyRes.endpoints
 	r.updateExposeStatus(svc, effectiveStopped, applyRes)
-	return applyRes, false, nil
+	return applyRes, fp, false, drifted, nil
 }
 
 func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	rolePlans []compiler.RolePlan,
-	rev, planFP, gangProvider string,
+	rev, planFP, effectiveGangProvider string,
 	effectiveStopped, forceReapply bool,
 ) (applyPlanResult, error) {
 	autoscaledWorkloads := r.detectAutoscaledWorkloads(rolePlans)
-
-	effectiveGangProvider := ""
-	if !r.DisableGangIntegration && !effectiveStopped && compiler.IsGangSchedulingEnabled(svc) {
-		effectiveGangProvider = r.resolveActiveGangProvider(svc, gangProvider)
-	}
 
 	renderOpts := compiler.RenderOptions{
 		GangProvider:                effectiveGangProvider,
@@ -288,9 +305,10 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultWorkerCPU:            r.DefaultWorkerCPU,
 		DefaultWorkerMemory:         r.DefaultWorkerMemory,
 		DefaultShmSize:              r.DefaultShmSize,
+		RequireNonRoot:              r.SecurityPolicy.RequireNonRoot,
 	}
 
-	plan, err := compiler.Compile(svc, compiler.CompileInput{
+	compileIn := compiler.CompileInput{
 		RenderOptions:               renderOpts,
 		DefaultEPPEnabled:           r.DefaultEPPEnabled,
 		DefaultGatewayName:          r.DefaultGatewayName,
@@ -308,18 +326,17 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		ExistingAutoscaledWorkloads: autoscaledWorkloads,
 		PrecomputedRolePlans:        rolePlans,
 		PrecomputedRevision:         rev,
-	})
+	}
+
+	plan, err := compiler.Compile(svc, compileIn)
 	if err != nil {
 		return applyPlanResult{}, err
 	}
 
-	return r.applyCompiledPlan(ctx, svc, plan, forceReapply, effectiveStopped)
+	return r.applyCompiledPlan(ctx, svc, plan, compileIn, forceReapply, effectiveStopped)
 }
 
-func (r *InferenceDeploymentReconciler) hasKEDAGVKInstalled(gvk schema.GroupVersionKind) bool {
-	if r.DisableKEDAIntegration {
-		return false
-	}
+func (r *InferenceDeploymentReconciler) hasGVKInstalled(gvk schema.GroupVersionKind) bool {
 	if r.RESTMapper != nil {
 		_, err := r.RESTMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 		return err == nil
@@ -328,6 +345,40 @@ func (r *InferenceDeploymentReconciler) hasKEDAGVKInstalled(gvk schema.GroupVers
 		return r.Scheme.Recognizes(gvk)
 	}
 	return false
+}
+
+func (r *InferenceDeploymentReconciler) hasKEDAGVKInstalled(gvk schema.GroupVersionKind) bool {
+	if r.DisableKEDAIntegration {
+		return false
+	}
+	return r.hasGVKInstalled(gvk)
+}
+
+func (r *InferenceDeploymentReconciler) installedOptionalCRDMask() uint8 {
+	var mask uint8
+	if !r.DisableLWSIntegration && r.hasGVKInstalled(compiler.LeaderWorkerSetGVK) {
+		mask |= 1 << 0
+	}
+	if !r.DisableGangIntegration {
+		if r.hasGVKInstalled(compiler.VolcanoPodGroupGVK) {
+			mask |= 1 << 1
+		}
+		if r.hasGVKInstalled(compiler.SchedulerPluginsPodGroupGVK) {
+			mask |= 1 << 2
+		}
+	}
+	if !r.DisableGatewayIntegration {
+		if r.hasGVKInstalled(compiler.InferencePoolGVK) {
+			mask |= 1 << 3
+		}
+		if r.hasGVKInstalled(compiler.HTTPRouteGVK) {
+			mask |= 1 << 4
+		}
+	}
+	if !r.DisableKEDAIntegration && r.hasGVKInstalled(compiler.ScaledObjectGVK) {
+		mask |= 1 << 5
+	}
+	return mask
 }
 
 func (r *InferenceDeploymentReconciler) detectAutoscaledWorkloads(plans []compiler.RolePlan) map[string]bool {
@@ -407,7 +458,7 @@ func (r *InferenceDeploymentReconciler) recordSecretValidation(uid types.UID, ge
 	if r.secretValidated == nil {
 		r.secretValidated = make(map[types.UID]secretValidationEntry)
 	}
-	if len(r.secretValidated) >= secretValidationMaxEntries {
+	if _, exists := r.secretValidated[uid]; !exists && len(r.secretValidated) >= secretValidationMaxEntries {
 		for k, v := range r.secretValidated {
 			if !now.Before(v.expiresAt) || len(r.secretValidated) >= secretValidationMaxEntries {
 				delete(r.secretValidated, k)
@@ -502,6 +553,7 @@ func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 		PropagatedAnnotations: propAnnotations,
 		EPPEnabled:            eppEnabled,
 		GangProvider:          gangProvider,
+		CRDPresenceMask:       r.installedOptionalCRDMask(),
 		AutoStopped:           autoStopped,
 		DefaultPromAddr:       r.DefaultPrometheusAddress,
 		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
@@ -533,8 +585,20 @@ func filterPrefixedMap(in map[string]string, prefixes, defaults []string) map[st
 
 func (r *InferenceDeploymentReconciler) preserveFingerprintHitStatus(
 	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
 	effectiveStopped bool,
 ) {
+	if origStatus != nil {
+		if c := meta.FindStatusCondition(origStatus.Conditions, condInferencePoolReady); c != nil {
+			switch c.Reason {
+			case "InferencePoolCRDAbsent":
+				svc.Status.InferencePoolName = ""
+			case v1.ReasonEPPRBACForbidden:
+				svc.Status.InferencePoolName = ""
+				svc.Status.EPPServiceEndpoint = ""
+			}
+		}
+	}
 	if svc.Spec.Expose == nil || effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
@@ -556,11 +620,11 @@ func (r *InferenceDeploymentReconciler) reconcilePodHealthAndFaults(
 	if err != nil {
 		return PodHealthSummary{}, "", err
 	}
-	podHealth := DiagnoseServicePods(pods)
 	isolatedCount, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
 	if err != nil {
 		return PodHealthSummary{}, "", err
 	}
+	podHealth := DiagnoseServicePods(pods)
 	if isolatedCount > podHealth.IsolatedPods {
 		podHealth.IsolatedPods = isolatedCount
 	}

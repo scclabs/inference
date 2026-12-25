@@ -386,7 +386,11 @@ func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 			newReady, _, _ := unstructured.NestedInt64(newU.Object, "status", "readyReplicas")
 			oldUpd, _, _ := unstructured.NestedInt64(oldU.Object, "status", "updatedReplicas")
 			newUpd, _, _ := unstructured.NestedInt64(newU.Object, "status", "updatedReplicas")
-			return oldReady != newReady || oldUpd != newUpd
+			oldRep, _, _ := unstructured.NestedInt64(oldU.Object, "status", "replicas")
+			newRep, _, _ := unstructured.NestedInt64(newU.Object, "status", "replicas")
+			oldObs, _, _ := unstructured.NestedInt64(oldU.Object, "status", "observedGeneration")
+			newObs, _, _ := unstructured.NestedInt64(newU.Object, "status", "observedGeneration")
+			return oldReady != newReady || oldUpd != newUpd || oldRep != newRep || oldObs != newObs
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

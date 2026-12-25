@@ -34,7 +34,7 @@ webhook:
   timeoutSeconds: 10
 
 # Endpoint Picker (EPP) default behavior when spec.epp.enabled is omitted.
-# Setting defaultEnabled=false omits roles/rolebindings/serviceaccounts write RBAC unless overridden.
+# Disabling integrations.gateway.enabled omits Dedicated EPP roles/rolebindings/serviceaccounts RBAC.
 epp:
   defaultEnabled: true
 

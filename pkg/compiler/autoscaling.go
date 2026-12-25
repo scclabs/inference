@@ -64,6 +64,8 @@ func IsScaleToZeroEnabled(svc *v1.InferenceDeployment) bool {
 func renderScaledObjectsFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
 	defaultPromAddr string,
 	effectiveStopped bool,
 ) []*unstructured.Unstructured {
@@ -76,7 +78,7 @@ func renderScaledObjectsFromPlans(
 			continue
 		}
 		objName := scaledObjectNameForPlan(svc.Name, rp)
-		if so := renderScaledObject(svc, rp, objName, rp.Autoscaling, defaultPromAddr); so != nil {
+		if so := renderScaledObject(svc, rp, objName, rp.Autoscaling, rev, opts, defaultPromAddr); so != nil {
 			out = append(out, so)
 		}
 	}
@@ -88,6 +90,8 @@ func renderScaledObject(
 	rp RolePlan,
 	objectName string,
 	as *v1.AutoscalingSpec,
+	rev string,
+	opts RenderOptions,
 	defaultPromAddr string,
 ) *unstructured.Unstructured {
 	if as == nil || len(as.Triggers) == 0 {
@@ -150,7 +154,7 @@ func renderScaledObject(
 		"ScaledObject",
 		objectName,
 		svc.Namespace,
-		workloadLabels(svc, rp.Role),
+		workloadLabelsWithOptions(svc, rp.Role, rev, opts),
 		specMap,
 	)
 }

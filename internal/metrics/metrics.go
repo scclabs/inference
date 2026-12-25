@@ -191,6 +191,9 @@ func NormalizeHardwareFaultReason(raw string) string {
 
 // ObserveDeploymentStatus updates Prometheus gauges for an InferenceDeployment.
 func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
+	if svc == nil || svc.Status.Phase == "" {
+		return
+	}
 	sk := deploymentMetricKey{namespace: svc.Namespace, name: svc.Name}
 	nextKey := aggregatedPhaseKey{
 		namespace: svc.Namespace,
