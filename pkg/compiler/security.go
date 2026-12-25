@@ -21,7 +21,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,11 +30,15 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-const maxCustomMetricQueryLength = 1024
+const (
+	// KEDATriggerTypePrometheus identifies the built-in KEDA Prometheus scaler.
+	KEDATriggerTypePrometheus = "prometheus"
+)
 
 var (
-	promNamespaceAnyOpRe   = regexp.MustCompile(`\b(?:exported_)?namespace\s*(=~|!=|!~|=)\s*"([^"]*)"`)
-	promExactNamespaceRe   = regexp.MustCompile(`\bnamespace\s*=\s*"([^"]+)"`)
+	// DefaultAllowedKEDATriggerTypes lists the safe built-in KEDA scalers allowed out of the box.
+	DefaultAllowedKEDATriggerTypes = []string{KEDATriggerTypePrometheus, "cron", "cpu", "memory"}
+
 	cgnatCIDR              = mustParseCIDR("100.64.0.0/10")   // Includes Alibaba Cloud metadata 100.100.100.200
 	ipv6ULACIDR            = mustParseCIDR("fc00::/7")        // Includes AWS IPv6 metadata fd00:ec2::254
 	ipv4CompatCIDR         = mustParseCIDR("::/96")           // IPv4-compatible IPv6
@@ -67,48 +70,34 @@ func mustParseCIDR(s string) *net.IPNet {
 // across both admission webhooks and controller reconciliation (defense-in-depth).
 type SecurityPolicy struct {
 	AllowedEngineImagePrefixes  []string
-	AllowedFetcherImagePrefixes []string
 	AllowedEPPImagePrefixes     []string
 	AllowedSidecarImagePrefixes []string
-	AllowedPrometheusHosts      []string
-	// AllowedCSIDrivers restricts spec.volumes[].csi.driver when
-	// EnforceCSIDriverAllowlist is true (empty list disables inline CSI).
+	// AllowedKEDATriggerTypes restricts autoscaling.triggers[].type when non-empty.
+	AllowedKEDATriggerTypes []string
+	// AllowedCSIDrivers restricts spec.volumes[].csi.driver when EnforceCSIDriverAllowlist is true.
 	AllowedCSIDrivers         []string
 	EnforceCSIDriverAllowlist bool
-	// DenyCustomPrometheusAddress rejects any per-CR spec.autoscaling.prometheusAddress override.
+	// DenyCustomPrometheusAddress rejects any per-CR prometheus trigger metadata.serverAddress override.
 	DenyCustomPrometheusAddress bool
-	// DenyCustomMetricQueries rejects any per-CR spec.autoscaling.customMetricQueries override.
-	DenyCustomMetricQueries bool
-	// DenyTenantHostNetwork rejects ANY explicit HostNetwork RDMA mode declared directly on
-	// an InferenceDeployment (regardless of whether flavorRef is set). HostNetwork may only
-	// be granted via read-only expansion of a cluster-scoped flavor AFTER policy validation.
+	// DenyTenantHostNetwork rejects explicit spec.roles[].hostNetwork=true.
 	DenyTenantHostNetwork bool
-	// RequireSecretMountLabel requires Secrets referenced by credentialsSecretRef,
-	// volumes[].secret.secretName, volumes[].csi.nodePublishSecretRef, or container env/envFrom
-	// to carry inference.scclabs.dev/allow-mount=true.
+	// RequireSecretMountLabel requires Secrets referenced by imagePullSecrets, volumes[].secret,
+	// volumes[].csi.nodePublishSecretRef, or container env/envFrom to carry inference.scclabs.dev/allow-mount=true.
 	RequireSecretMountLabel bool
 	// RequireNonRoot rejects spec.securityContext.runAsNonRoot=false or runAsUser=0.
 	RequireNonRoot bool
 }
 
-// ValidateInferenceDeploymentWithOptions validates structural, SecurityPolicy, and EngineProfile
-// capability constraints consistently across webhooks and reconcilers. It MUST be invoked on
-// the raw user InferenceDeployment BEFORE any cluster-scoped FlavorSpec is expanded.
-func ValidateInferenceDeploymentWithOptions(
-	svc *v1.InferenceDeployment,
-	policy SecurityPolicy,
-	reg *EngineProfileRegistry,
-) error {
+// ValidateInferenceDeploymentWithOptions validates structural and SecurityPolicy constraints
+// consistently across admission webhooks and reconcilers.
+func ValidateInferenceDeploymentWithOptions(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	if err := ValidateInferenceDeployment(svc); err != nil {
-		return err
-	}
-	if err := validateEngineProfileCapabilities(svc, reg); err != nil {
 		return err
 	}
 	if err := validateSecurityImages(svc, policy); err != nil {
 		return err
 	}
-	if err := validateSecurityAutoscaling(svc, policy, reg); err != nil {
+	if err := validateSecurityAutoscaling(svc, policy); err != nil {
 		return err
 	}
 	if err := validateSecurityVolumes(svc, policy); err != nil {
@@ -136,30 +125,26 @@ func validateSecurityContextPolicy(svc *v1.InferenceDeployment, policy SecurityP
 
 func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	if len(policy.AllowedEngineImagePrefixes) > 0 {
-		if img := strings.TrimSpace(svc.Spec.Engine.Image); img != "" &&
-			!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
-			return fmt.Errorf("spec.engine.image %q is not in allowed engine image prefixes", img)
-		}
 		for i, r := range svc.Spec.Roles {
 			if img := strings.TrimSpace(r.Image); img != "" &&
 				!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
 				return fmt.Errorf("spec.roles[%d].image %q is not in allowed engine image prefixes", i, img)
 			}
 		}
-		if img := strings.TrimSpace(svc.Spec.ModelSource.OCIImage); img != "" &&
-			!matchesAnyImagePrefix(img, policy.AllowedEngineImagePrefixes) {
-			return fmt.Errorf("spec.modelSource.ociImage %q is not in allowed engine image prefixes", img)
+		for i, vol := range svc.Spec.Volumes {
+			if vol.Image == nil {
+				continue
+			}
+			if ref := strings.TrimSpace(vol.Image.Reference); ref != "" &&
+				!matchesAnyImagePrefix(ref, policy.AllowedEngineImagePrefixes) {
+				return fmt.Errorf("spec.volumes[%d].image.reference %q is not in allowed engine image prefixes", i, ref)
+			}
 		}
 	}
-	fetcherImg := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
-	if fetcherImg != "" && len(policy.AllowedFetcherImagePrefixes) > 0 {
-		if !matchesAnyImagePrefix(fetcherImg, policy.AllowedFetcherImagePrefixes) {
-			return fmt.Errorf("spec.modelSource.fetcherImage %q is not in allowed image prefixes", fetcherImg)
-		}
-	}
-	if img := strings.TrimSpace(svc.Spec.RoutingAndCache.EPPImage); img != "" && len(policy.AllowedEPPImagePrefixes) > 0 {
-		if !matchesAnyImagePrefix(img, policy.AllowedEPPImagePrefixes) {
-			return fmt.Errorf("spec.routingAndCache.eppImage %q is not in allowed image prefixes", img)
+	if svc.Spec.EPP != nil && len(policy.AllowedEPPImagePrefixes) > 0 {
+		if img := strings.TrimSpace(svc.Spec.EPP.Image); img != "" &&
+			!matchesAnyImagePrefix(img, policy.AllowedEPPImagePrefixes) {
+			return fmt.Errorf("spec.epp.image %q is not in allowed EPP image prefixes", img)
 		}
 	}
 	if len(policy.AllowedSidecarImagePrefixes) > 0 {
@@ -169,8 +154,7 @@ func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) 
 			}
 		}
 		for i, sc := range svc.Spec.Sidecars {
-			img := strings.TrimSpace(sc.Image)
-			if img != "" && !matchesAnyImagePrefix(img, policy.AllowedSidecarImagePrefixes) {
+			if img := strings.TrimSpace(sc.Image); img != "" && !matchesAnyImagePrefix(img, policy.AllowedSidecarImagePrefixes) {
 				return fmt.Errorf("spec.sidecars[%d].image %q is not in allowed sidecar image prefixes", i, img)
 			}
 		}
@@ -178,46 +162,22 @@ func validateSecurityImages(svc *v1.InferenceDeployment, policy SecurityPolicy) 
 	return nil
 }
 
-func validateSecurityAutoscaling(
-	svc *v1.InferenceDeployment,
-	policy SecurityPolicy,
-	reg *EngineProfileRegistry,
-) error {
-	profile, hasProfile := resolveEngineProfile(svc, reg)
+func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	for i := range svc.Spec.Roles {
 		as := svc.Spec.Roles[i].Autoscaling
 		if as == nil {
 			continue
 		}
-		fieldPath := fmt.Sprintf("spec.roles[%d].autoscaling", i)
-		if addr := strings.TrimSpace(as.PrometheusAddress); addr != "" {
-			if policy.DenyCustomPrometheusAddress {
-				return fmt.Errorf("%s.prometheusAddress is disabled by cluster security policy", fieldPath)
+		for j, tr := range as.Triggers {
+			tp := fmt.Sprintf("spec.roles[%d].autoscaling.triggers[%d]", i, j)
+			if len(policy.AllowedKEDATriggerTypes) > 0 && !matchesAnyExact(tr.Type, policy.AllowedKEDATriggerTypes) {
+				return fmt.Errorf("%s.type %q is not in allowed KEDA trigger types", tp, tr.Type)
 			}
-			if len(policy.AllowedPrometheusHosts) > 0 {
-				u, err := url.Parse(addr)
-				if err != nil || !matchesAnyExact(strings.ToLower(u.Hostname()), policy.AllowedPrometheusHosts) {
-					return fmt.Errorf("%s.prometheusAddress %q host is not in allowed Prometheus hosts",
-						fieldPath, as.PrometheusAddress)
+			if tr.Type == KEDATriggerTypePrometheus && policy.DenyCustomPrometheusAddress {
+				if strings.TrimSpace(tr.Metadata["serverAddress"]) != "" {
+					return fmt.Errorf("%s.metadata.serverAddress override is disabled by cluster security policy", tp)
 				}
 			}
-		}
-		if len(as.CustomMetricQueries) > 0 {
-			if policy.DenyCustomMetricQueries {
-				return fmt.Errorf("%s.customMetricQueries is disabled by cluster security policy", fieldPath)
-			}
-			for key, q := range as.CustomMetricQueries {
-				if err := validateCustomMetricQuery(svc.Namespace, q); err != nil {
-					return fmt.Errorf("%s.customMetricQueries[%q]: %w", fieldPath, key, err)
-				}
-			}
-		}
-		if as.ScaleUpKVCacheThresholdPercent > 0 &&
-			strings.TrimSpace(as.CustomMetricQueries["kvCache"]) == "" &&
-			(!hasProfile || profile.DefaultKVCachePromQL == nil) {
-			return fmt.Errorf(
-				"%s.scaleUpKVCacheThresholdPercent requires customMetricQueries[\"kvCache\"] for engine %q",
-				fieldPath, effectiveEngineType(svc))
 		}
 	}
 	return nil
@@ -239,19 +199,13 @@ func validateSecurityVolumes(svc *v1.InferenceDeployment, policy SecurityPolicy)
 	return nil
 }
 
-// validateSecurityHostNetwork unconditionally forbids explicit HostNetwork requests on
-// tenant InferenceDeployment specs when policy.DenyTenantHostNetwork is enabled.
-// Cluster-scoped flavors are expanded only AFTER validation, so attaching a flavorRef
-// can never be used to bypass this check.
 func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	if !policy.DenyTenantHostNetwork {
 		return nil
 	}
 	for i, r := range svc.Spec.Roles {
-		if strings.EqualFold(strings.TrimSpace(r.RDMAMode), v1.RDMAModeHostNetwork) {
-			return fmt.Errorf(
-				"spec.roles[%d].rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
-				i, v1.RDMAModeHostNetwork)
+		if r.HostNetwork {
+			return fmt.Errorf("spec.roles[%d].hostNetwork=true is forbidden by cluster security policy", i)
 		}
 	}
 	return nil
@@ -300,9 +254,6 @@ func ValidateHTTPURLNoSSRF(raw string) error {
 	return nil
 }
 
-// isAmbiguousNumericIPv4Host rejects decimal (2852039166), hex (0xa9fea9fe),
-// octal (0251.0376.0251.0376), and short-form (127.1, 0) IPv4 literals that
-// glibc/Python/curl resolve despite netip.ParseAddr rejecting them.
 func isAmbiguousNumericIPv4Host(host string) bool {
 	labels := strings.Split(host, ".")
 	if len(labels) == 0 || len(labels) > 4 {
@@ -346,9 +297,7 @@ func isForbiddenSSRFIP(ip net.IP) bool {
 }
 
 // IsForbiddenMetadataOrLoopbackIP blocks loopback, link-local (169.254.0.0/16),
-// unspecified, multicast, and known cloud metadata IPs (100.100.100.200, fd00:ec2::254)
-// while permitting cluster-internal CGNAT/IPv6-ULA Service ClusterIPs for admin-configured
-// in-cluster backends such as --prometheus-address.
+// unspecified, multicast, and known cloud metadata IPs (100.100.100.200, fd00:ec2::254).
 func IsForbiddenMetadataOrLoopbackIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -369,247 +318,7 @@ func IsForbiddenMetadataOrLoopbackIP(ip net.IP) bool {
 		ip.Equal(awsIPv6MetadataIP)
 }
 
-func validateCustomMetricQuery(namespace, query string) error {
-	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
-		return nil
-	}
-	if len(trimmed) > maxCustomMetricQueryLength {
-		return fmt.Errorf("query exceeds maximum length (%d bytes)", maxCustomMetricQueryLength)
-	}
-	if strings.ContainsAny(trimmed, "\x00\r\n'`#") {
-		return fmt.Errorf("query contains forbidden control, comment, or quote characters")
-	}
-	if namespace != "" {
-		if strings.Contains(trimmed, "exported_namespace") {
-			return fmt.Errorf("query cannot reference exported_namespace")
-		}
-		if err := validatePromQLSelectorsScoped(trimmed, namespace); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// validatePromQLSelectorsScoped enforces that every `{...}` selector in a PromQL query
-// contains an exact `namespace="<namespace>"` matcher (with no cross-namespace/negated
-// or UTF-8 quoted `"namespace"` matchers) and rejects bare unscoped metric selectors
-// combined via binary/set operators (e.g. `sum(metric) or sum(up{namespace="a"})`).
-func validatePromQLSelectorsScoped(query, namespace string) error {
-	// Reject Prometheus 3.0 UTF-8 quoted label names such as {"namespace"="other"}.
-	if strings.Contains(query, `"namespace"`) || strings.Contains(query, `"exported_namespace"`) {
-		return fmt.Errorf("query cannot use quoted namespace label matchers")
-	}
-
-	var selectors []string
-	var outside strings.Builder
-	inQuote := false
-	escaped := false
-	depth := 0
-	selStart := -1
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if inQuote {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inQuote = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inQuote = true
-		case '{':
-			if depth == 0 {
-				selStart = i + 1
-			}
-			depth++
-		case '}':
-			if depth == 0 {
-				return fmt.Errorf("query has unbalanced braces")
-			}
-			depth--
-			if depth == 0 {
-				selectors = append(selectors, query[selStart:i])
-				outside.WriteByte(' ')
-			}
-		default:
-			if depth == 0 {
-				outside.WriteByte(ch)
-			}
-		}
-	}
-	if inQuote || depth != 0 {
-		return fmt.Errorf("query has unterminated string or unbalanced braces")
-	}
-	if len(selectors) == 0 {
-		return fmt.Errorf("query must include explicit namespace=%q matcher", namespace)
-	}
-
-	for _, sel := range selectors {
-		matches := promNamespaceAnyOpRe.FindAllStringSubmatch(sel, -1)
-		if len(matches) == 0 {
-			return fmt.Errorf("every selector in query must include explicit namespace=%q matcher", namespace)
-		}
-		for _, m := range matches {
-			op, val := m[1], m[2]
-			if op != "=" || val != namespace {
-				return fmt.Errorf("query cannot select metrics from namespace %q (op %s) outside %q",
-					val, op, namespace)
-			}
-		}
-		if len(promExactNamespaceRe.FindAllStringSubmatch(sel, -1)) == 0 {
-			return fmt.Errorf("every selector in query must include explicit namespace=%q matcher", namespace)
-		}
-	}
-
-	// Reject bare metric selectors (identifiers containing ':' like vllm:kv_cache_usage_perc
-	// or standalone identifiers not followed by '(' or '{' and not PromQL keywords/modifiers).
-	if err := rejectUnscopedBareMetrics(query); err != nil {
-		return err
-	}
-	return nil
-}
-
-var promQLAllowedKeywords = map[string]struct{}{
-	"and": {}, "or": {}, "unless": {},
-	"by": {}, "without": {}, "on": {}, "ignoring": {},
-	"group_left": {}, "group_right": {}, "bool": {},
-	"offset": {}, "inf": {}, "nan": {},
-	"sum": {}, "avg": {}, "min": {}, "max": {}, "count": {},
-	"stddev": {}, "stdvar": {}, "topk": {}, "bottomk": {},
-	"count_values": {}, "quantile": {}, "group": {}, "limitk": {}, "limit_ratio": {},
-}
-
-var promQLGroupingKeywords = map[string]struct{}{
-	"by": {}, "without": {}, "on": {}, "ignoring": {}, "group_left": {}, "group_right": {},
-}
-
-func rejectUnscopedBareMetrics(query string) error {
-	for i := 0; i < len(query); {
-		ch := query[i]
-		if ch == '"' {
-			i = skipPromString(query, i)
-			continue
-		}
-		if ch == '{' {
-			i = skipPromBraces(query, i)
-			continue
-		}
-		if ch == '[' {
-			end := strings.IndexByte(query[i:], ']')
-			if end < 0 {
-				return fmt.Errorf("query has unbalanced range selector '['")
-			}
-			i += end + 1
-			continue
-		}
-		if ch >= '0' && ch <= '9' {
-			i = skipPromNumber(query, i)
-			continue
-		}
-		if !isPromIdentStart(ch) {
-			i++
-			continue
-		}
-		next, err := validatePromIdentifier(query, i)
-		if err != nil {
-			return err
-		}
-		i = next
-	}
-	return nil
-}
-
-func skipPromString(q string, i int) int {
-	for i++; i < len(q); i++ {
-		if q[i] == '\\' && i+1 < len(q) {
-			i++
-			continue
-		}
-		if q[i] == '"' {
-			return i + 1
-		}
-	}
-	return i
-}
-
-func skipPromBraces(q string, i int) int {
-	depth := 0
-	for i < len(q) {
-		switch q[i] {
-		case '"':
-			i = skipPromString(q, i)
-		case '{':
-			depth++
-			i++
-		case '}':
-			depth--
-			i++
-			if depth == 0 {
-				return i
-			}
-		default:
-			i++
-		}
-	}
-	return i
-}
-
-func skipPromNumber(q string, i int) int {
-	for i++; i < len(q); i++ {
-		c := q[i]
-		isPart := (c >= '0' && c <= '9') || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		if !isPart {
-			return i
-		}
-	}
-	return i
-}
-
-func validatePromIdentifier(q string, start int) (int, error) {
-	i := start + 1
-	for i < len(q) && isPromIdentPart(q[i]) {
-		i++
-	}
-	ident := q[start:i]
-	lower := strings.ToLower(ident)
-	j := i
-	for j < len(q) && (q[j] == ' ' || q[j] == '\t') {
-		j++
-	}
-	if j < len(q) && (q[j] == '(' || q[j] == '{') {
-		if _, isGroup := promQLGroupingKeywords[lower]; isGroup && q[j] == '(' {
-			if end := strings.IndexByte(q[j:], ')'); end > 0 {
-				return j + end + 1, nil
-			}
-		}
-		return i, nil
-	}
-	if _, ok := promQLAllowedKeywords[lower]; ok {
-		return i, nil
-	}
-	return i, fmt.Errorf("query contains unscoped metric selector %q without explicit namespace matcher", ident)
-}
-
-func isPromIdentStart(ch byte) bool {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == ':'
-}
-
-func isPromIdentPart(ch byte) bool {
-	return isPromIdentStart(ch) || (ch >= '0' && ch <= '9')
-}
-
-// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc,
-// including credentialsSecretRef, volumes[].secret.secretName, volumes[].csi.nodePublishSecretRef,
-// engine.imagePullSecrets, and container env/envFrom secret references.
+// SecretNamesReferencedByService returns all Secret names mounted or referenced into Pods by svc.
 func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	if svc == nil {
 		return nil
@@ -620,8 +329,7 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 			out = append(out, name)
 		}
 	}
-	add(svc.Spec.ModelSource.CredentialsSecretRef)
-	for _, ips := range svc.Spec.Engine.ImagePullSecrets {
+	for _, ips := range svc.Spec.ImagePullSecrets {
 		add(ips.Name)
 	}
 	for _, vol := range svc.Spec.Volumes {
@@ -644,7 +352,6 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 			}
 		}
 	}
-	collectEnvAndFrom(svc.Spec.Engine.Env, svc.Spec.Engine.EnvFrom)
 	for i := range svc.Spec.Roles {
 		collectEnvAndFrom(svc.Spec.Roles[i].Env, svc.Spec.Roles[i].EnvFrom)
 	}
@@ -653,6 +360,9 @@ func SecretNamesReferencedByService(svc *v1.InferenceDeployment) []string {
 	}
 	for i := range svc.Spec.Sidecars {
 		collectEnvAndFrom(svc.Spec.Sidecars[i].Env, svc.Spec.Sidecars[i].EnvFrom)
+	}
+	if svc.Spec.EPP != nil {
+		collectEnvAndFrom(svc.Spec.EPP.Env, nil)
 	}
 	return out
 }

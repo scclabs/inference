@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // LeaderWorkerSet is a zero-external-dependency typed representation of
@@ -34,10 +35,23 @@ type LeaderWorkerSet struct {
 	Spec              LeaderWorkerSetSpec `json:"spec"`
 }
 
+// LWSRollingUpdateConfig configures LeaderWorkerSet RollingUpdate bounds.
+type LWSRollingUpdateConfig struct {
+	MaxUnavailable intstr.IntOrString `json:"maxUnavailable"`
+	MaxSurge       intstr.IntOrString `json:"maxSurge"`
+}
+
+// LWSRolloutStrategy configures LeaderWorkerSet rollout strategy.
+type LWSRolloutStrategy struct {
+	Type                       string                  `json:"type"`
+	RollingUpdateConfiguration *LWSRollingUpdateConfig `json:"rollingUpdateConfiguration,omitempty"`
+}
+
 // LeaderWorkerSetSpec models the subset of LeaderWorkerSet spec emitted by inference.
 type LeaderWorkerSetSpec struct {
 	// Replicas is omitted (nil) when KEDA owns scaling on an existing LeaderWorkerSet.
 	Replicas             *int32               `json:"replicas,omitempty"`
+	RolloutStrategy      *LWSRolloutStrategy  `json:"rolloutStrategy,omitempty"`
 	LeaderWorkerTemplate LeaderWorkerTemplate `json:"leaderWorkerTemplate"`
 }
 
@@ -71,6 +85,14 @@ func (l *LeaderWorkerSet) DeepCopyObject() runtime.Object {
 	if l.Spec.Replicas != nil {
 		r := *l.Spec.Replicas
 		out.Spec.Replicas = &r
+	}
+	if l.Spec.RolloutStrategy != nil {
+		rs := &LWSRolloutStrategy{Type: l.Spec.RolloutStrategy.Type}
+		if l.Spec.RolloutStrategy.RollingUpdateConfiguration != nil {
+			cfg := *l.Spec.RolloutStrategy.RollingUpdateConfiguration
+			rs.RollingUpdateConfiguration = &cfg
+		}
+		out.Spec.RolloutStrategy = rs
 	}
 	l.Spec.LeaderWorkerTemplate.LeaderTemplate.DeepCopyInto(&out.Spec.LeaderWorkerTemplate.LeaderTemplate)
 	l.Spec.LeaderWorkerTemplate.WorkerTemplate.DeepCopyInto(&out.Spec.LeaderWorkerTemplate.WorkerTemplate)

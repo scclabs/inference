@@ -64,28 +64,7 @@ rules:
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
-  - gateways
-  - referencegrants
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
   - httproutes
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - http.keda.sh
-  resources:
-  - httpscaledobjects
   verbs:
   - create
   - delete
@@ -122,9 +101,7 @@ rules:
 - apiGroups:
   - inference.scclabs.dev
   resources:
-  - clusterinferenceflavors
   - inferencedeployments
-  - inferenceroutes
   verbs:
   - get
   - list
@@ -133,7 +110,6 @@ rules:
   - inference.scclabs.dev
   resources:
   - inferencedeployments/status
-  - inferenceroutes/status
   verbs:
   - get
   - patch
@@ -154,18 +130,6 @@ rules:
   - leaderworkerset.x-k8s.io
   resources:
   - leaderworkersets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - networking.k8s.io
-  resources:
-  - networkpolicies
   verbs:
   - create
   - delete

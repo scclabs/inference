@@ -1,52 +1,37 @@
-# Pure-mechanism RL rollout sampling pool exposing every real GPU worker via
-# <name>-workers Headless Service and granting cross-namespace peer NetworkPolicy
-# access to extra control/rendezvous ports for external RL trainers.
 apiVersion: inference.scclabs.dev/v1alpha1
 kind: InferenceDeployment
 metadata:
-  name: qwen3-rl-headless-pool
+  name: qwen3-rl-rollout
   namespace: default
 spec:
-  modelSource:
-    pvc:
-      claimName: rl-checkpoints-pvc
-      subPath: policy/init
-  engine:
-    type: sglang
-    image: lmsysorg/sglang:v0.4.5
+  headlessService: true
+  epp:
+    enabled: false
+  volumes:
+    - name: checkpoints
+      mountPath: /models
+      readOnly: true
+      persistentVolumeClaim:
+        claimName: rl-shared-checkpoints
+      subPath: exp-42/step-1200
   roles:
-    - name: serving
-      workloadMode: MultiNode
-      replicas: 2
-      parallelism:
-        tp: 8
-        pp: 2
-      rdma: true
-      rdmaMode: IB
-      resources:
-        nvidia.com/gpu: "8"
-        rdma/hca: "1"
-        cpu: "64"
-        memory: 512Gi
+    - name: rollout
+      replicas: 4
+      image: lmsysorg/sglang:v0.4.5
+      args:
+        - python3
+        - -m
+        - sglang.launch_server
+        - --model-path=/models
+        - --tp-size=2
       ports:
-        - name: rl-ctrl
-          containerPort: 19000
-          appProtocol: tcp
-        - name: nixl-rdzv
+        - name: weight-sync
           containerPort: 29500
           appProtocol: tcp
-  scheduling:
-    gangScheduling:
-      enabled: true
-      provider: auto
-  discovery:
-    headlessService: true
-    publishNotReadyAddresses: true
-  networkPolicy:
-    enabled: true
-    extraIngressRules:
-      - namespace: rl-trainer
-        podSelector:
-          matchLabels:
-            app.kubernetes.io/part-of: verl-grpo-job
-        allowExtraPorts: true
+          expose: true
+          exposeTarget: All
+      resources:
+        cpu: "16"
+        memory: 128Gi
+        nvidia.com/gpu: "2"
+        rdma/hca: "1"

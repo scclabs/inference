@@ -31,17 +31,20 @@ import (
 // +kubebuilder:printcolumn:name="EPP",type=string,JSONPath=`.status.eppServiceEndpoint`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// InferenceDeployment declares a distributed inference deployment group backed by
-// Deployments / LeaderWorkerSets and Gateway API / llm-d using a unified roles[] topology.
+// InferenceDeployment declares a multi-role inference workload group backed by
+// Deployments / LeaderWorkerSets, Volcano / scheduler-plugins PodGroups, KEDA ScaledObjects,
+// and Gateway API / llm-d InferencePools.
 type InferenceDeployment struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	// +kubebuilder:validation:XValidation:rule="self.roles.all(r, (has(r.image) && size(r.image) > 0) || (has(self.engine.image) && size(self.engine.image) > 0))",message="spec.engine.image is required (or set image on every role)"
+	// +kubebuilder:validation:XValidation:rule="size(self.roles) == 1 ? (!has(self.roles[0].ingress) || self.roles[0].ingress) : self.roles.exists(r, has(r.ingress) && r.ingress)",message="at least one role must set ingress=true (and single-role deployments cannot set ingress=false)"
+	// +kubebuilder:validation:XValidation:rule="!has(self.gangScheduling) || self.roles.all(r, !has(r.autoscaling) || !has(r.autoscaling.minReplicas) || r.autoscaling.minReplicas > 0)",message="gangScheduling cannot be combined with autoscaling.minReplicas=0"
 	// +kubebuilder:validation:XValidation:rule="[0,1].all(i, i >= size(self.roles) || !has(self.roles[i].resources) || self.roles[i].resources.all(k, type(self.roles[i].resources[k]) == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity('0')) > 0))",message="roles[].resources entries must be > 0"
 	// +kubebuilder:validation:XValidation:rule="[2,3].all(i, i >= size(self.roles) || !has(self.roles[i].resources) || self.roles[i].resources.all(k, type(self.roles[i].resources[k]) == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity('0')) > 0))",message="roles[].resources entries must be > 0"
 	// +kubebuilder:validation:XValidation:rule="[4,5].all(i, i >= size(self.roles) || !has(self.roles[i].resources) || self.roles[i].resources.all(k, type(self.roles[i].resources[k]) == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity('0')) > 0))",message="roles[].resources entries must be > 0"
 	// +kubebuilder:validation:XValidation:rule="[6,7].all(i, i >= size(self.roles) || !has(self.roles[i].resources) || self.roles[i].resources.all(k, type(self.roles[i].resources[k]) == int ? self.roles[i].resources[k] > 0 : quantity(self.roles[i].resources[k]).compareTo(quantity('0')) > 0))",message="roles[].resources entries must be > 0"
+	// +kubebuilder:validation:XValidation:rule="!has(self.epp) || !has(self.epp.resources) || self.epp.resources.all(k, !k.startsWith('hugepages-') && (type(self.epp.resources[k]) == int ? self.epp.resources[k] > 0 : quantity(self.epp.resources[k]).compareTo(quantity('0')) > 0))",message="epp.resources entries must be > 0 and cannot request hugepages-*"
 	// +kubebuilder:validation:XValidation:rule="!has(self.volumes) || self.volumes.all(v, !has(v.roles) || v.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="volumes[].roles entries must reference defined spec.roles[].name values"
 	// +kubebuilder:validation:XValidation:rule="!has(self.initContainers) || self.initContainers.all(c, !has(c.roles) || size(c.roles) == 0 || c.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="initContainers[].roles entries must reference defined spec.roles[].name values"
 	// +kubebuilder:validation:XValidation:rule="!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) || size(s.roles) == 0 || s.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="sidecars[].roles entries must reference defined spec.roles[].name values"

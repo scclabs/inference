@@ -22,7 +22,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -83,8 +82,10 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 	if err := r.applyPlanAutoscaling(ctx, svc, plan); err != nil {
 		return res, err
 	}
-	if err := r.applyPlanAvailabilityAndNetwork(ctx, svc, plan, forceReapply); err != nil {
-		return res, err
+	for _, pdb := range plan.PDBs {
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb, forceReapply); err != nil {
+			return res, err
+		}
 	}
 	if err := r.prunePlanOrphans(ctx, svc, plan); err != nil {
 		return res, err
@@ -223,8 +224,7 @@ func (r *InferenceDeploymentReconciler) syncLeaderWorkerSetCondition(
 		return
 	}
 	if lwsAbsent || r.DisableLWSIntegration {
-		msg := "LeaderWorkerSet CRD (leaderworkerset.x-k8s.io/v1) is not installed or disabled; " +
-			"cannot create MultiNode workloads"
+		msg := "LeaderWorkerSet CRD (leaderworkerset.x-k8s.io/v1) is not installed or disabled; cannot create MultiNode workloads"
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type:               condLeaderWorkerSetReady,
 			Status:             metav1.ConditionFalse,
@@ -246,9 +246,6 @@ func (r *InferenceDeploymentReconciler) syncLeaderWorkerSetCondition(
 	}
 }
 
-// autoscaledReplicaPatchTarget decides whether a post-SSA MergePatch is needed to stop,
-// resume from 0, or restore replicas after transitioning an existing non-autoscaled
-// workload to KEDA (without reclaiming SSA field ownership of spec.replicas).
 func autoscaledReplicaPatchTarget(
 	curVal int64,
 	hasCur bool,
@@ -285,9 +282,6 @@ func (r *InferenceDeploymentReconciler) patchAutoscaledReplicas(
 	return nil
 }
 
-// prepareAutoscaledDeploymentReplicas initializes replicas on first creation (via Create
-// so SSA fieldOwner never claims spec.replicas) and records the pre-SSA replica count so
-// transitioning an existing non-autoscaled Deployment to KEDA never drops replicas to 1.
 func (r *InferenceDeploymentReconciler) prepareAutoscaledDeploymentReplicas(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
@@ -433,11 +427,7 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 	svc *v1.InferenceDeployment,
 	plan *compiler.CompiledPlan,
 ) error {
-	if svc.Spec.Suspend || r.DisableKEDAIntegration {
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
-		return nil
-	}
-	if len(plan.ScaledObjects) == 0 && plan.HTTPScaledObject == nil {
+	if svc.Spec.Suspend || r.DisableKEDAIntegration || len(plan.ScaledObjects) == 0 {
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condAutoscalingReady)
 		return nil
 	}
@@ -451,18 +441,8 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 			kedaAbsent = true
 		}
 	}
-	httpKEDAAbsent := false
-	if plan.HTTPScaledObject != nil {
-		applied, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.HTTPScaledObject)
-		if err != nil {
-			return err
-		}
-		if !applied {
-			httpKEDAAbsent = true
-		}
-	}
 	if kedaAbsent {
-		msg := "KEDA ScaledObject CRD (keda.sh/v1alpha1) is not installed; GPU/KV-cache autoscaling disabled (no CPU HPA fallback)"
+		msg := "KEDA ScaledObject CRD (keda.sh/v1alpha1) is not installed; autoscaling disabled"
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condAutoscalingReady, Status: metav1.ConditionFalse,
 			Reason: "KEDACRDAbsent", Message: msg, ObservedGeneration: svc.Generation,
@@ -470,39 +450,11 @@ func (r *InferenceDeploymentReconciler) applyPlanAutoscaling(
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDACRDAbsent", "Autoscaling", msg)
 		return nil
 	}
-	if httpKEDAAbsent {
-		msg := "KEDA HTTP Add-on HTTPScaledObject CRD (http.keda.sh/v1alpha1) is not installed; scale-to-zero activator disabled"
-		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-			Type: condAutoscalingReady, Status: metav1.ConditionFalse,
-			Reason: "KEDAHTTPAddOnCRDAbsent", Message: msg, ObservedGeneration: svc.Generation,
-		})
-		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "KEDAHTTPAddOnCRDAbsent", "Autoscaling", msg)
-		return nil
-	}
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: condAutoscalingReady, Status: metav1.ConditionTrue,
 		Reason: "ScaledObjectSynced", Message: "KEDA autoscaling synchronized",
 		ObservedGeneration: svc.Generation,
 	})
-	return nil
-}
-
-func (r *InferenceDeploymentReconciler) applyPlanAvailabilityAndNetwork(
-	ctx context.Context,
-	svc *v1.InferenceDeployment,
-	plan *compiler.CompiledPlan,
-	forceReapply bool,
-) error {
-	for _, pdb := range plan.PDBs {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb, forceReapply); err != nil {
-			return err
-		}
-	}
-	for _, np := range plan.NetworkPolicies {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, np, forceReapply); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -516,7 +468,6 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 		client.MatchingLabels{v1.LabelDeployment: svc.Name},
 	}
 
-	// Dynamic role-based pruning using informer-cached lists filtered by LabelDeployment.
 	var deps appsv1.DeploymentList
 	if err := r.List(ctx, &deps, matchDep...); err != nil {
 		return err
@@ -576,11 +527,6 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 		}
 	}
 
-	for _, name := range plan.PruneNetworkPolicies {
-		if err := r.deleteOwned(ctx, r.Client, svc, &networkingv1.NetworkPolicy{}, name); err != nil {
-			return err
-		}
-	}
 	if plan.PruneEPP {
 		if err := r.pruneDedicatedEPP(ctx, svc); err != nil {
 			return err
@@ -634,10 +580,6 @@ func (r *InferenceDeploymentReconciler) pruneUnstructuredNotInKeepSet(
 
 func (r *InferenceDeploymentReconciler) pruneDedicatedEPP(ctx context.Context, svc *v1.InferenceDeployment) error {
 	eppName := compiler.EPPName(svc.Name)
-	// Deployment & Service are always cached and authorized; RBAC & ServiceAccount use
-	// direct uncached APIReader so epp.defaultMode=Disabled clusters (which intentionally
-	// omit roles/rolebindings/serviceaccounts RBAC) immediately receive 403 Forbidden
-	// without spawning lazy informers that would block waiting for cache sync.
 	for _, obj := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}} {
 		if err := r.deleteOwned(ctx, r.Client, svc, obj, eppName); err != nil {
 			return err

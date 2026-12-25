@@ -1,6 +1,6 @@
 inference {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-Check the operator workload and inference resources:
+Check the operator workload and inference deployments:
 
   kubectl -n {{ .Release.Namespace }} get deployment {{ include "inference.fullname" . }}
-  kubectl get inferencedeployments.inference.scclabs.dev,inferenceroutes.inference.scclabs.dev,clusterinferenceflavors.inference.scclabs.dev -A
+  kubectl get inferencedeployments.inference.scclabs.dev -A

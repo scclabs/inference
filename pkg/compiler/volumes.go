@@ -17,8 +17,6 @@ limitations under the License.
 package compiler
 
 import (
-	"fmt"
-	"path"
 	"slices"
 	"strings"
 
@@ -35,11 +33,9 @@ func buildWorkerVolumesAndInits(
 	rp RolePlan,
 	memQty resource.Quantity,
 	hasMem bool,
-	mount ModelMountSpec,
-	mountPath string,
 	mn MultiNodeRole,
 	opts RenderOptions,
-) ([]corev1.Volume, []corev1.VolumeMount, []corev1.Container, error) {
+) ([]corev1.Volume, []corev1.VolumeMount, []corev1.Container) {
 	var shmSizeLimit *resource.Quantity
 	if hasMem && memQty.Sign() > 0 {
 		shmBytes := int64(float64(memQty.Value()) * parseShmRatio(rp.ShmRatio))
@@ -63,87 +59,18 @@ func buildWorkerVolumesAndInits(
 		},
 	}}
 	mounts := []corev1.VolumeMount{{Name: DefaultShmVolumeName, MountPath: "/dev/shm"}}
-	checkpointSubPath := ""
-	if svc.Spec.ModelSource.PVC != nil {
-		checkpointSubPath = svc.Spec.ModelSource.PVC.CheckpointSubPath
-	}
-	effectiveSubPath := joinModelSubPath(mount.SubPath, checkpointSubPath)
-
-	var initContainers []corev1.Container
-	ociImage := strings.TrimSpace(mount.OCIImage)
-	if ociImage == "" {
-		ociImage = strings.TrimSpace(svc.Spec.ModelSource.OCIImage)
-	}
-	switch {
-	case ociImage != "":
-		pullPolicy := mount.OCIImagePullPolicy
-		if pullPolicy == "" {
-			pullPolicy = svc.Spec.ModelSource.OCIImagePullPolicy
-		}
-		if pullPolicy == "" {
-			pullPolicy = corev1.PullIfNotPresent
-		}
-		volumes = append(volumes, corev1.Volume{
-			Name: DefaultModelVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Image: &corev1.ImageVolumeSource{
-					Reference:  ociImage,
-					PullPolicy: pullPolicy,
-				},
-			},
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: mount.SubPath, ReadOnly: true,
-		})
-	case mount.PVCName != "":
-		volumes = append(volumes, corev1.Volume{
-			Name: DefaultModelVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: mount.PVCName, ReadOnly: true,
-				},
-			},
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name: DefaultModelVolumeName, MountPath: mountPath, SubPath: effectiveSubPath, ReadOnly: true,
-		})
-	case strings.TrimSpace(svc.Spec.ModelSource.StorageURI) != "":
-		fetcher, err := buildModelFetcherInitContainer(svc, mountPath, opts)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		volumes = append(volumes, corev1.Volume{
-			Name:         DefaultModelVolumeName,
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name: DefaultModelVolumeName, MountPath: mountPath, ReadOnly: true,
-		})
-		if svc.Spec.ModelSource.CredentialsSecretRef != "" {
-			mode := int32(0o400)
-			volumes = append(volumes, corev1.Volume{
-				Name: DefaultCredentialsVolumeName,
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName:  svc.Spec.ModelSource.CredentialsSecretRef,
-						DefaultMode: &mode,
-					},
-				},
-			})
-		}
-		initContainers = append(initContainers, fetcher)
-	}
 
 	for _, ev := range svc.Spec.Volumes {
 		if len(ev.Roles) > 0 && !slices.Contains(ev.Roles, rp.Role) {
 			continue
 		}
-		vol, vm := buildExtraVolume(ev)
+		vol, vm := buildVolumeAndMount(ev)
 		volumes = append(volumes, vol)
 		mounts = append(mounts, vm)
 	}
 	sharedMounts := sharedAuxiliaryVolumeMounts(mounts)
 
+	var initContainers []corev1.Container
 	for i := range svc.Spec.InitContainers {
 		ic := &svc.Spec.InitContainers[i]
 		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, mn) {
@@ -158,7 +85,7 @@ func buildWorkerVolumesAndInits(
 		}
 		initContainers = append(initContainers, renderNativeSidecar(sc, sharedMounts, svc.Spec.SecurityContext))
 	}
-	return volumes, mounts, initContainers, nil
+	return volumes, mounts, initContainers
 }
 
 func renderAuxContainer(
@@ -166,7 +93,7 @@ func renderAuxContainer(
 	sharedMounts []corev1.VolumeMount,
 	podSC *v1.PodSecurityContextSpec,
 ) corev1.Container {
-	shareVol := aux.ShareModelVolume == nil || *aux.ShareModelVolume
+	shareVol := aux.ShareVolumes == nil || *aux.ShareVolumes
 	cmd, args := resolveExecSpec(aux.Command, aux.Args, aux.Script)
 	c := corev1.Container{
 		Name:            aux.Name,
@@ -201,7 +128,7 @@ func renderNativeSidecar(
 	restartAlways := corev1.ContainerRestartPolicyAlways
 	c.Ports = buildContainerPortsFromSpec(sc.Ports)
 	c.RestartPolicy = &restartAlways
-	c.StartupProbe = buildReadyCheckProbe(sc.ReadyCheck)
+	c.StartupProbe = buildProbe(sc.ReadyCheck)
 	return c
 }
 
@@ -244,9 +171,6 @@ func hardenedAuxSecurityContext(podSC *v1.PodSecurityContextSpec) *corev1.Securi
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capDropAll}},
 	}
-	// When the Pod does not specify a non-zero runAsUser, assign a concrete non-root UID/GID
-	// so root-default helper images (busybox, alpine, python) never fail kubelet's runAsNonRoot
-	// check with CreateContainerConfigError.
 	if podSC == nil || podSC.RunAsUser == nil || *podSC.RunAsUser == 0 {
 		uid := defaultAuxNonRootID
 		sc.RunAsUser = &uid
@@ -258,22 +182,17 @@ func hardenedAuxSecurityContext(podSC *v1.PodSecurityContextSpec) *corev1.Securi
 	return sc
 }
 
-func joinModelSubPath(base, checkpoint string) string {
-	base = strings.TrimSpace(base)
-	checkpoint = strings.TrimSpace(checkpoint)
-	if base == "" {
-		return checkpoint
-	}
-	if checkpoint == "" {
-		return base
-	}
-	return path.Join(base, checkpoint)
-}
-
-func buildExtraVolume(ev v1.InferVolume) (corev1.Volume, corev1.VolumeMount) {
+func buildVolumeAndMount(ev v1.VolumeSpec) (corev1.Volume, corev1.VolumeMount) {
 	vol := corev1.Volume{Name: ev.Name}
 	readOnly := ev.ReadOnly
 	switch {
+	case ev.Image != nil:
+		readOnly = true
+		img := ev.Image.DeepCopy()
+		if img.PullPolicy == "" {
+			img.PullPolicy = corev1.PullIfNotPresent
+		}
+		vol.VolumeSource = corev1.VolumeSource{Image: img}
 	case ev.PersistentVolumeClaim != nil:
 		pvc := ev.PersistentVolumeClaim.DeepCopy()
 		if readOnly || pvc.ReadOnly {
@@ -324,69 +243,10 @@ func auxMatchesRole(roles []string, leaderOnly bool, roleName string, mn MultiNo
 func sharedAuxiliaryVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
 	out := make([]corev1.VolumeMount, 0, len(mounts))
 	for _, vm := range mounts {
-		if vm.Name == DefaultShmVolumeName || vm.Name == DefaultCredentialsVolumeName {
+		if vm.Name == DefaultShmVolumeName {
 			continue
-		}
-		if vm.Name == DefaultModelVolumeName {
-			vm.ReadOnly = true
 		}
 		out = append(out, vm)
 	}
 	return out
-}
-
-func buildModelFetcherInitContainer(
-	svc *v1.InferenceDeployment,
-	mountPath string,
-	opts RenderOptions,
-) (corev1.Container, error) {
-	img := strings.TrimSpace(svc.Spec.ModelSource.FetcherImage)
-	if img == "" {
-		img = strings.TrimSpace(opts.DefaultStorageInitializerImage)
-	}
-	if img == "" {
-		return corev1.Container{}, fmt.Errorf(
-			"spec.modelSource.storageUri requires spec.modelSource.fetcherImage or --default-storage-initializer-image",
-		)
-	}
-	args := []string{"--source=" + svc.Spec.ModelSource.StorageURI, "--target=" + mountPath}
-	env := []corev1.EnvVar{
-		{Name: "STORAGE_URI", Value: svc.Spec.ModelSource.StorageURI},
-		{Name: "MOUNT_PATH", Value: mountPath},
-	}
-	volMounts := []corev1.VolumeMount{{
-		Name:      DefaultModelVolumeName,
-		MountPath: mountPath,
-	}}
-	if svc.Spec.ModelSource.CredentialsSecretRef != "" {
-		args = append(args, "--credentials-dir="+DefaultCredentialsMountPath)
-		env = append(env, corev1.EnvVar{Name: "CREDENTIALS_DIR", Value: DefaultCredentialsMountPath})
-		volMounts = append(volMounts, corev1.VolumeMount{
-			Name:      DefaultCredentialsVolumeName,
-			MountPath: DefaultCredentialsMountPath,
-			ReadOnly:  true,
-		})
-	}
-	return corev1.Container{
-		Name:         "model-fetcher",
-		Image:        img,
-		Args:         args,
-		Env:          env,
-		VolumeMounts: volMounts,
-		Resources: corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    defaultFetcherCPUReq.DeepCopy(),
-				corev1.ResourceMemory: defaultFetcherMemReq.DeepCopy(),
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceCPU:    defaultFetcherCPULim.DeepCopy(),
-				corev1.ResourceMemory: defaultFetcherMemLim.DeepCopy(),
-			},
-		},
-		SecurityContext: func() *corev1.SecurityContext {
-			sc := hardenedAuxSecurityContext(svc.Spec.SecurityContext)
-			sc.ReadOnlyRootFilesystem = new(true)
-			return sc
-		}(),
-	}, nil
 }

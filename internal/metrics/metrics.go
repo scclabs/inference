@@ -30,7 +30,6 @@ import (
 const (
 	labelNamespace = "namespace"
 	labelName      = "name"
-	labelEngine    = "engine"
 )
 
 type deploymentMetricKey struct {
@@ -39,17 +38,13 @@ type deploymentMetricKey struct {
 }
 
 type aggregatedPhaseKey struct {
-	namespace      string
-	capacityPolicy string
-	engine         string
-	phase          v1.DeploymentPhase
+	namespace string
+	phase     v1.DeploymentPhase
 }
 
 type trackedDeploymentState struct {
 	key               aggregatedPhaseKey
 	emittedPerDeploy  bool
-	prevCapacity      string
-	prevEngine        string
 	prevReady         int32
 	prevDesired       int32
 	hasPerDeployCache bool
@@ -65,25 +60,22 @@ var (
 	phaseCounts         = map[aggregatedPhaseKey]float64{}
 
 	allPhases = []v1.DeploymentPhase{
-		v1.DeploymentPhaseWarmingCache,
 		v1.DeploymentPhaseQueued,
 		v1.DeploymentPhaseStarting,
 		v1.DeploymentPhaseReady,
 		v1.DeploymentPhaseUpdating,
-		v1.DeploymentPhasePreempting,
 		v1.DeploymentPhaseDegraded,
 		v1.DeploymentPhaseStopped,
 		v1.DeploymentPhaseScaledToZero,
 	}
 
-	// DeploymentsByPhase tracks low-cardinality aggregated deployment counts by
-	// namespace, capacity_policy, engine, and phase. Safe at 100,000+ scale.
+	// DeploymentsByPhase tracks low-cardinality aggregated deployment counts by namespace and phase.
 	DeploymentsByPhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "inference_deployments_by_phase",
-			Help: "Aggregated count of InferenceDeployments grouped by namespace, capacity_policy, engine, and phase.",
+			Help: "Aggregated count of InferenceDeployments grouped by namespace and phase.",
 		},
-		[]string{labelNamespace, "capacity_policy", labelEngine, "phase"},
+		[]string{labelNamespace, "phase"},
 	)
 
 	// DeploymentPhase tracks the current phase of each InferenceDeployment (1 active, 0 otherwise)
@@ -93,23 +85,23 @@ var (
 			Name: "inference_deployment_phase",
 			Help: "Current phase of each InferenceDeployment (1 for current phase, 0 otherwise).",
 		},
-		[]string{labelNamespace, labelName, "capacity_policy", labelEngine, "phase"},
+		[]string{labelNamespace, labelName, "phase"},
 	)
 
-	// DeploymentReadyReplicas reports the observed ready replica count for an InferenceDeployment.
+	// DeploymentReadyReplicas reports the observed ready pod count for an InferenceDeployment.
 	DeploymentReadyReplicas = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "inference_deployment_ready_replicas",
-			Help: "Number of ready serving replicas for an InferenceDeployment.",
+			Help: "Number of ready workload pods for an InferenceDeployment.",
 		},
 		[]string{labelNamespace, labelName},
 	)
 
-	// DeploymentDesiredReplicas reports the desired replica count for an InferenceDeployment.
+	// DeploymentDesiredReplicas reports the desired pod count for an InferenceDeployment.
 	DeploymentDesiredReplicas = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "inference_deployment_desired_replicas",
-			Help: "Number of desired serving replicas for an InferenceDeployment.",
+			Help: "Number of desired workload pods for an InferenceDeployment.",
 		},
 		[]string{labelNamespace, labelName},
 	)
@@ -121,7 +113,7 @@ var (
 			Help:    "Duration in seconds from InferenceDeployment creation to first Ready state.",
 			Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1200, 1800},
 		},
-		[]string{labelNamespace, labelEngine, "topology"},
+		[]string{labelNamespace},
 	)
 
 	// ReconcileErrors counts controller reconcile errors categorized by controller and reason.
@@ -133,12 +125,11 @@ var (
 		[]string{"controller", "reason"},
 	)
 
-	// HardwareFaultIsolations counts pods isolated or evicted due to host hardware faults
-	// using a bounded, normalized reason enum to prevent label cardinality explosion.
+	// HardwareFaultIsolations counts pods isolated or evicted due to host hardware faults.
 	HardwareFaultIsolations = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "inference_hardware_fault_isolations_total",
-			Help: "Total number of serving pods isolated or evicted due to host hardware faults.",
+			Help: "Total number of workload pods isolated or evicted due to host hardware faults.",
 		},
 		[]string{labelNamespace, "action", "reason"},
 	)
@@ -150,14 +141,6 @@ var (
 			Help: "Total number of workload pod failure diagnoses categorized by root cause.",
 		},
 		[]string{labelNamespace, "category"},
-	)
-
-	// ActivityProbeErrors counts failed background Prometheus activity batch syncs.
-	ActivityProbeErrors = prometheus.NewCounter(
-		prometheus.CounterOpts{
-			Name: "inference_activity_probe_errors_total",
-			Help: "Total number of background Prometheus activity batch sync failures.",
-		},
 	)
 )
 
@@ -172,19 +155,17 @@ func init() {
 		ReconcileErrors,
 		HardwareFaultIsolations,
 		PodDiagnosisEvents,
-		ActivityProbeErrors,
 	)
 }
 
-// SetPerDeploymentMetricsEnabled controls whether high-cardinality per-deployment gauges
-// are emitted alongside low-cardinality aggregated inference_deployments_by_phase gauges.
+// SetPerDeploymentMetricsEnabled controls whether per-deployment gauges are emitted
+// alongside low-cardinality aggregated inference_deployments_by_phase gauges.
 func SetPerDeploymentMetricsEnabled(enabled bool) {
 	perDeploymentMetricsEnabled.Store(enabled)
 }
 
 // NormalizeHardwareFaultReason maps arbitrary node condition/taint fault details onto a
-// small bounded Prometheus label enum so malicious or dynamic node messages cannot cause
-// metric cardinality explosion.
+// small bounded Prometheus label enum to prevent metric cardinality explosion.
 func NormalizeHardwareFaultReason(raw string) string {
 	switch {
 	case strings.HasPrefix(raw, "NodeReady="):
@@ -208,34 +189,12 @@ func NormalizeHardwareFaultReason(raw string) string {
 	}
 }
 
-// NormalizeEngineLabel bounds the Prometheus engine label to known built-in engine
-// types (mapping arbitrary tenant strings to "other") to prevent metric cardinality explosion.
-func NormalizeEngineLabel(et v1.EngineType) string {
-	switch et {
-	case "", v1.EngineVLLM:
-		return string(v1.EngineVLLM)
-	case v1.EngineVLLMMP, v1.EngineSGLang, v1.EngineTriton, v1.EngineCustom:
-		return string(et)
-	default:
-		return "other"
-	}
-}
-
-// ObserveDeploymentStatus updates Prometheus gauges for an InferenceDeployment without
-// leaking stale label tuples on capacity_policy or engine mutations.
+// ObserveDeploymentStatus updates Prometheus gauges for an InferenceDeployment.
 func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
-	engine := NormalizeEngineLabel(svc.Spec.Engine.Type)
-	capacityPolicy := string(svc.Spec.Scheduling.CapacityPolicy)
-	if capacityPolicy == "" {
-		capacityPolicy = string(v1.CapacityPolicyGuaranteed)
-	}
-
 	sk := deploymentMetricKey{namespace: svc.Namespace, name: svc.Name}
 	nextKey := aggregatedPhaseKey{
-		namespace:      svc.Namespace,
-		capacityPolicy: capacityPolicy,
-		engine:         engine,
-		phase:          svc.Status.Phase,
+		namespace: svc.Namespace,
+		phase:     svc.Status.Phase,
 	}
 	perDeploy := perDeploymentMetricsEnabled.Load()
 
@@ -248,13 +207,10 @@ func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
 			decrementAggregatedLocked(prev.key)
 			incrementAggregatedLocked(nextKey)
 		}
-		// Clean up old per-deployment phase series if capacity_policy or engine mutated.
-		if prev.emittedPerDeploy && (prev.prevCapacity != capacityPolicy || prev.prevEngine != engine || !perDeploy) {
-			deletePerDeploymentPhaseSeriesLocked(sk.namespace, sk.name, prev.prevCapacity, prev.prevEngine)
-			if !perDeploy {
-				DeploymentReadyReplicas.DeleteLabelValues(sk.namespace, sk.name)
-				DeploymentDesiredReplicas.DeleteLabelValues(sk.namespace, sk.name)
-			}
+		if prev.emittedPerDeploy && !perDeploy {
+			deletePerDeploymentPhaseSeriesLocked(sk.namespace, sk.name)
+			DeploymentReadyReplicas.DeleteLabelValues(sk.namespace, sk.name)
+			DeploymentDesiredReplicas.DeleteLabelValues(sk.namespace, sk.name)
 		}
 	} else {
 		incrementAggregatedLocked(nextKey)
@@ -263,8 +219,6 @@ func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
 	state := trackedDeploymentState{
 		key:              nextKey,
 		emittedPerDeploy: perDeploy,
-		prevCapacity:     capacityPolicy,
-		prevEngine:       engine,
 		prevReady:        svc.Status.ReadyReplicas,
 		prevDesired:      svc.Status.DesiredReplicas,
 	}
@@ -276,7 +230,7 @@ func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
 				if svc.Status.Phase == p {
 					val = 1
 				}
-				DeploymentPhase.WithLabelValues(sk.namespace, sk.name, capacityPolicy, engine, string(p)).Set(val)
+				DeploymentPhase.WithLabelValues(sk.namespace, sk.name, string(p)).Set(val)
 			}
 		}
 		if !existed || !prev.hasPerDeployCache || prev.prevReady != svc.Status.ReadyReplicas {
@@ -293,29 +247,26 @@ func ObserveDeploymentStatus(svc *v1.InferenceDeployment) {
 
 func incrementAggregatedLocked(next aggregatedPhaseKey) {
 	phaseCounts[next]++
-	DeploymentsByPhase.WithLabelValues(
-		next.namespace, next.capacityPolicy, next.engine, string(next.phase),
-	).Set(phaseCounts[next])
+	DeploymentsByPhase.WithLabelValues(next.namespace, string(next.phase)).Set(phaseCounts[next])
 }
 
 func decrementAggregatedLocked(prev aggregatedPhaseKey) {
 	if c := phaseCounts[prev]; c <= 1 {
 		delete(phaseCounts, prev)
-		DeploymentsByPhase.DeleteLabelValues(prev.namespace, prev.capacityPolicy, prev.engine, string(prev.phase))
+		DeploymentsByPhase.DeleteLabelValues(prev.namespace, string(prev.phase))
 	} else {
 		phaseCounts[prev] = c - 1
-		DeploymentsByPhase.WithLabelValues(prev.namespace, prev.capacityPolicy, prev.engine, string(prev.phase)).Set(c - 1)
+		DeploymentsByPhase.WithLabelValues(prev.namespace, string(prev.phase)).Set(c - 1)
 	}
 }
 
-func deletePerDeploymentPhaseSeriesLocked(namespace, name, capacityPolicy, engine string) {
+func deletePerDeploymentPhaseSeriesLocked(namespace, name string) {
 	for _, p := range allPhases {
-		DeploymentPhase.DeleteLabelValues(namespace, name, capacityPolicy, engine, string(p))
+		DeploymentPhase.DeleteLabelValues(namespace, name, string(p))
 	}
 }
 
-// DeleteDeploymentMetrics removes all Prometheus time series in O(1) exact label deletion
-// (avoiding O(N) DeletePartialMatch scans) when an InferenceDeployment is deleted.
+// DeleteDeploymentMetrics removes all Prometheus time series in O(1) exact label deletion.
 func DeleteDeploymentMetrics(namespace, name string) {
 	sk := deploymentMetricKey{namespace: namespace, name: name}
 	aggMu.Lock()
@@ -328,7 +279,7 @@ func DeleteDeploymentMetrics(namespace, name string) {
 	delete(deploymentPrevState, sk)
 	decrementAggregatedLocked(prev.key)
 	if prev.emittedPerDeploy {
-		deletePerDeploymentPhaseSeriesLocked(namespace, name, prev.prevCapacity, prev.prevEngine)
+		deletePerDeploymentPhaseSeriesLocked(namespace, name)
 		DeploymentReadyReplicas.DeleteLabelValues(namespace, name)
 		DeploymentDesiredReplicas.DeleteLabelValues(namespace, name)
 	}

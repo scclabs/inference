@@ -33,7 +33,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	v1 "github.com/scclabs/inference/api/v1alpha1"
+	inferencev1alpha1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/internal/metrics"
 	"github.com/scclabs/inference/pkg/compiler"
 	inferencemanager "github.com/scclabs/inference/pkg/manager"
@@ -46,7 +46,7 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(v1.AddToScheme(scheme))
+	utilruntime.Must(inferencev1alpha1.AddToScheme(scheme))
 }
 
 func main() {
@@ -54,11 +54,13 @@ func main() {
 	var configPath string
 	bindFlags(flag.CommandLine, &cfg, &configPath)
 
-	zapOpts := zap.Options{Development: false}
-	zapOpts.BindFlags(flag.CommandLine)
+	opts := zap.Options{
+		Development: false,
+	}
+	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	if configPath != "" {
 		loaded, err := loadConfigFileWithFlagOverrides(configPath, flag.CommandLine)
@@ -125,48 +127,39 @@ func main() {
 	}
 
 	if err := inferencemanager.RegisterControllers(mgr, inferencemanager.Options{
-		MaxConcurrentReconciles:       cfg.MaxConcurrentReconciles,
-		DefaultPrometheusAddress:      cfg.PrometheusAddress,
-		DefaultEPPMode:                v1.EPPMode(cfg.DefaultEPPMode),
-		DefaultGatewayName:            cfg.DefaultGatewayName,
-		DefaultGatewayNamespace:       cfg.DefaultGatewayNamespace,
-		DefaultGatewaySectionName:     cfg.DefaultGatewaySectionName,
-		DefaultModelHeader:            cfg.DefaultModelHeader,
-		EnableWebhooks:                cfg.EnableWebhooks,
-		EnableGangIntegration:         cfg.EnableGangIntegration,
-		EnableLWSIntegration:          cfg.EnableLWSIntegration,
-		EnableGatewayIntegration:      cfg.EnableGatewayIntegration,
-		EnableKEDAIntegration:         cfg.EnableKEDAIntegration,
-		EnableHardwareFaultHealing:    cfg.EnableHardwareFaultHealing,
-		EnablePrometheusActivityProbe: cfg.EnablePrometheusActivityProbe,
-		ActivityProbePromQL:           cfg.ActivityProbePromQL,
-		ActivityProbeWindow:           cfg.ActivityProbeWindow.Duration(),
+		MaxConcurrentReconciles:    cfg.MaxConcurrentReconciles,
+		DefaultPrometheusAddress:   cfg.PrometheusAddress,
+		DefaultEPPEnabled:          cfg.DefaultEPPEnabled,
+		DefaultGatewayName:         cfg.DefaultGatewayName,
+		DefaultGatewayNamespace:    cfg.DefaultGatewayNamespace,
+		DefaultGatewaySectionName:  cfg.DefaultGatewaySectionName,
+		DefaultModelHeader:         cfg.DefaultModelHeader,
+		EnableWebhooks:             cfg.EnableWebhooks,
+		EnableGangIntegration:      cfg.EnableGangIntegration,
+		EnableLWSIntegration:       cfg.EnableLWSIntegration,
+		EnableGatewayIntegration:   cfg.EnableGatewayIntegration,
+		EnableKEDAIntegration:      cfg.EnableKEDAIntegration,
+		EnableHardwareFaultHealing: cfg.EnableHardwareFaultHealing,
 		SecurityPolicy: compiler.SecurityPolicy{
 			AllowedEngineImagePrefixes:  cfg.AllowedEnginePrefixes,
-			AllowedFetcherImagePrefixes: cfg.AllowedFetcherPrefixes,
 			AllowedEPPImagePrefixes:     cfg.AllowedEPPPrefixes,
 			AllowedSidecarImagePrefixes: cfg.AllowedSidecarPrefixes,
-			AllowedPrometheusHosts:      cfg.AllowedPromHosts,
+			AllowedKEDATriggerTypes:     cfg.AllowedKEDATriggerTypes,
 			AllowedCSIDrivers:           cfg.AllowedCSIDrivers,
 			EnforceCSIDriverAllowlist:   cfg.EnforceCSIDriverAllowlist || len(cfg.AllowedCSIDrivers) > 0,
 			DenyCustomPrometheusAddress: !cfg.AllowCustomPromAddr,
-			DenyCustomMetricQueries:     !cfg.AllowCustomMetricQueries,
 			DenyTenantHostNetwork:       !cfg.AllowTenantHostNetwork,
 			RequireSecretMountLabel:     cfg.RequireSecretMountLabel,
 			RequireNonRoot:              cfg.RequireNonRoot,
 		},
-		PropagateLabelPrefixes:         cfg.PropagateLabelPrefixes,
-		PropagateAnnotationPrefixes:    cfg.PropagateAnnotationPrefixes,
-		TenantLabelKey:                 cfg.TenantLabelKey,
-		SpotTolerationKey:              cfg.SpotTolerationKey,
-		DefaultRDMAMode:                cfg.DefaultRDMAMode,
-		DefaultStorageInitializerImage: cfg.DefaultStorageInitializerImage,
-		UseExecPreStop:                 cfg.PreStopHandlerMode == "exec",
-		OmitDefaultResources:           cfg.OmitDefaultResources,
-		DefaultWorkerCPU:               cfg.DefaultWorkerCPU,
-		DefaultWorkerMemory:            cfg.DefaultWorkerMemory,
-		DefaultShmSize:                 cfg.DefaultShmSize,
-		UnhealthyNodeTaints:            cfg.UnhealthyNodeTaints,
+		PropagateLabelPrefixes:      cfg.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes: cfg.PropagateAnnotationPrefixes,
+		UseExecPreStop:              cfg.PreStopHandlerMode == "exec",
+		OmitDefaultResources:        cfg.OmitDefaultResources,
+		DefaultWorkerCPU:            cfg.DefaultWorkerCPU,
+		DefaultWorkerMemory:         cfg.DefaultWorkerMemory,
+		DefaultShmSize:              cfg.DefaultShmSize,
+		UnhealthyNodeTaints:         cfg.UnhealthyNodeTaints,
 	}); err != nil {
 		setupLog.Error(err, "Failed to register controllers")
 		os.Exit(1)

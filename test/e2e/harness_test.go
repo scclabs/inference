@@ -15,9 +15,10 @@ limitations under the License.
 */
 
 // Package e2e executes full-process end-to-end tests against a real Kubernetes
-// API server + etcd control plane (envtest) with all inference CRDs, upstream
-// ecosystem CRDs (LWS, GAIE, Gateway API, Volcano, KEDA), TLS admission webhooks,
-// and the compiled cmd/main.go manager binary running as an external OS process.
+// API server + etcd control plane (envtest) with the InferenceDeployment CRD,
+// upstream ecosystem CRDs (LWS, GAIE, Gateway API, Volcano, KEDA), TLS admission
+// validating webhook, and the compiled cmd/main.go manager binary running as an
+// external OS process.
 package e2e
 
 import (
@@ -66,7 +67,8 @@ const (
 	defaultE2EInterval = 100 * time.Millisecond
 	e2eEngineImage     = "vllm/vllm-openai:v0.9.2"
 	e2eSGLangImage     = "lmsysorg/sglang:v0.4.5"
-	e2eFetcherImage    = "ghcr.io/example/storage-initializer:v1.0.0"
+	e2eRoutingProxyImg = "ghcr.io/llm-d/llm-d-routing-sidecar:v0.2.0"
+	e2eEPPImage        = "ghcr.io/llm-d/llm-d-inference-scheduler:v0.2.1"
 )
 
 var (
@@ -179,25 +181,26 @@ func setupE2ESuite() (*e2eSuite, error) {
 
 	// Write a real YAML --config file to verify config-file loading + CLI flag overrides E2E.
 	configYAMLPath := filepath.Join(tmpDir, "manager-config.yaml")
-	configYAML := fmt.Sprintf(`defaultEPPMode: Dedicated
+	configYAML := `defaultEPPEnabled: true
 defaultGatewayName: ai-gateway
 defaultGatewayNamespace: gateway-system
 defaultGatewaySectionName: https
-defaultStorageInitializerImage: %s
+prometheusAddress: http://prometheus-operated.monitoring.svc:9090
 enablePerDeploymentMetrics: false
 allowTenantHostNetwork: false
 allowCustomPrometheusAddress: false
-allowCustomMetricQueries: false
 requireSecretMountLabel: true
 requireNonRoot: true
 enforceCSIDriverAllowlist: true
-allowedEngineImagePrefixes: "vllm/,lmsysorg/,ghcr.io/trusted/,nvcr.io/"
+allowedEngineImagePrefixes: "vllm/,lmsysorg/,ghcr.io/trusted/,ghcr.io/models/,nvcr.io/"
+allowedEPPImagePrefixes: "ghcr.io/llm-d/,registry.k8s.io/gateway-api-inference-extension/"
 allowedSidecarImagePrefixes: "ghcr.io/trusted/,ghcr.io/llm-d/"
+allowedKEDATriggerTypes: "prometheus,cron,cpu,memory"
 allowedCSIDrivers: "juicefs.csi.io,tos.csi.volcengine.com"
 maxConcurrentReconciles: 8
 kubeAPIQPS: 100
 kubeAPIBurst: 200
-`, e2eFetcherImage)
+`
 	if err := os.WriteFile(configYAMLPath, []byte(configYAML), 0o600); err != nil {
 		_ = env.Stop()
 		cleanup()
@@ -454,32 +457,15 @@ func (s *e2eSuite) newNamespace(t *testing.T, prefix string) string {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		// Clean up all InferenceDeployments and InferenceRoutes explicitly so metrics & caches drain cleanly.
 		var deps v1.InferenceDeploymentList
 		if err := s.cl.List(ctx, &deps, client.InNamespace(ns)); err == nil {
 			for i := range deps.Items {
 				_ = s.cl.Delete(ctx, &deps.Items[i])
 			}
 		}
-		var routes v1.InferenceRouteList
-		if err := s.cl.List(ctx, &routes, client.InNamespace(ns)); err == nil {
-			for i := range routes.Items {
-				_ = s.cl.Delete(ctx, &routes.Items[i])
-			}
-		}
 		_ = s.cl.Delete(ctx, obj)
 	})
 	return ns
-}
-
-func (s *e2eSuite) createClusterFlavor(t *testing.T, flavor *v1.ClusterInferenceFlavor) {
-	t.Helper()
-	if err := s.cl.Create(context.Background(), flavor); err != nil {
-		t.Fatalf("create ClusterInferenceFlavor %s: %v", flavor.Name, err)
-	}
-	t.Cleanup(func() {
-		_ = s.cl.Delete(context.Background(), flavor)
-	})
 }
 
 func (s *e2eSuite) createNode(t *testing.T, node *corev1.Node) {
@@ -568,8 +554,6 @@ func newE2EScheme() *runtime.Scheme {
 		compiler.HTTPRouteGVK,
 		compiler.VolcanoPodGroupGVK,
 		compiler.ScaledObjectGVK,
-		compiler.HTTPScaledObjectGVK,
-		{Group: "gateway.networking.k8s.io", Version: "v1beta1", Kind: "ReferenceGrant"},
 	} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(

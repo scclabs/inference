@@ -15,8 +15,7 @@ limitations under the License.
 */
 
 // Package manager provides embeddable controller-runtime setup helpers so
-// downstream Go operators can compose inference controllers with custom SPI
-// resolvers without forking this repository.
+// downstream Go hosts can compose the inference controller without forking.
 package manager
 
 import (
@@ -27,10 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/activity"
 	"github.com/scclabs/inference/internal/controller"
 	"github.com/scclabs/inference/pkg/compiler"
-	"github.com/scclabs/inference/pkg/spi"
 )
 
 // CacheConfig tunes controller-runtime informer cache scoping and memory stripping.
@@ -49,151 +46,79 @@ func DefaultUnhealthyNodeTaints() []string {
 	return out
 }
 
-// Options configures inference controllers, webhooks, integrations, security policy,
-// and pluggable SPI implementations.
+// Options configures the InferenceDeployment controller, validating webhook,
+// upstream integrations, and security policy.
 type Options struct {
-	Now                            func() time.Time
-	MaxConcurrentReconciles        int
-	DefaultPrometheusAddress       string
-	DefaultEPPMode                 v1.EPPMode
-	DefaultGatewayName             string
-	DefaultGatewayNamespace        string
-	DefaultGatewaySectionName      string
-	DefaultModelHeader             string
-	EnableWebhooks                 bool
-	EnableGangIntegration          bool
-	EnableLWSIntegration           bool
-	EnableGatewayIntegration       bool
-	EnableKEDAIntegration          bool
-	EnableHardwareFaultHealing     bool
-	EnablePrometheusActivityProbe  bool
-	ActivityProbePromQL            string
-	ActivityProbeWindow            time.Duration
-	SecurityPolicy                 compiler.SecurityPolicy
-	PropagateLabelPrefixes         []string
-	PropagateAnnotationPrefixes    []string
-	TenantLabelKey                 string
-	SpotTolerationKey              string
-	DefaultRDMAMode                string
-	DefaultStorageInitializerImage string
-	UseExecPreStop                 bool
-	OmitDefaultResources           bool
-	DefaultWorkerCPU               string
-	DefaultWorkerMemory            string
-	DefaultShmSize                 string
-	UnhealthyNodeTaints            []string
-
-	// Optional SPI and engine profile overrides injected by downstream Go operators.
-	ModelResolver  spi.ModelSourceResolver
-	FlavorResolver spi.FlavorResolver
-	ActivityProbe  spi.ActivityProbe
-	EngineProfiles *compiler.EngineProfileRegistry
+	Now                         func() time.Time
+	MaxConcurrentReconciles     int
+	DefaultPrometheusAddress    string
+	DefaultEPPEnabled           bool
+	DefaultGatewayName          string
+	DefaultGatewayNamespace     string
+	DefaultGatewaySectionName   string
+	DefaultModelHeader          string
+	EnableWebhooks              bool
+	EnableGangIntegration       bool
+	EnableLWSIntegration        bool
+	EnableGatewayIntegration    bool
+	EnableKEDAIntegration       bool
+	EnableHardwareFaultHealing  bool
+	SecurityPolicy              compiler.SecurityPolicy
+	PropagateLabelPrefixes      []string
+	PropagateAnnotationPrefixes []string
+	UseExecPreStop              bool
+	OmitDefaultResources        bool
+	DefaultWorkerCPU            string
+	DefaultWorkerMemory         string
+	DefaultShmSize              string
+	UnhealthyNodeTaints         []string
 }
 
-// RegisterControllers attaches all inference controllers (and optional admission webhooks)
+// RegisterControllers attaches the InferenceDeployment controller (and optional validating webhook)
 // to mgr using opts.
 func RegisterControllers(mgr ctrl.Manager, opts Options) error {
-	switch opts.DefaultEPPMode {
-	case "", v1.EPPModeDedicated, v1.EPPModeDisabled:
-	default:
-		return fmt.Errorf("invalid DefaultEPPMode %q: must be Dedicated or Disabled", opts.DefaultEPPMode)
-	}
-	switch opts.DefaultRDMAMode {
-	case "", v1.RDMAModeIB, v1.RDMAModeMultus, v1.RDMAModeHostNetwork:
-	default:
-		return fmt.Errorf("invalid DefaultRDMAMode %q: must be IB, Multus, or HostNetwork", opts.DefaultRDMAMode)
-	}
 	recorder := mgr.GetEventRecorder("inference")
 
-	activityProbe := opts.ActivityProbe
-	if activityProbe == nil && opts.EnablePrometheusActivityProbe {
-		probe := &activity.PrometheusActivityProbe{
-			ServerAddress:  opts.DefaultPrometheusAddress,
-			QueryTemplate:  opts.ActivityProbePromQL,
-			Window:         opts.ActivityProbeWindow,
-			EngineProfiles: opts.EngineProfiles,
-			Now:            opts.Now,
-		}
-		if err := mgr.Add(probe); err != nil {
-			return fmt.Errorf("register prometheus activity probe: %w", err)
-		}
-		activityProbe = probe
-	}
-
 	if err := (&controller.InferenceDeploymentReconciler{
-		Client:                         mgr.GetClient(),
-		APIReader:                      mgr.GetAPIReader(),
-		Scheme:                         mgr.GetScheme(),
-		Recorder:                       recorder,
-		Now:                            opts.Now,
-		MaxConcurrentReconciles:        opts.MaxConcurrentReconciles,
-		DefaultPrometheusAddress:       opts.DefaultPrometheusAddress,
-		DefaultEPPMode:                 opts.DefaultEPPMode,
-		DefaultGatewayName:             opts.DefaultGatewayName,
-		DefaultGatewayNamespace:        opts.DefaultGatewayNamespace,
-		DefaultGatewaySectionName:      opts.DefaultGatewaySectionName,
-		DefaultModelHeader:             opts.DefaultModelHeader,
-		Fingerprints:                   controller.NewFingerprintCache(),
-		DisableGangIntegration:         !opts.EnableGangIntegration,
-		DisableLWSIntegration:          !opts.EnableLWSIntegration,
-		DisableGatewayIntegration:      !opts.EnableGatewayIntegration,
-		DisableKEDAIntegration:         !opts.EnableKEDAIntegration,
-		DisableHardwareFaultHealing:    !opts.EnableHardwareFaultHealing,
-		ModelResolver:                  opts.ModelResolver,
-		FlavorResolver:                 opts.FlavorResolver,
-		ActivityProbe:                  activityProbe,
-		EngineProfiles:                 opts.EngineProfiles,
-		SecurityPolicy:                 opts.SecurityPolicy,
-		PropagateLabelPrefixes:         opts.PropagateLabelPrefixes,
-		PropagateAnnotationPrefixes:    opts.PropagateAnnotationPrefixes,
-		TenantLabelKey:                 opts.TenantLabelKey,
-		SpotTolerationKey:              opts.SpotTolerationKey,
-		DefaultRDMAMode:                opts.DefaultRDMAMode,
-		DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
-		UseExecPreStop:                 opts.UseExecPreStop,
-		OmitDefaultResources:           opts.OmitDefaultResources,
-		DefaultWorkerCPU:               opts.DefaultWorkerCPU,
-		DefaultWorkerMemory:            opts.DefaultWorkerMemory,
-		DefaultShmSize:                 opts.DefaultShmSize,
-		UnhealthyNodeTaints:            opts.UnhealthyNodeTaints,
+		Client:                      mgr.GetClient(),
+		APIReader:                   mgr.GetAPIReader(),
+		Scheme:                      mgr.GetScheme(),
+		Recorder:                    recorder,
+		Now:                         opts.Now,
+		MaxConcurrentReconciles:     opts.MaxConcurrentReconciles,
+		DefaultPrometheusAddress:    opts.DefaultPrometheusAddress,
+		DefaultEPPEnabled:           opts.DefaultEPPEnabled,
+		DefaultGatewayName:          opts.DefaultGatewayName,
+		DefaultGatewayNamespace:     opts.DefaultGatewayNamespace,
+		DefaultGatewaySectionName:   opts.DefaultGatewaySectionName,
+		DefaultModelHeader:          opts.DefaultModelHeader,
+		Fingerprints:                controller.NewFingerprintCache(),
+		DisableGangIntegration:      !opts.EnableGangIntegration,
+		DisableLWSIntegration:       !opts.EnableLWSIntegration,
+		DisableGatewayIntegration:   !opts.EnableGatewayIntegration,
+		DisableKEDAIntegration:      !opts.EnableKEDAIntegration,
+		DisableHardwareFaultHealing: !opts.EnableHardwareFaultHealing,
+		SecurityPolicy:              opts.SecurityPolicy,
+		PropagateLabelPrefixes:      opts.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes: opts.PropagateAnnotationPrefixes,
+		UseExecPreStop:              opts.UseExecPreStop,
+		OmitDefaultResources:        opts.OmitDefaultResources,
+		DefaultWorkerCPU:            opts.DefaultWorkerCPU,
+		DefaultWorkerMemory:         opts.DefaultWorkerMemory,
+		DefaultShmSize:              opts.DefaultShmSize,
+		UnhealthyNodeTaints:         opts.UnhealthyNodeTaints,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup inferencedeployment controller: %w", err)
 	}
 
-	if err := (&controller.InferenceRouteReconciler{
-		Client:                    mgr.GetClient(),
-		APIReader:                 mgr.GetAPIReader(),
-		Scheme:                    mgr.GetScheme(),
-		Recorder:                  recorder,
-		MaxConcurrentReconciles:   opts.MaxConcurrentReconciles,
-		DisableGatewayIntegration: !opts.EnableGatewayIntegration,
-		DefaultEPPMode:            opts.DefaultEPPMode,
-		DefaultGatewayName:        opts.DefaultGatewayName,
-		DefaultGatewayNamespace:   opts.DefaultGatewayNamespace,
-		DefaultGatewaySectionName: opts.DefaultGatewaySectionName,
-		DefaultModelHeader:        opts.DefaultModelHeader,
-		Fingerprints:              controller.NewFingerprintCache(),
-		RefGrantIndex:             controller.NewReferenceGrantIndex(),
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup inferenceroute controller: %w", err)
-	}
-
 	if opts.EnableWebhooks {
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
-			WithDefaulter(&controller.InferenceDeploymentDefaulter{}).
 			WithValidator(&controller.InferenceDeploymentValidator{
-				Reader:                         mgr.GetAPIReader(),
-				SecurityPolicy:                 opts.SecurityPolicy,
-				EngineProfiles:                 opts.EngineProfiles,
-				DefaultStorageInitializerImage: opts.DefaultStorageInitializerImage,
+				Reader:         mgr.GetAPIReader(),
+				SecurityPolicy: opts.SecurityPolicy,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)
-		}
-		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
-			WithValidator(&controller.InferenceRouteValidator{}).
-			Complete(); err != nil {
-			return fmt.Errorf("setup inferenceroute webhook: %w", err)
 		}
 	}
 

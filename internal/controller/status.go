@@ -37,22 +37,19 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/internal/metrics"
 	"github.com/scclabs/inference/pkg/compiler"
-	"github.com/scclabs/inference/pkg/spi"
 )
 
 type workloadReadiness struct {
-	readyReplicas         int32
-	desiredPods           int32
-	resolvedTotalGPUs     int32
-	hasAutoscaledRole     bool
-	hasPositiveEngineRole bool
-	allRolesReady         bool
-	rollingOut            bool
-	routerEnabled         bool
-	routerReady           bool
-	queuePending          bool
-	queueMessage          string
-	roles                 []v1.RoleStatus
+	readyReplicas     int32
+	desiredPods       int32
+	resolvedTotalGPUs int32
+	hasAutoscaledRole bool
+	hasPositiveRole   bool
+	allRolesReady     bool
+	rollingOut        bool
+	queuePending      bool
+	queueMessage      string
+	roles             []v1.RoleStatus
 }
 
 func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
@@ -62,14 +59,9 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 ) (workloadReadiness, error) {
 	out := workloadReadiness{
 		allRolesReady: len(plans) > 0,
-		routerReady:   true,
 		roles:         make([]v1.RoleStatus, 0, len(plans)),
 	}
 	for _, rp := range plans {
-		if !rp.IsEngineWorker {
-			r.observeRouterRoleReadiness(ctx, svc, rp, &out)
-			continue
-		}
 		if rp.Autoscaling != nil {
 			out.hasAutoscaledRole = true
 		}
@@ -81,24 +73,8 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 		}
 		r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, &out)
 	}
-	if !out.hasPositiveEngineRole {
+	if !out.hasPositiveRole {
 		out.allRolesReady = false
-	}
-	if !out.routerEnabled {
-		meta.RemoveStatusCondition(&svc.Status.Conditions, condPDRouterReady)
-	} else {
-		condStatus := metav1.ConditionTrue
-		condReason := "RouterReady"
-		condMsg := "All router roles are ready"
-		if !out.routerReady {
-			condStatus = metav1.ConditionFalse
-			condReason = "RouterStarting"
-			condMsg = "Waiting for router role replicas to become ready"
-		}
-		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-			Type: condPDRouterReady, Status: condStatus, Reason: condReason,
-			Message: condMsg, ObservedGeneration: svc.Generation,
-		})
 	}
 	if !r.DisableGangIntegration && compiler.IsGangSchedulingEnabled(svc) && out.readyReplicas == 0 {
 		out.queuePending, out.queueMessage = r.observePodGroupQueuePending(ctx, svc)
@@ -112,40 +88,6 @@ func (r *InferenceDeploymentReconciler) readOwnedDeployment(ctx context.Context,
 		return &cur, true
 	}
 	return nil, false
-}
-
-func (r *InferenceDeploymentReconciler) observeRouterRoleReadiness(
-	ctx context.Context,
-	svc *v1.InferenceDeployment,
-	rp compiler.RolePlan,
-	out *workloadReadiness,
-) {
-	out.routerEnabled = true
-	desiredRouter := rp.DesiredReplicas
-	var routerReady, routerUpdated int32
-	var observedRes corev1.ResourceList
-	if cur, ok := r.readOwnedDeployment(ctx, svc.Namespace, rp.WorkloadName); ok {
-		routerReady = cur.Status.ReadyReplicas
-		routerUpdated = cur.Status.UpdatedReplicas
-		observedRes = extractDeploymentContainerResources(cur)
-	}
-	if len(observedRes) == 0 && len(rp.Resources) > 0 {
-		observedRes = rp.Resources.DeepCopy()
-	}
-	out.roles = append(out.roles, v1.RoleStatus{
-		Name:            rp.Role,
-		Kind:            rp.Kind,
-		WorkloadKind:    rp.WorkloadKind,
-		WorkloadName:    rp.WorkloadName,
-		Resources:       observedRes,
-		DesiredReplicas: desiredRouter,
-		ReadyReplicas:   routerReady,
-		UpdatedReplicas: routerUpdated,
-	})
-	if desiredRouter > 0 && routerReady < desiredRouter {
-		out.routerReady = false
-		out.allRolesReady = false
-	}
 }
 
 func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
@@ -190,7 +132,7 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	_, gpusPerPod := compiler.PrimaryAccelerator(observedRes)
 
 	if desiredGroups > 0 {
-		out.hasPositiveEngineRole = true
+		out.hasPositiveRole = true
 	}
 	out.desiredPods += desiredGroups * rp.PodsPerReplica
 	out.readyReplicas += readyGroups * rp.PodsPerReplica
@@ -203,10 +145,10 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
-		Kind:            rp.Kind,
+		Ingress:         rp.ServesTraffic,
+		GroupSize:       rp.GroupSize,
 		WorkloadKind:    rp.WorkloadKind,
 		WorkloadName:    rp.WorkloadName,
-		Flavor:          rp.FlavorName,
 		GPUType:         observedGPUType,
 		GPUs:            gpusPerPod,
 		Resources:       observedRes,
@@ -250,7 +192,7 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 	_, gpusPerPod := compiler.PrimaryAccelerator(observedRes)
 
 	if desired > 0 {
-		out.hasPositiveEngineRole = true
+		out.hasPositiveRole = true
 	}
 	out.desiredPods += desired
 	out.resolvedTotalGPUs += gpusPerPod * desired
@@ -259,10 +201,10 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
-		Kind:            rp.Kind,
+		Ingress:         rp.ServesTraffic,
+		GroupSize:       rp.GroupSize,
 		WorkloadKind:    rp.WorkloadKind,
 		WorkloadName:    rp.WorkloadName,
-		Flavor:          rp.FlavorName,
 		GPUType:         observedGPUType,
 		GPUs:            gpusPerPod,
 		Resources:       observedRes,
@@ -429,7 +371,7 @@ func (r *InferenceDeploymentReconciler) recordRuntimeConditions(
 	if hwFaultSummary != "" || podHealth.IsolatedPods > 0 {
 		msg := hwFaultSummary
 		if msg == "" {
-			msg = fmt.Sprintf("%d serving Pod(s) isolated due to hardware faults", podHealth.IsolatedPods)
+			msg = fmt.Sprintf("%d workload Pod(s) isolated due to hardware faults", podHealth.IsolatedPods)
 		}
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condHardwareHealth, Status: metav1.ConditionFalse,
@@ -446,8 +388,7 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 	effectiveStopped bool,
 	res applyPlanResult,
 ) {
-	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
+	if svc.Spec.Expose == nil || effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
 		return
@@ -479,12 +420,6 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 	})
 }
 
-func isPermanentCacheFailure(reason string) bool {
-	return reason == spi.ReasonModelSourceUnavailable ||
-		reason == spi.ReasonCrossNamespaceDenied ||
-		reason == spi.ReasonUnsupportedModelKind
-}
-
 func lwsCRDAbsentMessage(svc *v1.InferenceDeployment) string {
 	c := meta.FindStatusCondition(svc.Status.Conditions, condLeaderWorkerSetReady)
 	if c != nil && c.Status == metav1.ConditionFalse && c.Reason == v1.ReasonLeaderWorkerSetCRDAbsent {
@@ -502,14 +437,10 @@ func defaultString(s, fallback string) string {
 
 func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	svc *v1.InferenceDeployment,
-	origPhase v1.DeploymentPhase,
-	eppMode v1.EPPMode,
+	eppEnabled bool,
 	appliedPlan bool,
 	poolApplied bool,
 	poolErr error,
-	cacheReady bool,
-	cacheReason string,
-	cacheMsg string,
 	w workloadReadiness,
 	desiredPods int32,
 	podHealth PodHealthSummary,
@@ -517,7 +448,6 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	autoStopReason, autoStopMsg string,
 	now time.Time,
 ) {
-	routerBlocking := w.routerEnabled && !w.routerReady
 	readyCondStatus := metav1.ConditionFalse
 	var readyCondReason string
 	svc.Status.StartingStep = ""
@@ -526,7 +456,6 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseStopped
 		svc.Status.Message = autoStopMsg
 		svc.Status.ReadySince = nil
-		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condLifecycleAutoStopped, Status: metav1.ConditionTrue,
@@ -537,23 +466,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseStopped
 		svc.Status.Message = "Suspended by user"
 		svc.Status.ReadySince = nil
-		svc.Status.LastActiveTime = nil
 		readyCondReason = v1.ReasonStopped
-	case !cacheReady && isPermanentCacheFailure(cacheReason):
-		svc.Status.Phase = v1.DeploymentPhaseDegraded
-		svc.Status.Message = cacheMsg
-		readyCondReason = cacheReason
-	case !cacheReady:
-		svc.Status.Phase = v1.DeploymentPhaseWarmingCache
-		svc.Status.Message = cacheMsg
-		readyCondReason = v1.ReasonWarmingCache
-	case podHealth.Preempting:
-		svc.Status.Phase = v1.DeploymentPhasePreempting
-		svc.Status.Message = "Workload Pod or host node preemption detected; shifting traffic or replacing replicas"
-		readyCondReason = v1.ReasonPreempting
-		if origPhase != v1.DeploymentPhasePreempting {
-			recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "SpotPreemptionDetected", "Preemption", svc.Status.Message)
-		}
 	case desiredPods == 0 && w.readyReplicas == 0 && (w.hasAutoscaledRole || hasAnyRoleAutoscaling(svc)):
 		svc.Status.Phase = v1.DeploymentPhaseScaledToZero
 		svc.Status.Message = "Scaled to zero; awaiting incoming requests"
@@ -563,7 +476,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = lwsCRDAbsentMessage(svc)
 		readyCondReason = v1.ReasonLeaderWorkerSetCRDAbsent
-	case (w.readyReplicas == 0 || routerBlocking) && podHealth.FailureCategory != "":
+	case w.readyReplicas == 0 && podHealth.FailureCategory != "":
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = podHealth.FailureMessage
 		readyCondReason = podHealth.FailureCategory
@@ -575,11 +488,6 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseQueued
 		svc.Status.Message = defaultString(podHealth.UnschedulableMessage, "Waiting for cluster capacity to schedule workload Pods")
 		readyCondReason = v1.ReasonUnschedulable
-	case routerBlocking:
-		svc.Status.Phase = v1.DeploymentPhaseStarting
-		svc.Status.StartingStep = defaultString(podHealth.StartingStep, v1.StepStartingContainers)
-		svc.Status.Message = "Waiting for disaggregated P/D router replicas to become ready"
-		readyCondReason = v1.ReasonStarting
 	case w.rollingOut:
 		svc.Status.Phase = v1.DeploymentPhaseUpdating
 		svc.Status.Message = "Rolling out updated workload revision"
@@ -596,12 +504,12 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	default:
 		svc.Status.Phase = v1.DeploymentPhaseStarting
 		svc.Status.StartingStep = defaultString(podHealth.StartingStep, v1.StepAllocatingResources)
-		svc.Status.Message = "Waiting for serving replicas"
+		svc.Status.Message = "Waiting for workload replicas"
 		readyCondReason = v1.ReasonStarting
 	}
 	readyCondMsg := svc.Status.Message
 	if readyCondStatus == metav1.ConditionTrue {
-		readyCondMsg = "All serving roles are ready"
+		readyCondMsg = "All workload roles are ready"
 	}
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type:               condReady,
@@ -611,37 +519,17 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		ObservedGeneration: svc.Generation,
 	})
 
-	syncCacheAndPoolConditions(
-		svc, eppMode, appliedPlan, poolApplied, poolErr, cacheReady, cacheReason, cacheMsg,
-	)
+	syncPoolConditions(svc, eppEnabled, appliedPlan, poolApplied, poolErr)
 }
 
-func syncCacheAndPoolConditions(
+func syncPoolConditions(
 	svc *v1.InferenceDeployment,
-	eppMode v1.EPPMode,
+	eppEnabled bool,
 	appliedPlan bool,
 	poolApplied bool,
 	poolErr error,
-	cacheReady bool,
-	cacheReason string,
-	cacheMsg string,
 ) {
-	cacheCondStatus := metav1.ConditionTrue
-	if cacheReason == "" {
-		cacheReason = "ModelReady"
-	}
-	if !cacheReady {
-		cacheCondStatus = metav1.ConditionFalse
-		if cacheReason == "ModelReady" {
-			cacheReason = "WaitingForCache"
-		}
-	}
-	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-		Type: "CacheReady", Status: cacheCondStatus, Reason: cacheReason,
-		Message: cacheMsg, ObservedGeneration: svc.Generation,
-	})
-
-	if eppMode == v1.EPPModeDisabled {
+	if !eppEnabled {
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type:               "InferencePoolReady",
 			Status:             metav1.ConditionTrue,
@@ -651,7 +539,6 @@ func syncCacheAndPoolConditions(
 		})
 		return
 	}
-
 	if appliedPlan {
 		setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
 	}
@@ -688,9 +575,6 @@ func equalServiceStatus(a, b *v1.InferenceDeploymentStatus) bool {
 		a.Message != b.Message ||
 		a.FailureDiagnosis != b.FailureDiagnosis ||
 		a.ObservedGeneration != b.ObservedGeneration ||
-		a.ActiveModelDigest != b.ActiveModelDigest ||
-		a.Flavor != b.Flavor ||
-		a.BoundModelCache != b.BoundModelCache ||
 		a.InferencePoolName != b.InferencePoolName ||
 		a.EPPServiceEndpoint != b.EPPServiceEndpoint ||
 		a.HTTPRouteName != b.HTTPRouteName ||
@@ -701,27 +585,8 @@ func equalServiceStatus(a, b *v1.InferenceDeploymentStatus) bool {
 		a.CurrentRevision != b.CurrentRevision ||
 		!equality.Semantic.DeepEqual(a.WorkerSummary, b.WorkerSummary) ||
 		!slices.Equal(a.Endpoints, b.Endpoints) ||
-		!equality.Semantic.DeepEqual(a.Roles, b.Roles) {
-		return false
-	}
-	if !equalMetaTimePtr(a.ReadySince, b.ReadySince) || !equalMetaTimePtr(a.LastActiveTime, b.LastActiveTime) {
-		return false
-	}
-	return slices.EqualFunc(a.Conditions, b.Conditions, equalCondition)
-}
-
-func equalRouteStatus(a, b *v1.InferenceRouteStatus) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	if a.Phase != b.Phase ||
-		a.Message != b.Message ||
-		a.HTTPRouteName != b.HTTPRouteName ||
-		a.ActiveFailover != b.ActiveFailover ||
-		a.ObservedGeneration != b.ObservedGeneration {
+		!equality.Semantic.DeepEqual(a.Roles, b.Roles) ||
+		!equalMetaTimePtr(a.ReadySince, b.ReadySince) {
 		return false
 	}
 	return slices.EqualFunc(a.Conditions, b.Conditions, equalCondition)
@@ -759,18 +624,6 @@ func patchDeploymentStatus(
 	cur *v1.InferenceDeployment,
 ) error {
 	if equalServiceStatus(&orig.Status, &cur.Status) {
-		return nil
-	}
-	return client.IgnoreNotFound(c.Status().Patch(ctx, cur, client.MergeFrom(orig)))
-}
-
-func patchRouteStatus(
-	ctx context.Context,
-	c client.Client,
-	orig *v1.InferenceRoute,
-	cur *v1.InferenceRoute,
-) error {
-	if equalRouteStatus(&orig.Status, &cur.Status) {
 		return nil
 	}
 	return client.IgnoreNotFound(c.Status().Patch(ctx, cur, client.MergeFrom(orig)))

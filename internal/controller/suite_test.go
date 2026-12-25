@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 var (
@@ -56,9 +57,7 @@ var _ = BeforeSuite(func() {
 
 	ctx, cancel = context.WithCancel(context.TODO())
 
-	var err error
-	err = v1.AddToScheme(scheme.Scheme)
-	Expect(err).NotTo(HaveOccurred())
+	Expect(v1.AddToScheme(scheme.Scheme)).To(Succeed())
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
@@ -76,6 +75,7 @@ var _ = BeforeSuite(func() {
 		testEnv.BinaryAssetsDirectory = dir
 	}
 
+	var err error
 	cfg, err = testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(cfg).NotTo(BeNil())
@@ -85,8 +85,7 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme: scheme.Scheme,
-		// Mirror cmd/main.go: the Pod informer only holds managed Pods.
+		Scheme:  scheme.Scheme,
 		Cache:   CacheOptions(CacheConfig{EnableNodeCache: true}),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		WebhookServer: webhook.NewServer(webhook.Options{
@@ -97,34 +96,28 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 
+	policy := compiler.SecurityPolicy{
+		AllowedKEDATriggerTypes:     compiler.DefaultAllowedKEDATriggerTypes,
+		DenyCustomPrometheusAddress: true,
+		DenyTenantHostNetwork:       true,
+	}
+
 	Expect((&InferenceDeploymentReconciler{
-		Client:                         mgr.GetClient(),
-		APIReader:                      mgr.GetAPIReader(),
-		Scheme:                         mgr.GetScheme(),
-		DefaultGatewayName:             "test-gateway",
-		DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
-		Fingerprints:                   NewFingerprintCache(),
-	}).SetupWithManager(mgr)).To(Succeed())
-
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
-		WithDefaulter(&InferenceDeploymentDefaulter{}).
-		WithValidator(&InferenceDeploymentValidator{
-			DefaultStorageInitializerImage: "ghcr.io/example/storage-initializer:v1.0.0",
-		}).
-		Complete()).To(Succeed())
-
-	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceRoute{}).
-		WithValidator(&InferenceRouteValidator{}).
-		Complete()).To(Succeed())
-
-	Expect((&InferenceRouteReconciler{
 		Client:             mgr.GetClient(),
 		APIReader:          mgr.GetAPIReader(),
 		Scheme:             mgr.GetScheme(),
+		DefaultEPPEnabled:  true,
 		DefaultGatewayName: "test-gateway",
+		SecurityPolicy:     policy,
 		Fingerprints:       NewFingerprintCache(),
-		RefGrantIndex:      NewReferenceGrantIndex(),
 	}).SetupWithManager(mgr)).To(Succeed())
+
+	Expect(ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
+		WithValidator(&InferenceDeploymentValidator{
+			Reader:         mgr.GetAPIReader(),
+			SecurityPolicy: policy,
+		}).
+		Complete()).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()
@@ -139,6 +132,9 @@ var _ = AfterSuite(func() {
 })
 
 func getFirstFoundEnvTestBinaryDir() string {
+	if os.Getenv("KUBEBUILDER_ASSETS") != "" {
+		return ""
+	}
 	basePath := filepath.Join("..", "..", "bin", "k8s")
 	entries, err := os.ReadDir(basePath)
 	if err != nil {

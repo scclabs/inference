@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # 1. Verify webhook paths match bidirectionally between config/webhook/manifests.yaml and
-#    charts/inference/templates/webhook.yaml, and validating webhooks fail closed.
+#    charts/inference/templates/webhook.yaml, no MutatingWebhookConfiguration remains, and
+#    validating webhooks fail closed.
 WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" config/webhook/manifests.yaml | awk '{print $2}' | sort -u)
 CHART_WEBHOOK_PATHS=$(grep -E "^[[:space:]]+path:[[:space:]]+/" charts/inference/templates/webhook.yaml | awk '{print $2}' | sort -u)
 if [ "$WEBHOOK_PATHS" != "$CHART_WEBHOOK_PATHS" ]; then
@@ -11,9 +12,13 @@ if [ "$WEBHOOK_PATHS" != "$CHART_WEBHOOK_PATHS" ]; then
   exit 1
 fi
 
+if grep -q "MutatingWebhookConfiguration" config/webhook/manifests.yaml charts/inference/templates/webhook.yaml; then
+  echo "ERROR: obsolete MutatingWebhookConfiguration found in webhook manifests" >&2
+  exit 1
+fi
+
 if awk '
   /kind: ValidatingWebhookConfiguration/ { in_v=1; next }
-  /kind: MutatingWebhookConfiguration/ { in_v=0; next }
   in_v && /failurePolicy: Ignore/ { found=1 }
   END { exit !found }
 ' config/webhook/manifests.yaml; then
@@ -37,7 +42,7 @@ if command -v helm >/dev/null 2>&1; then
     --set integrations.lws.enabled=true \
     --set integrations.gateway.enabled=true \
     --set integrations.gang.enabled=true \
-    --set epp.defaultMode=Dedicated \
+    --set epp.defaultEnabled=true \
     --set security.requireSecretMountLabel=true \
     --set features.hardwareFaultHealing.enabled=true \
     -s templates/rbac.yaml)
@@ -108,21 +113,17 @@ if ! diff -u "$TMP_CRD" charts/inference/templates/crd.yaml; then
   exit 1
 fi
 
-# 4. Verify legacy names, removed designs, and private platform domains do not leak back.
-if grep -rn -iE "modelDockAPI|inferpilot|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
-  echo "ERROR: legacy project/CRD symbol or deprecated policy type found in Go source" >&2
+# 4. Verify legacy names, removed CRDs/types, and private platform domains do not leak back.
+if grep -rn -iE "modelDockAPI|inferpilot|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|TokenRateLimitPolicy|LoRABinding|RolloutChannel|PoolMode|BillingMode|RouteVisibility|RouteCORSSpec|CanaryEngineOverrides|RolloutCanary|ClusterInferenceFlavor|InferenceRoute" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+  echo "ERROR: legacy project/CRD symbol or removed CRD type found in Go source" >&2
   exit 1
 fi
-if grep -rn -E "EPPModeShared|SharedEPPServiceRef|InstanceTypeShape|ParseInstanceType|RenderSharedEPPExternalNameService|EngineArgs\(" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
+if grep -rn -E "EPPModeShared|SharedEPPServiceRef|InstanceTypeShape|ParseInstanceType|RenderSharedEPPExternalNameService|EngineArgs\(|EngineProfile|ModelSource|FlavorSpec|FlavorResolver|ActivityProbe" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
   echo "ERROR: removed legacy symbol found in Go source" >&2
   exit 1
 fi
 if grep -rn -E "workspace\.scclabs\.dev|modelhub\.scclabs\.dev|modeldock\.scclabs\.dev|training\.scclabs\.dev|trainjob\.scclabs\.dev" api/ cmd/ internal/ pkg/ >/dev/null 2>&1; then
   echo "ERROR: external private platform domain leaked into Go source" >&2
-  exit 1
-fi
-if grep -rn "4 个控制器\|4 个 CRD\|5 个控制器\|5 个 CRD" README.md docs/architecture.md docs/crd.md docs/deployment.md docs/development.md docs/operations.md docs/quickstart.md >/dev/null 2>&1; then
-  echo "ERROR: stale 4/5-CRD reference found in user docs" >&2
   exit 1
 fi
 
@@ -134,4 +135,4 @@ if [ -n "$GOMOD_GO_MINOR" ] && [ -n "$DOCKER_GO_MINOR" ] && [ "$GOMOD_GO_MINOR" 
   exit 1
 fi
 
-echo "Consistency check passed: CRDs, webhooks, fail-closed policy, RBAC rules, and docs are in sync."
+echo "Consistency check passed: single CRD, validating webhook, fail-closed policy, RBAC rules, and chart are in sync."

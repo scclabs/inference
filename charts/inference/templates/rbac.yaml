@@ -1,16 +1,15 @@
 {{- if .Values.rbac.create }}
 {{- $namespacedRules := include "inference.namespacedRBACRules" . }}
 {{- $isNamespaceScoped := gt (len .Values.watchNamespaces) 0 }}
+{{- $hasClusterRules := or .Values.features.hardwareFaultHealing.enabled (or .Values.metrics.secureServing (not $isNamespaceScoped)) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ printf "%s-manager" (include "inference.fullname" .) | trunc 63 | trimSuffix "-" }}
   labels:
     {{- include "inference.labels" . | nindent 4 }}
+{{- if $hasClusterRules }}
 rules:
-  - apiGroups: ["inference.scclabs.dev"]
-    resources: ["clusterinferenceflavors"]
-    verbs: ["get", "list", "watch"]
   {{- if .Values.features.hardwareFaultHealing.enabled }}
   - apiGroups: [""]
     resources: ["nodes"]
@@ -27,6 +26,9 @@ rules:
   {{- if not $isNamespaceScoped }}
   {{- $namespacedRules | nindent 2 }}
   {{- end }}
+{{- else }}
+rules: []
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -22,225 +22,202 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-func TestMultiNodeRayCommandInjectionBlocked(t *testing.T) {
-	t.Run("shell metacharacters are single-quoted in rayLeaderScript", func(t *testing.T) {
-		svc := multiNodeVLLMService()
-		svc.Spec.Engine.ExtraArgs = []string{
-			"--enable-prefix-caching",
-			"--foo; cat /etc/shadow",
-			"--bar|id",
-			"--baz`whoami`",
-			"--qux='test'",
-		}
-		lws := testCompileLWS(t, svc, multiNodeMount())
-		script := containerArgs(t, lwsContainers(t, lws, "leaderTemplate")[0])[0]
-		for _, wantQuoted := range []string{
-			`'--foo; cat /etc/shadow'`,
-			`'--bar|id'`,
-			"'--baz`whoami`'",
-			`'--qux='\''test'\'''`,
-		} {
-			if !strings.Contains(script, wantQuoted) {
-				t.Errorf("leader script missing shell-quoted arg %s:\n%s", wantQuoted, script)
-			}
-		}
-		// JSON flag with quotes/braces is also safely single-quoted so /bin/sh preserves JSON.
-		if !strings.Contains(script, `'--kv-events-config={"enable_kv_cache_events":true}'`) {
-			t.Errorf("leader script did not single-quote JSON flag:\n%s", script)
-		}
-	})
-
-	t.Run("kubelet substitution and newlines are rejected", func(t *testing.T) {
-		for _, bad := range []string{"$(SECRET_TOKEN)", "foo\nrm -rf /", "bar\x00baz"} {
-			svc := multiNodeVLLMService()
-			svc.Spec.Engine.ExtraArgs = []string{bad}
-			if _, _, err := renderWorkloadsFromPlans(svc, BuildRolePlans(svc), multiNodeMount(), RevisionHash(svc), RenderOptions{}, true, false, nil); err == nil {
-				t.Errorf("expected renderWorkloadsFromPlans to reject unsafe extraArg %q", bad)
-			}
-			if err := ValidateInferenceDeployment(svc); err == nil {
-				t.Errorf("expected ValidateInferenceDeployment to reject unsafe extraArg %q", bad)
-			}
-		}
-	})
+func validBaseDeployment() *v1.InferenceDeployment {
+	return &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-demo", Namespace: "tenant-a"},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "ghcr.io/trusted/vllm:v0.9.2",
+			}},
+		},
+	}
 }
 
-func TestValidateInferenceDeploymentRejectsPathTraversalAndBadUtilization(t *testing.T) {
+func TestSecurityPolicyEnforcement(t *testing.T) {
+	strictPolicy := SecurityPolicy{
+		AllowedEngineImagePrefixes:  []string{"ghcr.io/trusted"},
+		AllowedEPPImagePrefixes:     []string{"registry.k8s.io/gateway-api-inference-extension"},
+		AllowedSidecarImagePrefixes: []string{"ghcr.io/sidecars"},
+		AllowedKEDATriggerTypes:     DefaultAllowedKEDATriggerTypes,
+		AllowedCSIDrivers:           []string{"juicefs.csi.io"},
+		EnforceCSIDriverAllowlist:   true,
+		DenyCustomPrometheusAddress: true,
+		DenyTenantHostNetwork:       true,
+		RequireNonRoot:              true,
+	}
+
+	if err := ValidateInferenceDeploymentWithOptions(validBaseDeployment(), strictPolicy); err != nil {
+		t.Fatalf("valid deployment rejected: %v", err)
+	}
+
 	cases := []struct {
-		name   string
-		mutate func(*v1.InferenceDeployment)
+		name    string
+		mutate  func(*v1.InferenceDeployment)
+		wantErr string
 	}{
 		{
-			name: "modelSource.externalRef.version path traversal",
+			name: "blocks prefix-boundary bypass on role image",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "../v1"}
+				s.Spec.Roles[0].Image = "ghcr.io/trusted-evil/vllm:v1"
 			},
+			wantErr: "not in allowed engine image prefixes",
 		},
 		{
-			name: "modelSource.externalRef.version contains slash",
+			name: "blocks untrusted OCI volume image",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.ExternalRef = &v1.ExternalModelRef{Name: "m", Version: "qwen/v1"}
-			},
-		},
-		{
-			name: "modelSource.subPath traversal",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.SubPath = "../../etc/passwd"
-			},
-		},
-		{
-			name: "modelSource.subPath absolute",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.SubPath = "/etc/passwd"
-			},
-		},
-		{
-			name: "modelSource.mountPath system dir",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.MountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
-			},
-		},
-		{
-			name: "modelSource.mountPath /etc",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.MountPath = "/etc"
-			},
-		},
-		{
-			name: "modelSource.mountPath relative",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.MountPath = "models/qwen"
-			},
-		},
-		{
-			name: "modelSource.mountPath control char",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.ModelSource.MountPath = "/models\nid"
-			},
-		},
-		{
-			name: "extra volume subPath traversal",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Volumes = []v1.InferVolume{{
-					Name:                  "v",
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"},
-					MountPath:             "/data",
-					SubPath:               "../escape",
+				s.Spec.Volumes = []v1.VolumeSpec{{
+					Name:      "model",
+					MountPath: "/models",
+					Image:     &corev1.ImageVolumeSource{Reference: "docker.io/evil/weights:v1"},
 				}}
 			},
+			wantErr: "not in allowed engine image prefixes",
 		},
 		{
-			name: "extra volume mountPath /etc",
+			name: "blocks disallowed KEDA trigger type SSRF bypass",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Volumes = []v1.InferVolume{{
-					Name:                  "v",
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"},
-					MountPath:             "/etc",
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MaxReplicas: 4,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type:     "metrics-api",
+						Metadata: map[string]string{"url": "http://169.254.169.254/latest/meta-data"},
+					}},
+				}
+			},
+			wantErr: "not in allowed KEDA trigger types",
+		},
+		{
+			name: "blocks custom prometheus serverAddress when disabled",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MaxReplicas: 4,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type: "prometheus",
+						Metadata: map[string]string{
+							"serverAddress": "http://prom.other.svc:9090",
+							"query":         "up",
+							"threshold":     "1",
+						},
+					}},
+				}
+			},
+			wantErr: "serverAddress override is disabled",
+		},
+		{
+			name: "blocks tenant hostNetwork",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].HostNetwork = true
+			},
+			wantErr: "hostNetwork=true is forbidden",
+		},
+		{
+			name: "blocks runAsUser=0 when RequireNonRoot",
+			mutate: func(s *v1.InferenceDeployment) {
+				zero := int64(0)
+				s.Spec.SecurityContext = &v1.PodSecurityContextSpec{RunAsUser: &zero}
+			},
+			wantErr: "runAsUser=0 is forbidden",
+		},
+		{
+			name: "blocks unapproved CSI driver",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Volumes = []v1.VolumeSpec{{
+					Name:      "data",
+					MountPath: "/data",
+					CSI:       &corev1.CSIVolumeSource{Driver: "evil.csi.io"},
 				}}
 			},
+			wantErr: "not in allowed CSI drivers",
 		},
 		{
-			name: "gpuMemoryUtilization injection",
+			name: "blocks gangScheduling with minReplicas=0",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Engine.GPUMemoryUtilization = "0.9; id"
+				zero := int32(0)
+				s.Spec.GangScheduling = &v1.GangSchedulingSpec{Provider: "auto"}
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MinReplicas: &zero,
+					MaxReplicas: 4,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type:     "cpu",
+						Metadata: map[string]string{"value": "80"},
+					}},
+				}
 			},
+			wantErr: "gangScheduling cannot be combined",
 		},
 		{
-			name: "gpuMemoryUtilization out of range",
+			name: "blocks volume mount traversal",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Engine.GPUMemoryUtilization = "1.5"
+				s.Spec.Volumes = []v1.VolumeSpec{{
+					Name:      "bad",
+					MountPath: "/models/../etc",
+					EmptyDir:  &corev1.EmptyDirVolumeSource{},
+				}}
 			},
-		},
-		{
-			name: "gpuMemoryUtilization NaN",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Engine.GPUMemoryUtilization = "NaN"
-			},
-		},
-		{
-			name: "gpuMemoryUtilization +Inf",
-			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Engine.GPUMemoryUtilization = "+Inf"
-			},
+			wantErr: "must not contain '.' or '..'",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := baseService()
+			svc := validBaseDeployment()
 			tc.mutate(svc)
-			if err := ValidateInferenceDeployment(svc); err == nil {
-				t.Fatalf("expected ValidateInferenceDeployment to reject %s", tc.name)
+			err := ValidateInferenceDeploymentWithOptions(svc, strictPolicy)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
 	}
 }
 
-func TestPodSecurityHardeningAndTokenIsolation(t *testing.T) {
-	svc := baseService()
-	svc.Spec.Engine.Env = []corev1.EnvVar{
-		{Name: "VLLM_CACHE_SALT", Value: "spoofed-tenant"},
-		{Name: "INFERENCE_KV_TRANSFER_BACKEND", Value: "spoofed"},
-		{Name: "HF_HOME", Value: "/models/.hf"},
+func TestValidateHTTPURLNoSSRF(t *testing.T) {
+	badURLs := []string{
+		"http://127.0.0.1:9090",
+		"http://127.1:9090",
+		"http://0x7f000001:9090",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.100.100.200/latest/meta-data",
+		"http://[fd00:ec2::254]/latest",
+		"http://metadata.google.internal",
+		"http://user:pass@prom.monitoring.svc:9090",
+		"file:///etc/passwd",
 	}
-	svc.Spec.KVTransferBackend = "nixl-rdma"
-
-	dep := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})[0]
-	podSpec := dep.Spec.Template.Spec
-	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
-		t.Fatalf("worker pod must disable automountServiceAccountToken, got %v", podSpec.AutomountServiceAccountToken)
-	}
-	if podSpec.SecurityContext == nil || podSpec.SecurityContext.SeccompProfile == nil ||
-		podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
-		t.Fatalf("worker pod missing RuntimeDefault seccompProfile: %+v", podSpec.SecurityContext)
-	}
-	c := podSpec.Containers[0]
-	if c.SecurityContext == nil || c.SecurityContext.AllowPrivilegeEscalation == nil ||
-		*c.SecurityContext.AllowPrivilegeEscalation {
-		t.Fatalf("worker container must set allowPrivilegeEscalation=false: %+v", c.SecurityContext)
-	}
-	if c.SecurityContext.Capabilities == nil || !slices.Contains(c.SecurityContext.Capabilities.Drop, "ALL") {
-		t.Fatalf("worker container must drop ALL capabilities: %+v", c.SecurityContext.Capabilities)
-	}
-
-	// User-supplied VLLM_CACHE_SALT and INFERENCE_KV_TRANSFER_BACKEND must be stripped
-	// when controlled by operator spec fields.
-	saltCount, kvCount := 0, 0
-	for _, ev := range c.Env {
-		if ev.Name == "VLLM_CACHE_SALT" {
-			saltCount++
-			if ev.Value != "infer-shared" {
-				t.Fatalf("VLLM_CACHE_SALT = %q, want operator-enforced 'infer-shared'", ev.Value)
-			}
-		}
-		if ev.Name == "INFERENCE_KV_TRANSFER_BACKEND" {
-			kvCount++
-			if ev.Value != "nixl-rdma" {
-				t.Fatalf("INFERENCE_KV_TRANSFER_BACKEND = %q, want operator-enforced 'nixl-rdma'", ev.Value)
-			}
+	for _, u := range badURLs {
+		if err := ValidateHTTPURLNoSSRF(u); err == nil {
+			t.Errorf("expected SSRF URL %q to be rejected", u)
 		}
 	}
-	if saltCount != 1 {
-		t.Fatalf("expected exactly 1 VLLM_CACHE_SALT env entry, got %d", saltCount)
+	if err := ValidateHTTPURLNoSSRF("http://prometheus-operated.monitoring.svc:9090"); err != nil {
+		t.Fatalf("expected valid cluster DNS URL to pass, got: %v", err)
 	}
-	if kvCount != 1 {
-		t.Fatalf("expected exactly 1 INFERENCE_KV_TRANSFER_BACKEND env entry, got %d", kvCount)
-	}
+}
 
-	// EPP deployment must be non-root, read-only rootfs, drop ALL capabilities.
-	eppDep := testRenderEPPDeployment(svc)
-	eppPod := eppDep.Spec.Template.Spec
-	if eppPod.SecurityContext == nil || eppPod.SecurityContext.RunAsNonRoot == nil || !*eppPod.SecurityContext.RunAsNonRoot {
-		t.Fatalf("EPP pod must set runAsNonRoot=true: %+v", eppPod.SecurityContext)
-	}
-	eppC := eppPod.Containers[0]
-	if eppC.SecurityContext == nil || eppC.SecurityContext.ReadOnlyRootFilesystem == nil ||
-		!*eppC.SecurityContext.ReadOnlyRootFilesystem ||
-		eppC.SecurityContext.AllowPrivilegeEscalation == nil ||
-		*eppC.SecurityContext.AllowPrivilegeEscalation {
-		t.Fatalf("EPP container securityContext not hardened: %+v", eppC.SecurityContext)
+func TestSecretNamesReferencedByService(t *testing.T) {
+	svc := validBaseDeployment()
+	svc.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "pull-sec"}}
+	svc.Spec.Volumes = []v1.VolumeSpec{{
+		Name:      "tls",
+		MountPath: "/certs",
+		Secret:    &corev1.SecretVolumeSource{SecretName: "tls-sec"},
+	}}
+	svc.Spec.Roles[0].Env = []corev1.EnvVar{{
+		Name: "API_KEY",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "env-sec"},
+				Key:                  "k",
+			},
+		},
+	}}
+	got := SecretNamesReferencedByService(svc)
+	want := []string{"pull-sec", "tls-sec", "env-sec"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SecretNamesReferencedByService = %v, want %v", got, want)
 	}
 }

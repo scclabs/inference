@@ -19,7 +19,9 @@ package compiler
 import (
 	"slices"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,247 +29,329 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-func baseService() *v1.InferenceDeployment {
-	minRep := int32(1)
-	return &v1.InferenceDeployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "qwen3-32b",
-			Namespace: "infer-shared",
-			Labels: map[string]string{
-				"kueue.x-k8s.io/priority-class": "high",
-				v1.LabelQueueName:               "infer-queue",
-			},
-		},
-		Spec: v1.InferenceDeploymentSpec{
-			ModelSource: v1.ModelSource{
-				PVC: &v1.PVCModelSource{
-					ClaimName: "model-cache-pvc",
-					SubPath:   "sha256/abc",
-				},
-				MountPath: "/models",
-			},
-			Engine: v1.InferEngineSpec{
-				Type:                 v1.EngineVLLM,
-				Image:                "vllm/vllm-openai:v0.9.2",
-				MaxModelLen:          32768,
-				GPUMemoryUtilization: "0.90",
-			},
-			Roles: []v1.RoleSpec{{
-				Name:         roleServing,
-				Kind:         v1.RoleKindServing,
-				WorkloadMode: v1.RoleWorkloadAuto,
-				Parallelism:  &v1.ParallelismSpec{TP: 2},
-				ShmRatio:     "0.5",
-				Resources: testResourceList(
-					"cpu", "16",
-					"memory", "64Gi",
-					"nvidia.com/gpu", "2",
-				),
-				Autoscaling: &v1.AutoscalingSpec{
-					MinReplicas:                    &minRep,
-					MaxReplicas:                    8,
-					ScaleUpQueueDepthThreshold:     12,
-					ScaleUpKVCacheThresholdPercent: 82,
-					StabilizationWindowSeconds:     180,
-				},
-			}},
-			RoutingAndCache: v1.RoutingAndCacheSpec{
-				KVCacheRoutingMode:     v1.KVCacheRoutingPreciseEvents,
-				EnforceTenantCacheSalt: true,
-				CPUOffloadGiB:          32,
-				TargetTTFTMilliseconds: 800,
-				TargetTPOTMilliseconds: 40,
-			},
-		},
-	}
-}
-
-func TestSingleNodeRollingUpdateAndLLMD(t *testing.T) {
-	svc := baseService()
-	svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "gpu.h800.2x"}
-	minRep := int32(2)
-	svc.Spec.Roles[0].Autoscaling.MinReplicas = &minRep
-	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0}
-
-	if got := EffectiveTopologyFromPlans(svc, BuildRolePlans(svc)); got != v1.TopologySingleNode {
-		t.Fatalf("EffectiveTopologyFromPlans = %q, want SingleNode", got)
-	}
-	deps := testCompileDeployments(t, svc, ModelMountSpec{
-		PVCName:   "model-cache-pvc",
-		SubPath:   "sha256/abc",
-		MountPath: "/models",
-	}, RenderOptions{})
-	if len(deps) != 1 {
-		t.Fatalf("deployments = %d, want 1", len(deps))
-	}
-	primary := deps[0]
-	if *primary.Spec.Replicas != 2 {
-		t.Fatalf("replicas = %d, want 2", *primary.Spec.Replicas)
-	}
-	c := primary.Spec.Template.Spec.Containers[0]
-	for _, want := range []string{`--kv-events-config={"enable_kv_cache_events":true}`, "--cpu-offload-gb=32"} {
-		if !slices.Contains(c.Args, want) {
-			t.Errorf("args %v miss %q", c.Args, want)
-		}
-	}
-	if primary.Labels[v1.LabelFlavor] != "gpu.h800.2x" || primary.Labels[v1.LabelQueueName] != "infer-queue" {
-		t.Errorf("labels = %+v", primary.Labels)
-	}
-	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
-	if pool.GetName() != "ipool-qwen3-32b" || EPPServiceEndpoint(svc, v1.EPPModeDedicated) != "qwen3-32b-epp.infer-shared.svc:9002" {
-		t.Errorf("unexpected llmd objects: %s / %s", pool.GetName(), EPPServiceEndpoint(svc, v1.EPPModeDedicated))
-	}
-}
-
-func TestMultiNodeAutoAndDisaggregatedTopologies(t *testing.T) {
-	svc := baseService()
-	svc.Spec.Roles[0].Parallelism = &v1.ParallelismSpec{TP: 4, PP: 2}
-	svc.Spec.Roles[0].Resources["nvidia.com/gpu"] = resource.MustParse("4")
-	if got := EffectiveTopologyFromPlans(svc, BuildRolePlans(svc)); got != v1.TopologyMultiNode {
-		t.Fatalf("EffectiveTopologyFromPlans = %q, want MultiNode", got)
-	}
-	lws := testCompileLWS(t, svc, ModelMountSpec{})
-	if lws.GetKind() != "LeaderWorkerSet" {
-		t.Fatalf("kind = %q", lws.GetKind())
-	}
-
-	svc.Spec.KVTransferBackend = "nixl-rdma"
-	svc.Spec.Roles = []v1.RoleSpec{
-		{
-			Name:        "prefill",
-			Kind:        v1.RoleKindPrefill,
-			Replicas:    4,
-			Parallelism: &v1.ParallelismSpec{TP: 2},
-			Resources: testResourceList(
-				"cpu", "16",
-				"memory", "64Gi",
-				"nvidia.com/gpu", "2",
-				"rdma/hca", "1",
-			),
-		},
-		{
-			Name:        "decode",
-			Kind:        v1.RoleKindDecode,
-			Replicas:    2,
-			Parallelism: &v1.ParallelismSpec{TP: 4},
-			Resources: testResourceList(
-				"cpu", "32",
-				"memory", "128Gi",
-				"nvidia.com/gpu", "4",
-				"rdma/hca", "1",
-			),
-		},
-	}
-	disagg := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
-	if len(disagg) != 2 || disagg[0].Name != "qwen3-32b-prefill" || disagg[1].Name != "qwen3-32b-decode" {
-		t.Fatalf("unexpected disaggregated deployments: %+v", disagg)
-	}
-	// Secure by default (SEC-01): undeclared rdmaMode uses IB (requests rdma/hca without hostNetwork).
-	if disagg[0].Spec.Template.Spec.HostNetwork {
-		t.Error("expected HostNetwork disabled by default for undeclared rdmaMode (IB default)")
-	}
-	if _, hasRDMA := disagg[0].Spec.Template.Spec.Containers[0].Resources.Requests["rdma/hca"]; !hasRDMA {
-		t.Error("expected rdma/hca resource request on RDMA prefill deployment")
-	}
-	// Explicit HostNetwork mode enables host networking when requested.
-	svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
-	disaggHostNet := testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{})
-	if !disaggHostNet[0].Spec.Template.Spec.HostNetwork {
-		t.Error("expected HostNetwork enabled when rdmaMode=HostNetwork is explicitly set")
-	}
-}
-
-func TestAutoscalingOvernightCronAndGateway(t *testing.T) {
-	svc := baseService()
-	peakMin := int32(4)
-	svc.Spec.Roles[0].Autoscaling.CronSchedules = []v1.InferCronSchedule{{
-		Name: "peak-window", StartHourUTC: 22, EndHourUTC: 6, MinReplicas: &peakMin, DaysOfWeek: []int32{1, 3, 5},
-	}}
-	plan, err := Compile(svc, CompileInput{
-		DefaultEPPMode:           v1.EPPModeDisabled,
+func baseCompileInput() CompileInput {
+	return CompileInput{
+		DefaultEPPEnabled:        true,
+		DefaultGatewayName:       "ai-gateway",
+		DefaultGatewayNamespace:  "gateway-system",
 		DefaultPrometheusAddress: DefaultPrometheusAddress,
 		IncludeWorkloads:         true,
+		EnableGang:               true,
+		EnableLWS:                true,
+		EnableGateway:            true,
 		EnableKEDA:               true,
-	})
-	if err != nil || len(plan.ScaledObjects) != 1 {
-		t.Fatalf("Compile ScaledObject err=%v count=%d", err, len(plan.ScaledObjects))
+		RenderOptions: RenderOptions{
+			GangProvider: GangProviderVolcano,
+		},
+	}
+}
+
+func TestSingleRoleCompileOCIVolumeKEDAExposeAndEPP(t *testing.T) {
+	minRep := int32(1)
+	cooldown := int32(300)
+	stab := int32(240)
+	maxDown := int32(1)
+	eppRep := int32(2)
+	prio := int32(100)
+
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen3",
+			Namespace: "ai-ns",
+			Labels:    map[string]string{v1.LabelQueueName: "gpu-q"},
+		},
+		Spec: v1.InferenceDeploymentSpec{
+			ServingPorts: []v1.PortNumber{8000, 8001},
+			Volumes: []v1.VolumeSpec{
+				{
+					Name:      "model",
+					MountPath: "/models",
+					ReadOnly:  true,
+					Image: &corev1.ImageVolumeSource{
+						Reference: "ghcr.io/models/qwen3:fp8",
+					},
+				},
+				{
+					Name:      "cfg",
+					MountPath: "/app/config",
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "model-cm"},
+					},
+				},
+			},
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+				Args:  []string{"--model=/models", "--tensor-parallel-size=4"},
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("16"),
+					corev1.ResourceMemory: resource.MustParse("64Gi"),
+					"nvidia.com/gpu":      resource.MustParse("4"),
+				},
+				Ports: []v1.ContainerPortSpec{{
+					Name:          "metrics",
+					ContainerPort: 9090,
+					AppProtocol:   "http",
+					Expose:        true,
+					ExposeTarget:  v1.PortExposeTargetAll,
+				}},
+				ReadinessProbe: &v1.ProbeSpec{
+					HTTPGet:       &v1.HTTPGetProbeSpec{Path: "/health", Port: 8000},
+					PeriodSeconds: 5,
+				},
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                   &minRep,
+					MaxReplicas:                   6,
+					CooldownPeriod:                &cooldown,
+					ScaleDownStabilizationSeconds: &stab,
+					MaxScaleDownPods:              &maxDown,
+					Triggers: []v1.KEDATriggerSpec{
+						{
+							Type: "prometheus",
+							Metadata: map[string]string{
+								"query":     `sum(vllm:num_requests_waiting{namespace="ai-ns"})`,
+								"threshold": "12",
+							},
+						},
+						{
+							Type: "cron",
+							Metadata: map[string]string{
+								"timezone":        "Asia/Shanghai",
+								"start":           "0 9 * * 1-5",
+								"end":             "0 21 * * 1-5",
+								"desiredReplicas": "3",
+							},
+						},
+					},
+				},
+			}},
+			EPP: &v1.EPPSpec{
+				Replicas:     &eppRep,
+				FailureMode:  v1.EPPFailureModeFailOpen,
+				Priority:     &prio,
+				ConfigMapRef: &corev1.LocalObjectReference{Name: "epp-cfg"},
+				Args:         []string{"--config-file=/etc/epp/config.yaml"},
+			},
+			Expose: &v1.ExposeSpec{
+				ModelNames: []string{
+					"m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9",
+				},
+				Match: &v1.RouteMatchSpec{
+					EmitInferenceModelRewrite: true,
+				},
+			},
+			Availability: &v1.AvailabilitySpec{
+				PDB: &v1.PDBSpec{MinAvailable: "1"},
+			},
+		},
+	}
+
+	if err := ValidateInferenceDeployment(svc); err != nil {
+		t.Fatalf("ValidateInferenceDeployment failed: %v", err)
+	}
+
+	plan, err := Compile(svc, baseCompileInput())
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if len(plan.Deployments) != 1 {
+		t.Fatalf("Deployments len = %d, want 1", len(plan.Deployments))
+	}
+	dep := plan.Deployments[0]
+	if dep.Name != "qwen3" {
+		t.Fatalf("Deployment name = %q, want qwen3", dep.Name)
+	}
+	if dep.Spec.Template.Labels[v1.LabelServing] != v1.LabelServingValue {
+		t.Fatalf("expected serving=true on single-role Deployment")
+	}
+
+	// Main Service must expose ONLY servingPorts (8000, 8001) and NOT leak metrics port 9090.
+	var mainSvc, metricsSvc *corev1.Service
+	for _, s := range plan.Services {
+		switch s.Name {
+		case "qwen3":
+			mainSvc = s
+		case "qwen3-metrics":
+			metricsSvc = s
+		}
+	}
+	if mainSvc == nil || len(mainSvc.Spec.Ports) != 2 {
+		t.Fatalf("main Service ports = %+v, want 2 servingPorts", mainSvc)
+	}
+	if metricsSvc == nil || metricsSvc.Spec.Ports[0].Port != 9090 {
+		t.Fatalf("metrics exposed Service missing or wrong port: %+v", metricsSvc)
+	}
+
+	// InferencePool must carry both targetPorts and failureMode=FailOpen.
+	if plan.InferencePool == nil {
+		t.Fatal("expected InferencePool")
+	}
+	tp, _, _ := unstructured.NestedSlice(plan.InferencePool.Object, "spec", "targetPorts")
+	if len(tp) != 2 {
+		t.Fatalf("InferencePool targetPorts len = %d, want 2", len(tp))
+	}
+	fm, _, _ := unstructured.NestedString(plan.InferencePool.Object, "spec", "endpointPickerRef", "failureMode")
+	if fm != "FailOpen" {
+		t.Fatalf("InferencePool failureMode = %q, want FailOpen", fm)
+	}
+	if plan.InferenceObjective == nil {
+		t.Fatal("expected InferenceObjective when priority is set")
+	}
+
+	// HTTPRoute must split 9 models into 2 rules (8 + 1) to respect Gateway API v1 limits.
+	if plan.HTTPRoute == nil || plan.InferenceModelRewrite == nil {
+		t.Fatal("expected HTTPRoute and InferenceModelRewrite")
+	}
+	rules, _, _ := unstructured.NestedSlice(plan.HTTPRoute.Object, "spec", "rules")
+	if len(rules) != 2 {
+		t.Fatalf("HTTPRoute rules len = %d, want 2 (8+1 split)", len(rules))
+	}
+
+	// KEDA ScaledObject must auto-inject serverAddress and render HPA scaleDown behavior.
+	if len(plan.ScaledObjects) != 1 {
+		t.Fatalf("ScaledObjects len = %d, want 1", len(plan.ScaledObjects))
 	}
 	so := plan.ScaledObjects[0]
 	triggers, _, _ := unstructured.NestedSlice(so.Object, "spec", "triggers")
-	var cronMeta []map[string]any
-	for _, raw := range triggers {
-		tr := raw.(map[string]any)
-		if tr["type"] == "cron" {
-			cronMeta = append(cronMeta, tr["metadata"].(map[string]any))
-		}
+	promMeta, _, _ := unstructured.NestedMap(triggers[0].(map[string]any), "metadata")
+	if promMeta["serverAddress"] != DefaultPrometheusAddress {
+		t.Fatalf("expected default serverAddress injection, got %v", promMeta["serverAddress"])
 	}
-	// Overnight window (22 -> 06 on Mon/Wed/Fri) MUST split into two valid KEDA cron triggers:
-	// evening (22:00-23:59 on 1,3,5) and morning (00:00-06:00 on 2,4,6).
-	if len(cronMeta) != 2 {
-		t.Fatalf("expected 2 split cron triggers for overnight window, got %+v", cronMeta)
-	}
-	if cronMeta[0]["start"] != "0 22 * * 1,3,5" || cronMeta[0]["end"] != "59 23 * * 1,3,5" || cronMeta[0]["desiredReplicas"] != "4" {
-		t.Errorf("unexpected evening cron trigger metadata: %+v", cronMeta[0])
-	}
-	if cronMeta[1]["start"] != "0 0 * * 2,4,6" || cronMeta[1]["end"] != "0 6 * * 2,4,6" || cronMeta[1]["desiredReplicas"] != "4" {
-		t.Errorf("unexpected morning cron trigger metadata: %+v", cronMeta[1])
-	}
-
-	route := RenderHTTPRoute(&v1.InferenceRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "qwen", Namespace: "infer-public"},
-		Spec: v1.InferenceRouteSpec{
-			ModelNames: []string{"Qwen/Qwen3-32B"},
-			Backends: []v1.RouteBackend{
-				{DeploymentRef: v1.ObjectRef{Name: "prod-v1"}, Weight: 90},
-				{DeploymentRef: v1.ObjectRef{Name: "canary-v2"}, Weight: 10},
-			},
-			FallbackDeploymentRef: &v1.ObjectRef{Name: "backup"},
-		},
-	}, HTTPRouteOptions{DefaultGatewayName: "ai-gw"})
-	if route == nil || route.GetKind() != "HTTPRoute" || route.GetName() != "iroute-qwen" {
-		t.Fatalf("unexpected HTTPRoute: %+v", route)
+	win, _, _ := unstructured.NestedInt64(
+		so.Object, "spec", "advanced", "horizontalPodAutoscalerConfig", "behavior", "scaleDown", "stabilizationWindowSeconds",
+	)
+	if win != 240 {
+		t.Fatalf("HPA stabilizationWindowSeconds = %d, want 240", win)
 	}
 }
 
-func TestRenderInferencePoolUsesServedV1Schema(t *testing.T) {
-	svc := baseService()
-	pool := testRenderInferencePool(svc, v1.EPPModeDedicated)
+func TestMultiRoleLLMDNativePDDoesNotCollidePortsAndSupportsLWSWorkerOverride(t *testing.T) {
+	tr := true
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-pd", Namespace: "default"},
+		Spec: v1.InferenceDeploymentSpec{
+			ServingPorts:      []v1.PortNumber{8000},
+			PriorityClassName: "gpu-critical",
+			HeadlessService:   true,
+			Sidecars: []v1.SidecarSpec{{
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:       "routing-proxy",
+					Image:      "ghcr.io/llm-d/routing-sidecar:v0.2.0",
+					Roles:      []string{"decode"},
+					LeaderOnly: true,
+					Args:       []string{"--port=8000", "--decoder-port=8001"},
+				},
+				Ports: []v1.ContainerPortSpec{{Name: "proxy", ContainerPort: 8000}},
+				ReadyCheck: &v1.ProbeSpec{
+					HTTPGet: &v1.HTTPGetProbeSpec{Path: "/healthz", Port: 8000},
+				},
+			}},
+			Roles: []v1.RoleSpec{
+				{
+					Name:      "prefill",
+					Ingress:   &tr,
+					GroupSize: 1,
+					Image:     "vllm/vllm-openai:v0.9.2",
+					Args:      []string{"--port=8000"},
+					Resources: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")},
+				},
+				{
+					Name:      "decode",
+					Ingress:   &tr,
+					GroupSize: 2,
+					Image:     "vllm/vllm-openai:v0.9.2",
+					Script:    "ray start --head && vllm serve /models --port=8001",
+					Worker: &v1.WorkerExecSpec{
+						Script: "ray start --address=${LWS_LEADER_ADDRESS}:6379 --block",
+					},
+					Ports: []v1.ContainerPortSpec{{Name: "decoder", ContainerPort: 8001}},
+					ReadinessProbe: &v1.ProbeSpec{
+						HTTPGet: &v1.HTTPGetProbeSpec{Path: "/health", Port: 8001},
+					},
+					Resources: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8"), "rdma/hca": resource.MustParse("4")},
+				},
+			},
+			GangScheduling: &v1.GangSchedulingSpec{Provider: "volcano"},
+			Availability: &v1.AvailabilitySpec{
+				Rollout: &v1.RolloutSpec{MaxSurge: 1, MaxUnavailable: 0},
+			},
+		},
+	}
 
-	if got := pool.GetAPIVersion(); got != "inference.networking.k8s.io/v1" {
-		t.Fatalf("apiVersion = %q, want inference.networking.k8s.io/v1", got)
+	if err := ValidateInferenceDeployment(svc); err != nil {
+		t.Fatalf("ValidateInferenceDeployment failed: %v", err)
 	}
-	if pool.GetKind() != "InferencePool" || pool.GetName() != InferencePoolName(svc.Name) || pool.GetNamespace() != svc.Namespace {
-		t.Fatalf("identity = %s %s/%s", pool.GetKind(), pool.GetNamespace(), pool.GetName())
-	}
-
-	matchLabels, found, err := unstructured.NestedStringMap(pool.Object, "spec", "selector", "matchLabels")
-	if err != nil || !found {
-		t.Fatalf("spec.selector.matchLabels missing: found=%v err=%v", found, err)
-	}
-	if matchLabels[v1.LabelDeployment] != svc.Name || matchLabels[v1.LabelServing] != v1.LabelServingValue || len(matchLabels) != 2 {
-		t.Errorf("selector.matchLabels = %v", matchLabels)
+	plan, err := Compile(svc, baseCompileInput())
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
 	}
 
-	ports, _, _ := unstructured.NestedSlice(pool.Object, "spec", "targetPorts")
-	if len(ports) != 1 || ports[0].(map[string]any)["number"] != int64(DefaultServingPort) {
-		t.Errorf("spec.targetPorts = %v, want [{number: %d}]", ports, DefaultServingPort)
+	if len(plan.Deployments) != 1 || len(plan.LeaderWorkerSets) != 1 {
+		t.Fatalf("got %d Deployments and %d LWS, want 1 and 1", len(plan.Deployments), len(plan.LeaderWorkerSets))
+	}
+	lws := plan.LeaderWorkerSets[0]
+	if lws.Spec.RolloutStrategy == nil || lws.Spec.RolloutStrategy.Type != "RollingUpdate" {
+		t.Fatalf("expected LWS RollingUpdate rolloutStrategy, got %+v", lws.Spec.RolloutStrategy)
 	}
 
-	epp, found, err := unstructured.NestedMap(pool.Object, "spec", "endpointPickerRef")
-	if err != nil || !found {
-		t.Fatalf("spec.endpointPickerRef missing: found=%v err=%v", found, err)
+	leader := lws.Spec.LeaderWorkerTemplate.LeaderTemplate
+	worker := lws.Spec.LeaderWorkerTemplate.WorkerTemplate
+
+	if leader.Labels[v1.LabelServing] != v1.LabelServingValue {
+		t.Fatal("expected LWS Leader to carry serving=true")
 	}
-	if epp["name"] != EPPName(svc.Name) || epp["kind"] != "Service" {
-		t.Errorf("endpointPickerRef name/kind = %v/%v", epp["name"], epp["kind"])
+	if _, hasServing := worker.Labels[v1.LabelServing]; hasServing {
+		t.Fatal("LWS headless Worker must NOT carry serving=true")
 	}
-	if port, _ := epp["port"].(map[string]any); port["number"] != int64(DefaultEPPPort) {
-		t.Errorf("endpointPickerRef.port = %v, want number %d", epp["port"], DefaultEPPPort)
+	if len(leader.Spec.InitContainers) != 1 || leader.Spec.InitContainers[0].Name != "routing-proxy" {
+		t.Fatalf("expected leaderOnly sidecar on LWS Leader, got %+v", leader.Spec.InitContainers)
+	}
+	if len(worker.Spec.InitContainers) != 0 {
+		t.Fatalf("expected leaderOnly sidecar to be omitted from LWS Worker, got %+v", worker.Spec.InitContainers)
+	}
+	if worker.Spec.Containers[0].ReadinessProbe != nil {
+		t.Fatal("expected ReadinessProbe stripped from headless LWS Worker")
+	}
+	if !slices.Equal(worker.Spec.Containers[0].Args, []string{"ray start --address=${LWS_LEADER_ADDRESS}:6379 --block"}) {
+		t.Fatalf("unexpected LWS Worker args: %v", worker.Spec.Containers[0].Args)
 	}
 
-	// v1alpha2-only fields must not leak into the v1 object.
-	for _, legacy := range []string{"extensionRef", "targetPortNumber"} {
-		if _, ok := pool.Object["spec"].(map[string]any)[legacy]; ok {
-			t.Errorf("spec.%s is a v1alpha2 field and must not be rendered", legacy)
+	// Main decode engine container must NOT duplicate port 8000 owned by routing-proxy sidecar.
+	for _, cp := range leader.Spec.Containers[0].Ports {
+		if cp.ContainerPort == 8000 {
+			t.Fatal("decode engine container duplicated port 8000 already declared on routing-proxy sidecar")
 		}
+	}
+
+	// Volcano PodGroup must aggregate 1*1 (prefill) + 1*2 (decode) = 3 pods and 24 GPUs.
+	if plan.PodGroup == nil {
+		t.Fatal("expected Volcano PodGroup")
+	}
+	minMember, _, _ := unstructured.NestedInt64(plan.PodGroup.Object, "spec", "minMember")
+	if minMember != 3 {
+		t.Fatalf("PodGroup minMember = %d, want 3", minMember)
+	}
+	minRes, _, _ := unstructured.NestedStringMap(plan.PodGroup.Object, "spec", "minResources")
+	if minRes["nvidia.com/gpu"] != "24" {
+		t.Fatalf("PodGroup minResources[nvidia.com/gpu] = %q, want 24", minRes["nvidia.com/gpu"])
+	}
+}
+
+func TestEvaluateLifecycleTTL(t *testing.T) {
+	ttl := int64(600)
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	rt := metav1.NewTime(t0)
+	svc := &v1.InferenceDeployment{
+		Spec:   v1.InferenceDeploymentSpec{TTLSecondsAfterReady: &ttl},
+		Status: v1.InferenceDeploymentStatus{ReadySince: &rt},
+	}
+
+	eval := EvaluateLifecycle(svc, t0.Add(200*time.Second))
+	if eval.ShouldStop || eval.RequeueAfter != 400*time.Second {
+		t.Fatalf("before expiry: got %+v, want ShouldStop=false RequeueAfter=400s", eval)
+	}
+	evalExpired := EvaluateLifecycle(svc, t0.Add(601*time.Second))
+	if !evalExpired.ShouldStop || evalExpired.Reason != ReasonAutoStoppedByTTL {
+		t.Fatalf("after expiry: got %+v, want ShouldStop=true", evalExpired)
 	}
 }

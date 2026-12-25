@@ -23,55 +23,56 @@ import (
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
-	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
-const (
-	testEngineImage = "vllm/vllm-openai:latest"
-	testTimeout     = 15 * time.Second
-	testInterval    = 100 * time.Millisecond
-)
-
-var _ = Describe("Inference controllers", func() {
-	It("reconciles InferenceDeployment deployments, EPP, KEDA-absent condition (no CPU HPA), and stop", func() {
-		minRep := int32(2)
+var _ = Describe("InferenceDeployment Controller & Validating Webhook", func() {
+	It("reconciles multi-role Deployment + LWS, InferencePool, dynamic orphan pruning, and suspend", func() {
+		tr := true
+		rep1 := int32(1)
+		rep2 := int32(2)
 		svc := &v1.InferenceDeployment{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "llama-chat",
+				Name:      "pd-ctrl-test",
 				Namespace: "default",
-				Labels:    map[string]string{"kueue.x-k8s.io/queue-name": "alpha"},
 			},
 			Spec: v1.InferenceDeploymentSpec{
-				Engine: v1.InferEngineSpec{
-					Type:  v1.EngineVLLM,
-					Image: testEngineImage,
-				},
-				Roles: []v1.RoleSpec{{
-					Name:     "serving",
-					Kind:     v1.RoleKindServing,
-					Replicas: 2,
-					Resources: corev1.ResourceList{
-						"nvidia.com/gpu": resource.MustParse("1"),
+				ServingPorts: []v1.PortNumber{8000},
+				Roles: []v1.RoleSpec{
+					{
+						Name:      "prefill",
+						Ingress:   &tr,
+						Replicas:  &rep1,
+						GroupSize: 1,
+						Image:     "vllm/vllm-openai:v0.9.2",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("8"),
+							corev1.ResourceMemory: resource.MustParse("32Gi"),
+							"nvidia.com/gpu":      resource.MustParse("4"),
+						},
+						NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H20"},
 					},
-					Autoscaling: &v1.AutoscalingSpec{
-						MinReplicas:                &minRep,
-						MaxReplicas:                4,
-						ScaleUpQueueDepthThreshold: 8,
+					{
+						Name:      "decode",
+						Ingress:   &tr,
+						Replicas:  &rep2,
+						GroupSize: 2,
+						Image:     "vllm/vllm-openai:v0.9.2",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("8"),
+							corev1.ResourceMemory: resource.MustParse("32Gi"),
+							"nvidia.com/gpu":      resource.MustParse("8"),
+						},
+						NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H800"},
 					},
-				}},
-				Rollout: &v1.RolloutSpec{
-					MaxSurge:       1,
-					MaxUnavailable: 0,
 				},
 			},
 		}
@@ -81,97 +82,74 @@ var _ = Describe("Inference controllers", func() {
 		})
 
 		Eventually(func(g Gomega) {
-			var cur v1.InferenceDeployment
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStarting))
-			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(2)))
-			g.Expect(cur.Status.ResolvedTotalGPUs).To(Equal(int32(2)))
-			g.Expect(cur.Status.InferencePoolName).To(Equal("ipool-llama-chat"))
-			cond := meta.FindStatusCondition(cur.Status.Conditions, condAutoscalingReady)
-			g.Expect(cond).NotTo(BeNil())
-			g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(cond.Reason).To(Equal("KEDACRDAbsent"))
-		}, testTimeout, testInterval).Should(Succeed())
+			var dep appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test-prefill"}, &dep)).To(Succeed())
 
-		var dep appsv1.Deployment
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &dep)
-		}, testTimeout, testInterval).Should(Succeed())
-		Expect(*dep.Spec.Replicas).To(Equal(int32(2)))
+			lws := &unstructured.Unstructured{}
+			lws.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test-decode-lws"}, lws)).To(Succeed())
 
-		var eppSvc corev1.Service
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSvc)
-		}, testTimeout, testInterval).Should(Succeed())
+			pool := &unstructured.Unstructured{}
+			pool.SetGroupVersionKind(compiler.InferencePoolGVK)
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "ipool-pd-ctrl-test"}, pool)).To(Succeed())
 
-		var eppSA corev1.ServiceAccount
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppSA)
-		}, testTimeout, testInterval).Should(Succeed())
-		var eppRole rbacv1.Role
-		Eventually(func() error {
-			return k8sClient.Get(ctx, types.NamespacedName{Name: compiler.EPPName(svc.Name), Namespace: svc.Namespace}, &eppRole)
-		}, testTimeout, testInterval).Should(Succeed())
+			var got v1.InferenceDeployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test"}, &got)).To(Succeed())
+			// 1*4 (prefill) + 2*2*8 (decode) = 36 GPUs
+			g.Expect(got.Status.ResolvedTotalGPUs).To(Equal(int32(36)))
+			g.Expect(got.Status.Roles).To(HaveLen(2))
+		}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
 
-		// Verify NO broken CPU HPA fallback was created when KEDA CRD is absent.
-		var hpa autoscalingv2.HorizontalPodAutoscaler
-		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &hpa))).To(BeTrue())
-
-		Eventually(func() error {
-			var cur v1.InferenceDeployment
-			if err := k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur); err != nil {
-				return err
-			}
-			cur.Spec.Suspend = true
-			return k8sClient.Update(ctx, &cur)
-		}, testTimeout, testInterval).Should(Succeed())
-
+		By("shrinking to a single role and verifying dynamic orphan pruning of decode LWS & internal Services")
 		Eventually(func(g Gomega) {
 			var cur v1.InferenceDeployment
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.DeploymentPhaseStopped))
-			g.Expect(cur.Status.DesiredReplicas).To(Equal(int32(0)))
-		}, testTimeout, testInterval).Should(Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test"}, &cur)).To(Succeed())
+			cur.Spec.Roles = cur.Spec.Roles[:1]
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, 5*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			lws := &unstructured.Unstructured{}
+			lws.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test-decode-lws"}, lws)
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			var oldDep appsv1.Deployment
+			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test-prefill"}, &oldDep)
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			var singleDep appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test"}, &singleDep)).To(Succeed())
+		}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		By("suspending the deployment and verifying Phase=Stopped and replicas=0")
+		Eventually(func(g Gomega) {
+			var cur v1.InferenceDeployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test"}, &cur)).To(Succeed())
+			cur.Spec.Suspend = true
+			g.Expect(k8sClient.Update(ctx, &cur)).To(Succeed())
+		}, 5*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			var got v1.InferenceDeployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pd-ctrl-test"}, &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal(v1.DeploymentPhaseStopped))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
-	It("reconciles InferenceRoute", func() {
-		servingSvc := &v1.InferenceDeployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "qwen-serving-pool", Namespace: "default"},
+	It("blocks forbidden tenant hostNetwork and disallowed KEDA trigger types in the Validating Webhook", func() {
+		bad := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-hostnet", Namespace: "default"},
 			Spec: v1.InferenceDeploymentSpec{
-				Engine: v1.InferEngineSpec{Image: testEngineImage},
-				Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+				Roles: []v1.RoleSpec{{
+					Name:        "serving",
+					Image:       "vllm/vllm-openai:v0.9.2",
+					HostNetwork: true,
+				}},
 			},
 		}
-		Expect(k8sClient.Create(ctx, servingSvc)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, servingSvc) })
-
-		// Mark the Deployment ready so the InferenceDeployment transitions to Ready.
-		Eventually(func(g Gomega) {
-			var dep appsv1.Deployment
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: servingSvc.Name, Namespace: servingSvc.Namespace}, &dep)).To(Succeed())
-			dep.Status.Replicas = 1
-			dep.Status.ReadyReplicas = 1
-			dep.Status.UpdatedReplicas = 1
-			g.Expect(k8sClient.Status().Update(ctx, &dep)).To(Succeed())
-		}, testTimeout, testInterval).Should(Succeed())
-
-		mroute := &v1.InferenceRoute{
-			ObjectMeta: metav1.ObjectMeta{Name: "qwen-public", Namespace: "default"},
-			Spec: v1.InferenceRouteSpec{
-				ModelNames: []string{"qwen-72b"},
-				Backends: []v1.RouteBackend{
-					{DeploymentRef: v1.ObjectRef{Name: servingSvc.Name}, Weight: 100},
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, mroute)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, mroute) })
-
-		Eventually(func(g Gomega) {
-			var cur v1.InferenceRoute
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: mroute.Name, Namespace: mroute.Namespace}, &cur)).To(Succeed())
-			g.Expect(cur.Status.Phase).To(Equal(v1.InferenceRouteReady))
-			g.Expect(cur.Status.HTTPRouteName).To(Equal("iroute-qwen-public"))
-		}, testTimeout, testInterval).Should(Succeed())
+		err := k8sClient.Create(ctx, bad)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("hostNetwork=true is forbidden"))
 	})
 })

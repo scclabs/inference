@@ -14,11 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package samples verifies that the manifests under config/samples are accepted by
-// the apiserver under the CRD schemas generated into config/crd/bases.
-//
-// The test runs its own envtest control plane without any reconcilers, so it only
-// exercises admission (schema validation and defaulting) for the sample objects.
+// Package samples verifies that all manifests under config/samples are accepted by
+// kube-apiserver under the generated CRD schema and CEL rules in config/crd/bases.
 package samples
 
 import (
@@ -57,7 +54,6 @@ func decodeFile(t *testing.T, path string) *unstructured.Unstructured {
 	return obj
 }
 
-// listedSamples returns the file names referenced by config/samples/kustomization.yaml.
 func listedSamples(t *testing.T) []string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(samplesDir, "kustomization.yaml"))
@@ -74,7 +70,23 @@ func listedSamples(t *testing.T) []string {
 	return k.Resources
 }
 
-// TestKustomizationListsEverySample guards against a sample being added without being listed.
+func firstEnvTestBinaryDir() string {
+	if os.Getenv("KUBEBUILDER_ASSETS") != "" {
+		return ""
+	}
+	basePath := filepath.Join("..", "..", "bin", "k8s")
+	entries, err := os.ReadDir(basePath)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return filepath.Join(basePath, entry.Name())
+		}
+	}
+	return ""
+}
+
 func TestKustomizationListsEverySample(t *testing.T) {
 	listed := map[string]bool{}
 	for _, r := range listedSamples(t) {
@@ -107,9 +119,12 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 		CRDDirectoryPaths:     []string{crdDir},
 		ErrorIfCRDPathMissing: true,
 	}
+	if dir := firstEnvTestBinaryDir(); dir != "" {
+		env.BinaryAssetsDirectory = dir
+	}
 	cfg, err := env.Start()
 	if err != nil {
-		t.Fatalf("start envtest (run via make test so KUBEBUILDER_ASSETS is set): %v", err)
+		t.Fatalf("start envtest: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := env.Stop(); err != nil {
@@ -133,7 +148,6 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 				t.Fatalf("created %s/%s has no UID", kind, obj.GetName())
 			}
 
-			// Read back to confirm the object was persisted, not only echoed.
 			got := &unstructured.Unstructured{}
 			got.SetGroupVersionKind(obj.GroupVersionKind())
 			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), got); err != nil {
@@ -145,90 +159,83 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 		})
 	}
 
-	// Defaults declared with kubebuilder markers must be applied by the apiserver.
-	t.Run("defaults applied to minimal InferenceDeployment", func(t *testing.T) {
+	t.Run("openapi defaults applied to minimal InferenceDeployment", func(t *testing.T) {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml")).GroupVersionKind())
 		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "qwen3-32b-minimal"}, obj); err != nil {
 			t.Fatalf("get minimal InferenceDeployment: %v", err)
-		}
-		want := map[string]string{
-			"spec.engine.type":               "vllm",
-			"spec.scheduling.capacityPolicy": "Guaranteed",
-		}
-		for path, value := range want {
-			fields := strings.Split(path, ".")
-			got, found, err := unstructured.NestedString(obj.Object, fields...)
-			if err != nil || !found {
-				t.Errorf("%s: not set (found=%v err=%v)", path, found, err)
-				continue
-			}
-			if got != value {
-				t.Errorf("%s = %q, want default %q", path, got, value)
-			}
 		}
 		roles, found, err := unstructured.NestedSlice(obj.Object, "spec", "roles")
 		if err != nil || !found || len(roles) != 1 {
 			t.Fatalf("expected 1 role on minimal InferenceDeployment, got found=%v len=%d err=%v", found, len(roles), err)
 		}
 		r0, _ := roles[0].(map[string]any)
-		if r0["kind"] != "Serving" || r0["workloadMode"] != "Auto" || r0["replicas"] != int64(1) {
-			t.Errorf("unexpected role defaults: %+v", r0)
+		if r0["groupSize"] != int64(1) {
+			t.Errorf("expected default groupSize=1, got %+v", r0)
 		}
 	})
 
-	// Negative controls: the same client must reject objects that violate the CRD CEL & schema rules.
-	t.Run("rejects InferenceDeployment without engine.image or role.image", func(t *testing.T) {
+	t.Run("rejects role without image", func(t *testing.T) {
 		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
 		obj.SetName("invalid-no-image")
-		if err := unstructured.SetNestedField(obj.Object, map[string]any{}, "spec", "engine"); err != nil {
-			t.Fatalf("set engine: %v", err)
-		}
-		err := c.Create(ctx, obj)
-		if !apierrors.IsInvalid(err) {
-			t.Fatalf("expected Invalid error for missing image, got: %v", err)
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		delete(roles[0].(map[string]any), "image")
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for missing role.image, got: %v", err)
 		}
 	})
 
-	t.Run("rejects InferenceDeployment with reserved role podLabel prefix", func(t *testing.T) {
+	t.Run("rejects reserved role podLabel prefix", func(t *testing.T) {
 		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
 		obj.SetName("invalid-reserved-label")
-		roles, _, err := unstructured.NestedSlice(obj.Object, "spec", "roles")
-		if err != nil || len(roles) == 0 {
-			t.Fatalf("read roles: err=%v len=%d", err, len(roles))
-		}
-		r0 := roles[0].(map[string]any)
-		r0["podLabels"] = map[string]any{"inference.scclabs.dev/serving": "true"}
-		if err := unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles"); err != nil {
-			t.Fatalf("set roles: %v", err)
-		}
-		err = c.Create(ctx, obj)
-		if !apierrors.IsInvalid(err) {
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		roles[0].(map[string]any)["podLabels"] = map[string]any{"inference.scclabs.dev/serving": "true"}
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
 			t.Fatalf("expected Invalid error for reserved podLabel prefix, got: %v", err)
 		}
 	})
 
-	t.Run("rejects InferenceDeployment with empty roles", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
-		obj.SetName("invalid-no-roles")
-		if err := unstructured.SetNestedSlice(obj.Object, []any{}, "spec", "roles"); err != nil {
-			t.Fatalf("set roles: %v", err)
+	t.Run("rejects multi-role deployment without any ingress=true", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment_pd_router.yaml"))
+		obj.SetName("invalid-no-ingress")
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		for i := range roles {
+			delete(roles[i].(map[string]any), "ingress")
 		}
-		err := c.Create(ctx, obj)
-		if !apierrors.IsInvalid(err) {
-			t.Fatalf("expected Invalid error for empty roles, got: %v", err)
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error when no multi-role sets ingress=true, got: %v", err)
 		}
 	})
 
-	t.Run("rejects InferenceRoute without backends", func(t *testing.T) {
-		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferenceroute.yaml"))
-		obj.SetName("invalid-no-backends")
-		if err := unstructured.SetNestedSlice(obj.Object, []any{}, "spec", "backends"); err != nil {
-			t.Fatalf("set backends: %v", err)
+	t.Run("rejects gangScheduling combined with autoscaling.minReplicas=0", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-gang-scale-to-zero")
+		_ = unstructured.SetNestedMap(obj.Object, map[string]any{"provider": "auto"}, "spec", "gangScheduling")
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		roles[0].(map[string]any)["autoscaling"] = map[string]any{
+			"minReplicas": int64(0),
+			"maxReplicas": int64(4),
+			"triggers": []any{
+				map[string]any{"type": "cpu", "metadata": map[string]any{"value": "80"}},
+			},
 		}
-		err := c.Create(ctx, obj)
-		if !apierrors.IsInvalid(err) {
-			t.Fatalf("expected Invalid error for empty backends, got: %v", err)
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for gangScheduling + minReplicas=0, got: %v", err)
+		}
+	})
+
+	t.Run("rejects role.worker when groupSize is 1", func(t *testing.T) {
+		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj.SetName("invalid-worker-groupsize-1")
+		roles, _, _ := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		roles[0].(map[string]any)["worker"] = map[string]any{"script": "echo worker"}
+		_ = unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles")
+		if err := c.Create(ctx, obj); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for role.worker with groupSize=1, got: %v", err)
 		}
 	})
 }

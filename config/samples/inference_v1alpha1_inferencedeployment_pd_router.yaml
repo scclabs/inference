@@ -1,0 +1,65 @@
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
+metadata:
+  name: deepseek-v3-pd-router
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: prod-reserved
+spec:
+  volumes:
+    - name: model
+      mountPath: /models
+      readOnly: true
+      roles: [prefill, decode]
+      persistentVolumeClaim:
+        claimName: models-pvc
+      subPath: deepseek-v3-fp8
+  roles:
+    - name: prefill
+      replicas: 2
+      groupSize: 1
+      image: lmsysorg/sglang:v0.4.5
+      args:
+        - python3
+        - -m
+        - sglang.launch_server
+        - --model-path=/models
+        - --tp-size=8
+        - --disaggregation-mode=prefill
+      resources:
+        cpu: "64"
+        memory: 512Gi
+        nvidia.com/gpu: "8"
+        rdma/hca: "1"
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H20
+    - name: decode
+      replicas: 2
+      groupSize: 2
+      image: lmsysorg/sglang:v0.4.5
+      script: |
+        python3 -m sglang.launch_server \
+          --model-path=/models \
+          --tp-size=8 --pp-size=2 \
+          --dist-init-addr=${LWS_LEADER_ADDRESS}:20000 \
+          --nnodes=${LWS_GROUP_SIZE} --node-rank=${LWS_WORKER_INDEX} \
+          --disaggregation-mode=decode
+      resources:
+        cpu: "64"
+        memory: 512Gi
+        nvidia.com/gpu: "8"
+        rdma/hca: "4"
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-H800
+    - name: router
+      ingress: true
+      replicas: 2
+      image: ghcr.io/scclabs/sglang-router:v0.4.5
+      args:
+        - --prefill=http://deepseek-v3-pd-router-prefill:8000
+        - --decode=http://deepseek-v3-pd-router-decode:8000
+      resources:
+        cpu: "8"
+        memory: 16Gi
+  gangScheduling:
+    provider: auto

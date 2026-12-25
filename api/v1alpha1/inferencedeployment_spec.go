@@ -19,92 +19,23 @@ package v1alpha1
 import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// CapacityPolicy controls preemption toleration, Surge-before-Evict defaults, and
-// host-node preemption observation.
-// +kubebuilder:validation:Enum=Guaranteed;Preemptible
-type CapacityPolicy string
+// PortNumber represents a valid TCP/UDP/SCTP port number (1-65535).
+// +kubebuilder:validation:Minimum=1
+// +kubebuilder:validation:Maximum=65535
+type PortNumber int32
+
+// EPPFailureMode selects how Envoy / Gateway handles Endpoint Picker unavailability.
+// +kubebuilder:validation:Enum=FailClose;FailOpen
+type EPPFailureMode string
 
 const (
-	CapacityPolicyGuaranteed  CapacityPolicy = "Guaranteed"
-	CapacityPolicyPreemptible CapacityPolicy = "Preemptible"
+	EPPFailureModeFailClose EPPFailureMode = "FailClose"
+	EPPFailureModeFailOpen  EPPFailureMode = "FailOpen"
 )
 
-// EngineType names an inference engine profile (e.g. "vllm", "vllm-mp", "sglang",
-// "triton", "custom", or a custom profile registered via EngineProfileRegistry).
-type EngineType string
-
-const (
-	EngineVLLM   EngineType = "vllm"
-	EngineVLLMMP EngineType = "vllm-mp"
-	EngineSGLang EngineType = "sglang"
-	EngineTriton EngineType = "triton"
-	EngineCustom EngineType = "custom"
-)
-
-// TopologyMode describes the effective compiled topology of a role or deployment.
-// +kubebuilder:validation:Enum=Auto;SingleNode;MultiNode;Disaggregated
-type TopologyMode string
-
-const (
-	TopologyAuto          TopologyMode = "Auto"
-	TopologySingleNode    TopologyMode = "SingleNode"
-	TopologyMultiNode     TopologyMode = "MultiNode"
-	TopologyDisaggregated TopologyMode = "Disaggregated"
-)
-
-// RoleKind classifies a role's serving and disaggregation behavior within spec.roles[].
-// +kubebuilder:validation:Enum=Serving;Prefill;Decode;Router;Worker
-type RoleKind string
-
-const (
-	// RoleKindServing serves user inference traffic directly (SingleNode or MultiNode LWS).
-	RoleKindServing RoleKind = "Serving"
-	// RoleKindPrefill executes prefill computation in a disaggregated deployment
-	// (never carries inference.scclabs.dev/serving=true).
-	RoleKindPrefill RoleKind = "Prefill"
-	// RoleKindDecode executes decode generation in a disaggregated deployment
-	// (carries serving=true unless a Router role is present).
-	RoleKindDecode RoleKind = "Decode"
-	// RoleKindRouter runs a data-plane coordinator fronting Prefill/Decode roles
-	// (not an engine worker; carries serving=true).
-	RoleKindRouter RoleKind = "Router"
-	// RoleKindWorker runs an auxiliary engine role (e.g. multimodal Encoder or Draft model)
-	// included in <name>-workers headless discovery without directly serving external traffic.
-	RoleKindWorker RoleKind = "Worker"
-)
-
-// RoleWorkloadMode controls whether a role compiles to Deployment or LeaderWorkerSet.
-// +kubebuilder:validation:Enum=Auto;SingleNode;MultiNode
-type RoleWorkloadMode string
-
-const (
-	RoleWorkloadAuto       RoleWorkloadMode = "Auto"
-	RoleWorkloadSingleNode RoleWorkloadMode = "SingleNode"
-	RoleWorkloadMultiNode  RoleWorkloadMode = "MultiNode"
-)
-
-// KVCacheRoutingMode selects llm-d EPP KV-cache awareness mode.
-// +kubebuilder:validation:Enum=Heuristic;PreciseEvents
-type KVCacheRoutingMode string
-
-const (
-	KVCacheRoutingHeuristic     KVCacheRoutingMode = "Heuristic"
-	KVCacheRoutingPreciseEvents KVCacheRoutingMode = "PreciseEvents"
-)
-
-// EPPMode selects Dedicated per-deployment EPP or Disabled direct Service routing.
-// +kubebuilder:validation:Enum=Dedicated;Disabled
-type EPPMode string
-
-const (
-	EPPModeDedicated EPPMode = "Dedicated"
-	EPPModeDisabled  EPPMode = "Disabled"
-)
-
-// PodSecurityContextSpec exposes only safe UID/GID identity controls (compatible with PSA restricted).
+// PodSecurityContextSpec exposes safe UID/GID identity controls (compatible with PSA restricted).
 type PodSecurityContextSpec struct {
 	// RunAsUser sets the UID for workload containers.
 	// +kubebuilder:validation:Minimum=0
@@ -123,14 +54,14 @@ type PodSecurityContextSpec struct {
 	RunAsNonRoot *bool `json:"runAsNonRoot,omitempty"`
 }
 
-// TCPSocketProbeSpec checks readiness by opening a TCP connection on Port.
+// TCPSocketProbeSpec checks health by opening a TCP connection on Port.
 type TCPSocketProbeSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port"`
 }
 
-// HTTPGetProbeSpec checks readiness by issuing an HTTP(S) GET request.
+// HTTPGetProbeSpec checks health via HTTP(S) GET on the Pod IP (explicitly omitting host to prevent kubelet SSRF).
 type HTTPGetProbeSpec struct {
 	// +kubebuilder:default="/"
 	// +kubebuilder:validation:MaxLength=256
@@ -145,75 +76,54 @@ type HTTPGetProbeSpec struct {
 	Scheme corev1.URIScheme `json:"scheme,omitempty"`
 }
 
-// ExecProbeSpec checks readiness by executing Command directly as argv (not via shell).
+// GRPCProbeSpec checks health via the standard gRPC health checking protocol on the Pod IP.
+type GRPCProbeSpec struct {
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	Service *string `json:"service,omitempty"`
+}
+
+// ExecProbeSpec checks health by executing Command directly as argv (not via shell).
 type ExecProbeSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	Command []string `json:"command"`
 }
 
-// ReadyCheckSpec defines a restricted startup probe for native sidecar containers so the
-// engine container starts only after the sidecar is ready.
-// +kubebuilder:validation:XValidation:rule="(has(self.tcpSocket) ? 1 : 0) + (has(self.httpGet) ? 1 : 0) + (has(self.exec) ? 1 : 0) == 1",message="readyCheck must specify exactly one of tcpSocket, httpGet, or exec"
-type ReadyCheckSpec struct {
+// ProbeSpec defines a compact, SSRF-safe container probe aligned with Kubernetes native Probe field names.
+// +kubebuilder:validation:XValidation:rule="(has(self.tcpSocket) ? 1 : 0) + (has(self.httpGet) ? 1 : 0) + (has(self.grpc) ? 1 : 0) + (has(self.exec) ? 1 : 0) == 1",message="probe must specify exactly one of tcpSocket, httpGet, grpc, or exec"
+type ProbeSpec struct {
+	// +optional
+	HTTPGet *HTTPGetProbeSpec `json:"httpGet,omitempty"`
 	// +optional
 	TCPSocket *TCPSocketProbeSpec `json:"tcpSocket,omitempty"`
 	// +optional
-	HTTPGet *HTTPGetProbeSpec `json:"httpGet,omitempty"`
+	GRPC *GRPCProbeSpec `json:"grpc,omitempty"`
 	// +optional
 	Exec *ExecProbeSpec `json:"exec,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=600
 	// +optional
 	InitialDelaySeconds int32 `json:"initialDelaySeconds,omitempty"`
-	// +kubebuilder:default=5
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=60
+	// +kubebuilder:validation:Maximum=300
 	// +optional
 	PeriodSeconds int32 `json:"periodSeconds,omitempty"`
-	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=300
+	// +optional
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=30
 	// +optional
-	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
-	// +kubebuilder:default=30
+	SuccessThreshold int32 `json:"successThreshold,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=360
 	// +optional
 	FailureThreshold int32 `json:"failureThreshold,omitempty"`
-}
-
-// InferProbeSpec configures one HTTP health probe for the engine container.
-type InferProbeSpec struct {
-	// Enabled toggles this probe. When omitted, defaults depend on probe type.
-	// +optional
-	Enabled *bool `json:"enabled,omitempty"`
-	// Path overrides the default HTTP health endpoint path.
-	// +kubebuilder:validation:MaxLength=256
-	// +optional
-	Path string `json:"path,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	InitialDelaySeconds int32 `json:"initialDelaySeconds,omitempty"`
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	PeriodSeconds int32 `json:"periodSeconds,omitempty"`
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	FailureThreshold int32 `json:"failureThreshold,omitempty"`
-}
-
-// InferProbesSpec groups startup, readiness, and liveness probe overrides.
-type InferProbesSpec struct {
-	// +optional
-	Startup *InferProbeSpec `json:"startup,omitempty"`
-	// +optional
-	Readiness *InferProbeSpec `json:"readiness,omitempty"`
-	// +optional
-	Liveness *InferProbeSpec `json:"liveness,omitempty"`
 }
 
 // PortExposeTarget selects which pods receive traffic from an exposed port Service.
@@ -221,13 +131,13 @@ type InferProbesSpec struct {
 type PortExposeTarget string
 
 const (
-	// PortExposeTargetLeader routes Service traffic to leader/rank-0 pods (or all pods on SingleNode).
+	// PortExposeTargetLeader routes Service traffic to leader/rank-0 pods (or all pods on groupSize=1).
 	PortExposeTargetLeader PortExposeTarget = "Leader"
 	// PortExposeTargetAll load-balances Service traffic across all replicas/workers of the role.
 	PortExposeTargetAll PortExposeTarget = "All"
 )
 
-// ContainerPortSpec declares a container port and optionally creates a ClusterIP Service
+// ContainerPortSpec declares a container port and optionally creates a dedicated ClusterIP Service
 // exposing it (e.g. metrics, control plane, profiling, or RL weight sync).
 // +kubebuilder:validation:XValidation:rule="!has(self.exposeTarget) || (has(self.expose) && self.expose)",message="exposeTarget requires expose=true"
 type ContainerPortSpec struct {
@@ -266,38 +176,102 @@ func (p ContainerPortSpec) EffectiveExposeTarget() PortExposeTarget {
 	return PortExposeTargetLeader
 }
 
-// ParallelismSpec configures tensor/pipeline/expert parallelism for a role.
-type ParallelismSpec struct {
-	// TP is the tensor parallel size (default 1).
-	// +kubebuilder:default=1
-	// +kubebuilder:validation:Minimum=1
+// WorkerExecSpec optionally overrides the container command/args/script used by headless
+// LeaderWorkerSet worker Pods when groupSize >= 2 (e.g. vLLM Ray worker nodes).
+// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="worker.script is mutually exclusive with worker.command and worker.args"
+// +kubebuilder:validation:XValidation:rule="(has(self.script) && size(self.script) > 0) || (has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)",message="worker must set command, args, or script"
+type WorkerExecSpec struct {
+	// Command sets Kubernetes-native exec argv for LWS worker Pods (mutually exclusive with script).
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
 	// +optional
-	TP int32 `json:"tp,omitempty"`
-	// PP is the pipeline parallel size (default 1).
-	// +kubebuilder:default=1
-	// +kubebuilder:validation:Minimum=1
+	Command []string `json:"command,omitempty"`
+	// Args sets container args for LWS worker Pods (mutually exclusive with script).
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=128
 	// +optional
-	PP int32 `json:"pp,omitempty"`
-	// ExpertParallel enables MoE expert parallelism (e.g. vLLM --enable-expert-parallel).
+	Args []string `json:"args,omitempty"`
+	// Script runs a non-login POSIX shell script on LWS worker Pods (mutually exclusive with command/args).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=65536
 	// +optional
-	ExpertParallel bool `json:"expertParallel,omitempty"`
-	// GroupSize optionally overrides the derived LeaderWorkerSet group size (>=2) when
-	// accelerator counts are injected externally by a Mutating Webhook.
-	// +kubebuilder:validation:Minimum=2
-	// +optional
-	GroupSize *int32 `json:"groupSize,omitempty"`
+	Script string `json:"script,omitempty"`
 }
 
-// RoleSpec defines one workload role inside an InferenceDeployment (single-role or
-// heterogeneous multi-role such as Prefill/Decode/Router/Encoder/Draft).
+// KEDATriggerSpec maps directly onto a KEDA ScaledObject ScaleTriggers entry.
+type KEDATriggerSpec struct {
+	// Type names the KEDA scaler (e.g. "prometheus", "cron", "cpu", "memory"), subject to
+	// SecurityPolicy.AllowedKEDATriggerTypes.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Type string `json:"type"`
+	// Name optionally names this trigger in the KEDA ScaledObject.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Name string `json:"name,omitempty"`
+	// Metadata passes scaler-specific key-value parameters to KEDA. For type="prometheus",
+	// omitting serverAddress automatically injects the cluster default Prometheus URL.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=32
+	Metadata map[string]string `json:"metadata"`
+	// AuthenticationRef optionally references a KEDA TriggerAuthentication in the same namespace.
+	// +optional
+	AuthenticationRef *corev1.LocalObjectReference `json:"authenticationRef,omitempty"`
+	// UseCachedMetrics forwards KEDA trigger useCachedMetrics.
+	// +optional
+	UseCachedMetrics bool `json:"useCachedMetrics,omitempty"`
+}
+
+// AutoscalingSpec configures KEDA ScaledObject generation and HPA scale-down stabilization for a role.
+// +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || self.minReplicas <= self.maxReplicas",message="autoscaling.minReplicas cannot exceed autoscaling.maxReplicas"
+type AutoscalingSpec struct {
+	// MinReplicas sets KEDA minReplicaCount (default 1; 0 enables scale-to-zero and is mutually exclusive with gangScheduling).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=512
+	// +optional
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+	// MaxReplicas sets KEDA maxReplicaCount.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=512
+	MaxReplicas int32 `json:"maxReplicas"`
+	// PollingInterval sets KEDA pollingInterval in seconds.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	PollingInterval *int32 `json:"pollingInterval,omitempty"`
+	// CooldownPeriod sets KEDA cooldownPeriod (1 -> 0 scale-to-zero wait window in seconds).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	CooldownPeriod *int32 `json:"cooldownPeriod,omitempty"`
+	// ScaleDownStabilizationSeconds compiles into HPA behavior.scaleDown.stabilizationWindowSeconds
+	// to prevent GPU thrashing during non-zero scale-downs (N -> N-1).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	ScaleDownStabilizationSeconds *int32 `json:"scaleDownStabilizationSeconds,omitempty"`
+	// MaxScaleDownPods limits HPA non-zero scale-down speed to at most this many replicas per 60 seconds.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=256
+	// +optional
+	MaxScaleDownPods *int32 `json:"maxScaleDownPods,omitempty"`
+	// Triggers defines native KEDA triggers for this role.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Triggers []KEDATriggerSpec `json:"triggers"`
+}
+
+// RoleSpec defines one workload role inside an InferenceDeployment.
+// groupSize=1 compiles to a Kubernetes Deployment; groupSize>=2 compiles to a LeaderWorkerSet.
 // +kubebuilder:validation:XValidation:rule="self.name != 'epp'",message="role.name 'epp' is reserved by the operator"
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="role.script is mutually exclusive with role.command and role.args"
+// +kubebuilder:validation:XValidation:rule="!has(self.worker) || (has(self.groupSize) && self.groupSize >= 2)",message="role.worker requires role.groupSize >= 2"
 // +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.split('/').exists(seg, seg == '..'))",message="role.workingDir must be an absolute path without '..'"
 // +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-'))",message="role.resources cannot request hugepages-*"
 // +kubebuilder:validation:XValidation:rule="!has(self.podLabels) || self.podLabels.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('app.kubernetes.io/') && !k.startsWith('leaderworkerset.x-k8s.io/'))",message="role.podLabels cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, app.kubernetes.io/, or leaderworkerset.x-k8s.io/ prefixes"
 // +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('leaderworkerset.x-k8s.io/'))",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, or leaderworkerset.x-k8s.io/ prefixes"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each role.envFrom entry must set exactly one of configMapRef or secretRef"
-// +kubebuilder:validation:XValidation:rule="(!has(self.kind) || self.kind != 'Router') || (!has(self.workloadMode) || self.workloadMode != 'MultiNode')",message="Router role cannot use workloadMode MultiNode"
 type RoleSpec struct {
 	// Name uniquely identifies the role (DNS-1123 label, <=24 chars).
 	// +kubebuilder:validation:MinLength=1
@@ -305,69 +279,83 @@ type RoleSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 
-	// Kind classifies the role's traffic and disaggregation behavior (default Serving).
-	// +kubebuilder:default=Serving
+	// Ingress marks whether Pods of this role (Leader Pods when groupSize>=2) receive primary
+	// serving traffic via the main Service and GAIE InferencePool. Defaults to true when
+	// spec.roles has length 1; in multi-role deployments at least one role must set ingress=true.
 	// +optional
-	Kind RoleKind `json:"kind,omitempty"`
+	Ingress *bool `json:"ingress,omitempty"`
 
-	// WorkloadMode selects Auto (default), SingleNode (Deployment), or MultiNode (LeaderWorkerSet).
-	// +kubebuilder:default=Auto
-	// +optional
-	WorkloadMode RoleWorkloadMode `json:"workloadMode,omitempty"`
-
-	// Replicas is the desired replica count (Deployment Pods or LWS groups; default 1).
-	// +kubebuilder:default=1
+	// Replicas sets the desired static replica count (Deployment Pods or LWS groups; defaults to 1
+	// when omitted and autoscaling is nil).
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=256
 	// +optional
-	Replicas int32 `json:"replicas,omitempty"`
+	Replicas *int32 `json:"replicas,omitempty"`
 
-	// Parallelism configures tensor/pipeline/expert parallelism for this role.
+	// GroupSize sets Pods per replica: 1 (default) renders a Deployment; >=2 renders a LeaderWorkerSet.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=128
 	// +optional
-	Parallelism *ParallelismSpec `json:"parallelism,omitempty"`
+	GroupSize int32 `json:"groupSize,omitempty"`
 
-	// FlavorRef optionally overrides top-level spec.flavorRef for this role
-	// (expanded strictly in memory without mutating user spec).
-	// +optional
-	FlavorRef *TypedObjectRef `json:"flavorRef,omitempty"`
-
-	// Image optionally overrides spec.engine.image for this role (e.g. dedicated P/D router image).
+	// Image is the container image for this role.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
-	// +optional
-	Image string `json:"image,omitempty"`
+	Image string `json:"image"`
 
-	// Command sets Kubernetes-native exec argv for this role (mutually exclusive with script).
+	// ImagePullPolicy controls container image pull policy (Always, IfNotPresent, Never).
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
+	// +optional
+	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
+
+	// Command sets Kubernetes-native exec argv (mutually exclusive with script).
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Command []string `json:"command,omitempty"`
 
-	// Args overrides container args for this role (mutually exclusive with script).
+	// Args sets container args (mutually exclusive with script).
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=128
 	// +optional
 	Args []string `json:"args,omitempty"`
 
-	// Script runs a non-login POSIX shell script for this role (mutually exclusive with command/args).
+	// Script runs a non-login POSIX shell script via /bin/sh -c (mutually exclusive with command/args).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
 	// +optional
 	Script string `json:"script,omitempty"`
 
-	// ExtraArgs appends role-specific CLI arguments to generated or inherited engine args.
-	// +kubebuilder:validation:MaxItems=128
+	// Worker optionally overrides command/args/script for headless LWS worker Pods when groupSize >= 2.
 	// +optional
-	ExtraArgs []string `json:"extraArgs,omitempty"`
+	Worker *WorkerExecSpec `json:"worker,omitempty"`
 
-	// WorkingDir overrides spec.engine.workingDir for this role.
+	// WorkingDir sets the container working directory.
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	WorkingDir string `json:"workingDir,omitempty"`
 
-	// Resources merges per-role Kubernetes ResourceList keys over flavor resources and renders
-	// symmetrically into container Requests == Limits (Guaranteed QoS).
-	// Omitting accelerator keys creates a CPU-only role unless flavorRef or an external webhook supplies them.
+	// Ports exposes additional ports on this role's containers and optionally creates Services.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	Ports []ContainerPortSpec `json:"ports,omitempty"`
+
+	// Env sets environment variables on the role container.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=128
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EnvFrom populates environment variables from ConfigMaps or Secrets.
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
+
+	// Resources renders symmetric container Requests == Limits (Guaranteed QoS).
 	// +kubebuilder:validation:MaxProperties=12
 	// +optional
 	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
@@ -377,39 +365,43 @@ type RoleSpec struct {
 	// +optional
 	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
 
-	// ShmRatio overrides /dev/shm size relative to Memory for this role (default "0.5").
+	// ShmRatio sets /dev/shm memory EmptyDir size relative to container memory (default "0.5").
 	// +optional
 	ShmRatio string `json:"shmRatio,omitempty"`
 
-	// RDMA explicitly enables or disables high-speed fabric attachment for this role.
+	// StartupProbe configures container startup health checking (Leader-only when groupSize >= 2).
 	// +optional
-	RDMA *bool `json:"rdma,omitempty"`
+	StartupProbe *ProbeSpec `json:"startupProbe,omitempty"`
 
-	// RDMAMode selects IB (default), Multus, or HostNetwork for this role.
-	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+	// ReadinessProbe configures container readiness checking (Leader-only when groupSize >= 2).
 	// +optional
-	RDMAMode string `json:"rdmaMode,omitempty"`
+	ReadinessProbe *ProbeSpec `json:"readinessProbe,omitempty"`
 
-	// Ports exposes additional ports on this role's containers and optionally creates Services.
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=16
+	// LivenessProbe configures container liveness checking.
 	// +optional
-	Ports []ContainerPortSpec `json:"ports,omitempty"`
+	LivenessProbe *ProbeSpec `json:"livenessProbe,omitempty"`
 
-	// Env merges role-specific environment variables (role entries win on key collision).
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=128
+	// NodeSelector constrains scheduling onto matching nodes.
+	// +kubebuilder:validation:MaxProperties=32
 	// +optional
-	Env []corev1.EnvVar `json:"env,omitempty"`
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
-	// EnvFrom appends role-specific ConfigMap or Secret environment sources.
+	// Tolerations allows scheduling onto tainted nodes.
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
-	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
-	// PodLabels merges custom labels into this role's PodTemplate (e.g. external Mutating Webhook selectors).
+	// RuntimeClassName sets PodSpec.runtimeClassName for this role.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
+
+	// HostNetwork shares the host network namespace (denied by default unless allowed by SecurityPolicy;
+	// automatically sets dnsPolicy=ClusterFirstWithHostNet).
+	// +optional
+	HostNetwork bool `json:"hostNetwork,omitempty"`
+
+	// PodLabels merges custom labels into this role's PodTemplate.
 	// +kubebuilder:validation:MaxProperties=32
 	// +optional
 	PodLabels map[string]string `json:"podLabels,omitempty"`
@@ -419,34 +411,23 @@ type RoleSpec struct {
 	// +optional
 	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 
-	// NodeSelector merges role-specific node selector constraints (e.g. nvidia.com/gpu.product).
-	// +kubebuilder:validation:MaxProperties=32
-	// +optional
-	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
-
-	// Tolerations appends role-specific tolerations.
-	// +kubebuilder:validation:MaxItems=32
-	// +optional
-	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
-
 	// Autoscaling configures independent KEDA scaling for this role.
 	// +optional
 	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
 }
 
-// EffectiveKind returns Serving when Kind is omitted.
-func (r RoleSpec) EffectiveKind() RoleKind {
-	if r.Kind == "" {
-		return RoleKindServing
+// EffectiveGroupSize returns at least 1.
+func (r RoleSpec) EffectiveGroupSize() int32 {
+	if r.GroupSize >= 2 {
+		return r.GroupSize
 	}
-	return r.Kind
+	return 1
 }
 
 // AuxContainerSpec defines common fields shared by restricted init containers and native sidecars.
 // Non-privileged security context (AllowPrivilegeEscalation=false, RunAsNonRoot=true,
 // Capabilities.Drop=["ALL"], Seccomp=RuntimeDefault) is enforced unconditionally.
-// +kubebuilder:validation:XValidation:rule="!(self.name in ['engine', 'model-fetcher'])",message="auxiliary container name collides with a reserved operator container name"
-// +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="leaderOnly and roles are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="self.name != 'engine'",message="auxiliary container name 'engine' is reserved"
 // +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="script is mutually exclusive with command and args"
 // +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="resources entries must be > 0 and cannot request hugepages-*"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each envFrom entry must set exactly one of configMapRef or secretRef"
@@ -460,22 +441,22 @@ type AuxContainerSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image"`
-	// Command sets Kubernetes-native exec argv. Mutually exclusive with script.
+	// Command sets Kubernetes-native exec argv (mutually exclusive with script).
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Command []string `json:"command,omitempty"`
-	// Args sets Kubernetes-native exec args. Mutually exclusive with script.
+	// Args sets Kubernetes-native exec args (mutually exclusive with script).
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=128
 	// +optional
 	Args []string `json:"args,omitempty"`
-	// Script runs a non-login POSIX shell script. Mutually exclusive with command/args.
+	// Script runs a non-login POSIX shell script (mutually exclusive with command/args).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
 	// +optional
 	Script string `json:"script,omitempty"`
-	// Env injects extra environment variables into the container.
+	// Env injects environment variables into the container.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
@@ -489,14 +470,14 @@ type AuxContainerSpec struct {
 	// +kubebuilder:validation:MaxProperties=6
 	// +optional
 	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
-	// ShareModelVolume mounts the resolved /models weight volume (read-only) and role volumes when true (default true).
+	// ShareVolumes mounts the role's non-credential volumes into this container when true (default true).
 	// +kubebuilder:default=true
 	// +optional
-	ShareModelVolume *bool `json:"shareModelVolume,omitempty"`
-	// LeaderOnly runs this container only on LWS leader Pods (or SingleNode Pods). Mutually exclusive with roles.
+	ShareVolumes *bool `json:"shareVolumes,omitempty"`
+	// LeaderOnly restricts this container to LWS leader Pods (and groupSize=1 Pods); composes orthogonally with roles[].
 	// +optional
 	LeaderOnly bool `json:"leaderOnly,omitempty"`
-	// Roles restricts this container to the listed role names in spec.roles[]. Mutually exclusive with leaderOnly.
+	// Roles restricts this container to the listed role names in spec.roles[]; empty matches all roles.
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
@@ -507,7 +488,7 @@ type AuxContainerSpec struct {
 type InitContainerSpec = AuxContainerSpec
 
 // SidecarSpec defines a restricted Kubernetes native sidecar container (initContainer with
-// restartPolicy=Always) running alongside engine workers (e.g. dynamic LoRA syncer, weight streamer).
+// restartPolicy=Always) running alongside workload containers (e.g. P/D routing proxy, LoRA syncer).
 type SidecarSpec struct {
 	AuxContainerSpec `json:",inline"`
 	// Ports optionally exposes ports served by the sidecar.
@@ -516,14 +497,15 @@ type SidecarSpec struct {
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Ports []ContainerPortSpec `json:"ports,omitempty"`
-	// ReadyCheck renders as the native sidecar's startupProbe so the engine container starts only after readiness.
+	// ReadyCheck renders as the native sidecar's startupProbe so the main container starts only after readiness.
 	// +optional
-	ReadyCheck *ReadyCheckSpec `json:"readyCheck,omitempty"`
+	ReadyCheck *ProbeSpec `json:"readyCheck,omitempty"`
 }
 
-// InferVolume defines a controlled volume mount attached to all engine roles or scoped to specific roles.
-// +kubebuilder:validation:XValidation:rule="!['dshm', 'model-weights', 'model-credentials'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
-// +kubebuilder:validation:XValidation:rule="(has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret) ? 1 : 0) + (has(self.configMap) ? 1 : 0) + (has(self.emptyDir) ? 1 : 0) + (has(self.csi) ? 1 : 0) == 1",message="volumes[] must specify exactly one of persistentVolumeClaim, secret, configMap, emptyDir, or csi"
+// VolumeSpec defines a standard Kubernetes volume mounted onto all roles or scoped to specific roles.
+// +kubebuilder:validation:XValidation:rule="!['dshm', 'epp-config'].exists(r, r == self.name)",message="volumes[].name uses a reserved operator volume name"
+// +kubebuilder:validation:XValidation:rule="(has(self.image) ? 1 : 0) + (has(self.persistentVolumeClaim) ? 1 : 0) + (has(self.secret) ? 1 : 0) + (has(self.configMap) ? 1 : 0) + (has(self.emptyDir) ? 1 : 0) + (has(self.csi) ? 1 : 0) == 1",message="volumes[] must specify exactly one of image, persistentVolumeClaim, secret, configMap, emptyDir, or csi"
+// +kubebuilder:validation:XValidation:rule="!has(self.image) || (has(self.image.reference) && size(self.image.reference) > 0)",message="volumes[].image.reference is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.persistentVolumeClaim) || (has(self.persistentVolumeClaim.claimName) && size(self.persistentVolumeClaim.claimName) > 0)",message="volumes[].persistentVolumeClaim.claimName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.secret) || (has(self.secret.secretName) && size(self.secret.secretName) > 0)",message="volumes[].secret.secretName is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.configMap) || (has(self.configMap.name) && size(self.configMap.name) > 0)",message="volumes[].configMap.name is required"
@@ -532,9 +514,9 @@ type SidecarSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || size(self.subPath) == 0 || (!self.subPath.startsWith('/') && !self.subPath.endsWith('/') && !self.subPath.contains('//') && !self.subPath.split('/').exists(seg, seg == '.' || seg == '..'))",message="volumes[].subPath must be a clean relative path without leading/trailing '/', '//', '.' or '..'"
 // +kubebuilder:validation:XValidation:rule="self.mountPath.startsWith('/') && self.mountPath != '/'",message="volumes[].mountPath must be a non-root absolute path"
 // +kubebuilder:validation:XValidation:rule="!self.mountPath.endsWith('/') && !self.mountPath.contains('//') && !self.mountPath.split('/').exists(seg, seg == '.' || seg == '..')",message="volumes[].mountPath must be a clean normalized path without trailing '/', '//', '.' or '..'"
-// +kubebuilder:validation:XValidation:rule="!['/dev/shm', '/proc', '/sys', '/dev', '/etc', '/bin', '/sbin', '/usr', '/lib', '/lib64', '/run', '/var/run/secrets', '/var/run/model-credentials'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/'))",message="volumes[].mountPath must not shadow or mount inside reserved operator or system paths"
-type InferVolume struct {
-	// Name identifies the volume and must follow DNS-1123 label rules.
+// +kubebuilder:validation:XValidation:rule="!['/dev/shm', '/proc', '/sys', '/dev', '/etc', '/bin', '/sbin', '/usr', '/lib', '/lib64', '/run', '/var/run/secrets'].exists(p, self.mountPath == p || self.mountPath.startsWith(p + '/'))",message="volumes[].mountPath must not shadow or mount inside reserved system paths"
+type VolumeSpec struct {
+	// Name identifies the volume (DNS-1123 label).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -543,18 +525,21 @@ type InferVolume struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	MountPath string `json:"mountPath"`
-	// SubPath mounts a single file or subdirectory from the referenced volume.
+	// SubPath mounts a single file or subdirectory from the referenced volume (e.g. model or checkpoint directory).
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	SubPath string `json:"subPath,omitempty"`
-	// ReadOnly mounts the volume read-only (Secrets and ConfigMaps are always read-only).
+	// ReadOnly mounts the volume read-only (Image, Secret, and ConfigMap volumes are always mounted read-only).
 	// +optional
 	ReadOnly bool `json:"readOnly,omitempty"`
-	// Roles restricts this volume mount to the listed role names in spec.roles[]; empty mounts on all engine roles.
+	// Roles restricts this volume mount to the listed role names in spec.roles[]; empty mounts on all roles.
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Roles []string `json:"roles,omitempty"`
+	// Image mounts an OCI artifact/model image directly via Kubernetes native ImageVolume.
+	// +optional
+	Image *corev1.ImageVolumeSource `json:"image,omitempty"`
 	// PersistentVolumeClaim references an existing claim in the same namespace.
 	// +optional
 	PersistentVolumeClaim *corev1.PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
@@ -572,361 +557,62 @@ type InferVolume struct {
 	CSI *corev1.CSIVolumeSource `json:"csi,omitempty"`
 }
 
-// InferEngineSpec configures the default model serving engine container.
-// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="spec.engine.script is mutually exclusive with command and args"
-// +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.split('/').exists(seg, seg == '..'))",message="spec.engine.workingDir must be an absolute path without '..'"
-// +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each spec.engine.envFrom entry must set exactly one of configMapRef or secretRef"
-type InferEngineSpec struct {
-	// +kubebuilder:default=vllm
+// EPPSpec configures GAIE / llm-d InferencePool, InferenceObjective, and Dedicated Endpoint Picker (EPP).
+type EPPSpec struct {
+	// Enabled toggles InferencePool and Dedicated EPP creation (inherits manager default when omitted).
 	// +optional
-	Type EngineType `json:"type,omitempty"`
-	// Image is the default serving container image (required unless every role specifies its own image).
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	// +optional
-	Image string `json:"image,omitempty"`
-	// ImagePullPolicy controls the container image pull policy (Always, IfNotPresent, Never).
-	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
-	// +optional
-	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
-	// Command optionally overrides the container entrypoint (mutually exclusive with script).
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=64
-	// +optional
-	Command []string `json:"command,omitempty"`
-	// Args optionally sets explicit arguments for engine.type=custom or overrides generated args.
-	// Mutually exclusive with script.
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=128
-	// +optional
-	Args []string `json:"args,omitempty"`
-	// Script runs a non-login POSIX shell script (mutually exclusive with command and args).
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=65536
-	// +optional
-	Script string `json:"script,omitempty"`
-	// WorkingDir optionally sets the working directory of the engine container.
-	// +kubebuilder:validation:MaxLength=512
-	// +optional
-	WorkingDir string `json:"workingDir,omitempty"`
-	// ServingPort overrides the default HTTP serving port (8000) across container, Service,
-	// probes, InferencePool, and NetworkPolicy.
+	Enabled *bool `json:"enabled,omitempty"`
+	// Replicas sets the Dedicated EPP Deployment replica count (default 1; set >=2 for HA).
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:validation:Maximum=16
 	// +optional
-	ServingPort int32 `json:"servingPort,omitempty"`
+	Replicas *int32 `json:"replicas,omitempty"`
+	// FailureMode sets InferencePool.spec.endpointPickerRef.failureMode (FailClose or FailOpen).
 	// +optional
-	MaxModelLen int32 `json:"maxModelLen,omitempty"`
-	// +optional
-	GPUMemoryUtilization string `json:"gpuMemoryUtilization,omitempty"`
-	// +kubebuilder:validation:MaxItems=128
-	// +optional
-	ExtraArgs []string `json:"extraArgs,omitempty"`
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=256
-	// +optional
-	Env []corev1.EnvVar `json:"env,omitempty"`
-	// EnvFrom populates environment variables from ConfigMaps or Secrets.
-	// +kubebuilder:validation:MaxItems=64
-	// +optional
-	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
-	// Probes customizes startup, readiness, and liveness probes for the engine container.
-	// +optional
-	Probes *InferProbesSpec `json:"probes,omitempty"`
-}
-
-// InferPDBSpec configures a PodDisruptionBudget for serving workloads.
-// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && self.enabled) || !(has(self.minAvailable) && size(self.minAvailable) > 0 && has(self.maxUnavailable) && size(self.maxUnavailable) > 0)",message="minAvailable and maxUnavailable are mutually exclusive"
-type InferPDBSpec struct {
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// MinAvailable accepts an integer or percentage string (e.g. "1" or "50%").
-	// Mutually exclusive with MaxUnavailable.
-	// +optional
-	MinAvailable string `json:"minAvailable,omitempty"`
-	// MaxUnavailable accepts an integer or percentage string (e.g. "1" or "25%").
-	// Mutually exclusive with MinAvailable.
-	// +optional
-	MaxUnavailable string `json:"maxUnavailable,omitempty"`
-}
-
-// InferHardwareFaultHealingSpec configures automatic GPU/RDMA hardware fault isolation
-// and eviction when a serving Pod's host node reports unhealthy hardware conditions or taints.
-type InferHardwareFaultHealingSpec struct {
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// AutoIsolate removes inference.scclabs.dev/serving and inference.scclabs.dev/pd-role and sets
-	// inference.scclabs.dev/isolated=true on Pods running on unhealthy nodes (defaults to true).
-	// +optional
-	AutoIsolate *bool `json:"autoIsolate,omitempty"`
-	// AutoEvict deletes isolated Pods on faulty nodes so the workload controller reschedules them.
-	// +optional
-	AutoEvict bool `json:"autoEvict,omitempty"`
-	// UnhealthyNodeConditions optionally overrides the list of Node Condition types
-	// considered fatal when Status=True (e.g. "GPUProblem", "RDMAUnhealthy", "NVLinkUnhealthy").
-	// +kubebuilder:validation:MaxItems=32
-	// +optional
-	UnhealthyNodeConditions []string `json:"unhealthyNodeConditions,omitempty"`
-}
-
-// InferAvailabilitySpec configures PodDisruptionBudget, hardware fault healing, and graceful shutdown behavior.
-type InferAvailabilitySpec struct {
-	// +optional
-	PDB *InferPDBSpec `json:"pdb,omitempty"`
-	// HardwareFaultHealing monitors host node GPU/RDMA health and isolates/evicts impacted Pods.
-	// +optional
-	HardwareFaultHealing *InferHardwareFaultHealingSpec `json:"hardwareFaultHealing,omitempty"`
-	// TerminationGracePeriodSeconds overrides Pod terminationGracePeriodSeconds (default 120).
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=3600
-	// +optional
-	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
-	// PreStopSleepSeconds injects a preStop sleep hook before SIGTERM (default 15 when >0).
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=600
-	// +optional
-	PreStopSleepSeconds *int32 `json:"preStopSleepSeconds,omitempty"`
-}
-
-// InferLifecycleSpec configures automatic TTL and idle shutdown to prevent runaway GPU cost.
-type InferLifecycleSpec struct {
-	// TTLSecondsAfterReady automatically stops workloads after the deployment has been Ready
-	// for this many seconds.
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	TTLSecondsAfterReady *int64 `json:"ttlSecondsAfterReady,omitempty"`
-	// IdleStopSeconds automatically transitions workloads to Stopped when no activity has been
-	// recorded since status.lastActiveTime (or status.readySince) for this duration.
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	IdleStopSeconds *int64 `json:"idleStopSeconds,omitempty"`
-}
-
-// InferPort declares an explicit port number/protocol in NetworkPolicy extraIngressRules.
-type InferPort struct {
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=15
-	Name string `json:"name"`
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=65535
-	Port int32 `json:"port"`
-	// +kubebuilder:validation:Enum=TCP;UDP;SCTP
-	// +optional
-	Protocol corev1.Protocol `json:"protocol,omitempty"`
-}
-
-// InferNetworkPeerRule permits specific peer namespaces/Pods (such as a training cluster)
-// to reach servingPort, extra ports, or explicit ports on engine worker Pods.
-// +kubebuilder:validation:XValidation:rule="(has(self.namespace) && size(self.namespace) > 0) || has(self.podSelector)",message="namespace or podSelector must be specified"
-// +kubebuilder:validation:XValidation:rule="(has(self.allowExtraPorts) && self.allowExtraPorts) || (has(self.ports) && size(self.ports) > 0)",message="allowExtraPorts must be true or ports must be non-empty"
-type InferNetworkPeerRule struct {
-	// Namespace matches the peer namespace via kubernetes.io/metadata.name.
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-	// PodSelector optionally narrows peer Pods within Namespace (or the deployment's own
-	// namespace when Namespace is empty).
-	// +optional
-	PodSelector *metav1.LabelSelector `json:"podSelector,omitempty"`
-	// AllowExtraPorts permits traffic to servingPort and every extra port declared on the deployment/roles.
-	// +optional
-	AllowExtraPorts bool `json:"allowExtraPorts,omitempty"`
-	// Ports explicitly lists additional permitted ingress ports for this peer.
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	Ports []InferPort `json:"ports,omitempty"`
-}
-
-// InferNetworkPolicySpec controls automatic NetworkPolicy generation for tenant isolation.
-type InferNetworkPolicySpec struct {
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// AllowedIngressNamespaces lists namespaces permitted to reach the serving port
-	// (in addition to the deployment's own namespace).
-	// +kubebuilder:validation:MaxItems=32
-	// +optional
-	AllowedIngressNamespaces []string `json:"allowedIngressNamespaces,omitempty"`
-	// MonitoringNamespace permits Prometheus scraping on the serving port from this namespace.
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	MonitoringNamespace string `json:"monitoringNamespace,omitempty"`
-	// ExtraIngressRules grants fine-grained peer ingress (e.g. cross-namespace RL trainers
-	// reaching extra control or RDMA rendezvous ports).
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	ExtraIngressRules []InferNetworkPeerRule `json:"extraIngressRules,omitempty"`
-}
-
-// InferDiscoverySpec configures Pod-level direct discovery for external co-scheduled
-// systems (such as distributed RL training frameworks).
-type InferDiscoverySpec struct {
-	// HeadlessService renders <name>-workers (clusterIP: None) selecting every real
-	// engine worker Pod across all roles while excluding Router and EPP Pods.
-	// +optional
-	HeadlessService bool `json:"headlessService,omitempty"`
-	// PublishNotReadyAddresses publishes DNS records before Pods become Ready so
-	// distributed process groups can bootstrap rendezvous connections early.
-	// +optional
-	PublishNotReadyAddresses bool `json:"publishNotReadyAddresses,omitempty"`
-}
-
-// RoutingAndCacheSpec configures llm-d EPP routing, GAIE InferenceObjective SLO/priority, and KV caching.
-type RoutingAndCacheSpec struct {
-	// +kubebuilder:default=Heuristic
-	// +optional
-	KVCacheRoutingMode KVCacheRoutingMode `json:"kvCacheRoutingMode,omitempty"`
-	// +optional
-	EnforceTenantCacheSalt bool `json:"enforceTenantCacheSalt,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	CPUOffloadGiB int32 `json:"cpuOffloadGiB,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	TargetTTFTMilliseconds int32 `json:"targetTTFTMilliseconds,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	TargetTPOTMilliseconds int32 `json:"targetTPOTMilliseconds,omitempty"`
-	// Priority sets the GAIE InferenceObjective priority level for EPP scheduling.
+	FailureMode EPPFailureMode `json:"failureMode,omitempty"`
+	// Priority renders a GAIE InferenceObjective with this priority level when set.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	Priority *int32 `json:"priority,omitempty"`
-	// EPPImage optionally overrides the Endpoint Picker deployment image.
+	// Image overrides the default Endpoint Picker container image.
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
-	EPPImage string `json:"eppImage,omitempty"`
-	// EPPMode selects Dedicated (per-deployment EPP Deployment) or Disabled (no EPP/InferencePool).
-	// When omitted, inherits manager default.
+	Image string `json:"image,omitempty"`
+	// ConfigMapRef mounts a ConfigMap read-only at /etc/epp inside the EPP container (e.g. EndpointPickerConfig).
 	// +optional
-	EPPMode EPPMode `json:"eppMode,omitempty"`
+	ConfigMapRef *corev1.LocalObjectReference `json:"configMapRef,omitempty"`
+	// Args appends extra CLI flags to the EPP container (e.g. "--config-file=/etc/epp/config.yaml").
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Args []string `json:"args,omitempty"`
+	// Env appends environment variables to the EPP container.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+	// Resources overrides EPP container CPU/memory requests and limits.
+	// +kubebuilder:validation:MaxProperties=4
+	// +optional
+	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
 }
 
-// InferCronSchedule defines a recurring UTC schedule compiled natively into a KEDA cron trigger.
-type InferCronSchedule struct {
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	Name string `json:"name"`
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=23
-	StartHourUTC int32 `json:"startHourUTC"`
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=23
-	EndHourUTC int32 `json:"endHourUTC"`
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	MinReplicas *int32 `json:"minReplicas,omitempty"`
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	MaxReplicas *int32 `json:"maxReplicas,omitempty"`
-	// DaysOfWeek uses Go time.Weekday (0=Sunday .. 6=Saturday). Empty matches every day.
-	// +kubebuilder:validation:MaxItems=7
-	// +optional
-	DaysOfWeek []int32 `json:"daysOfWeek,omitempty"`
-}
-
-// AutoscalingSpec configures KEDA scaling and scheduled cron triggers.
-type AutoscalingSpec struct {
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	MinReplicas *int32 `json:"minReplicas,omitempty"`
-	// +kubebuilder:validation:Minimum=1
-	MaxReplicas int32 `json:"maxReplicas"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	ScaleUpQueueDepthThreshold int32 `json:"scaleUpQueueDepthThreshold,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=100
-	// +optional
-	ScaleUpKVCacheThresholdPercent int32 `json:"scaleUpKVCacheThresholdPercent,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	StabilizationWindowSeconds int32 `json:"stabilizationWindowSeconds,omitempty"`
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	CronSchedules []InferCronSchedule `json:"cronSchedules,omitempty"`
-	// PrometheusAddress overrides the cluster default Prometheus URL used by KEDA triggers.
-	// +kubebuilder:validation:MaxLength=512
-	// +optional
-	PrometheusAddress string `json:"prometheusAddress,omitempty"`
-	// CustomMetricQueries overrides default PromQL queries keyed by "queueDepth" or "kvCache".
-	// +kubebuilder:validation:MaxProperties=8
-	// +optional
-	CustomMetricQueries map[string]string `json:"customMetricQueries,omitempty"`
-	// IdleTimeoutSeconds scales the workload to zero after this many seconds of inactivity
-	// when minReplicas is 0.
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	IdleTimeoutSeconds int32 `json:"idleTimeoutSeconds,omitempty"`
-	// ScaleToZeroActivatorService names the activator Service that buffers requests while
-	// waking a scaled-to-zero InferenceDeployment.
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	ScaleToZeroActivatorService string `json:"scaleToZeroActivatorService,omitempty"`
-}
-
-// RolloutSpec configures declarative Deployment RollingUpdate bounds.
-type RolloutSpec struct {
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	MaxSurge int32 `json:"maxSurge,omitempty"`
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
-}
-
-// InferGangSchedulingSpec configures all-or-nothing gang scheduling via Volcano or scheduler-plugins PodGroups.
-type InferGangSchedulingSpec struct {
-	// Enabled renders a PodGroup and wires the workload Pods to the gang scheduler.
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// Provider selects "volcano" (scheduling.volcano.sh/v1beta1), "scheduler-plugins"
-	// (scheduling.x-k8s.io/v1alpha1), or "auto" (prefers Volcano when installed).
-	// +kubebuilder:default=auto
-	// +kubebuilder:validation:Enum=auto;volcano;scheduler-plugins
-	// +optional
-	Provider string `json:"provider,omitempty"`
-	// Queue specifies the Volcano queue name (defaults to metadata.labels["kueue.x-k8s.io/queue-name"], then "default").
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	Queue string `json:"queue,omitempty"`
-	// SchedulerName optionally overrides the Pod schedulerName used for gang scheduling.
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	SchedulerName string `json:"schedulerName,omitempty"`
-	// MinMember optionally overrides the minimum co-scheduled Pod count.
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	MinMember int32 `json:"minMember,omitempty"`
-	// MinResources optionally specifies minimum aggregate resource requirements on the PodGroup.
-	// +kubebuilder:validation:MaxProperties=12
-	// +optional
-	MinResources map[corev1.ResourceName]resource.Quantity `json:"minResources,omitempty"`
-}
-
-// InferExposeSpec optionally exposes a single InferenceDeployment over Gateway API
-// HTTPRoute (ideploy-route-<name>) without requiring an extra InferenceRoute object.
-type InferExposeSpec struct {
-	// Enabled turns on 1:1 HTTPRoute generation for this InferenceDeployment.
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
+// ExposeSpec exposes this InferenceDeployment directly over a same-namespace Gateway API
+// HTTPRoute (ideploy-route-<name>) when non-nil.
+type ExposeSpec struct {
 	// GatewayRef targets the parent Gateway; inherits --default-gateway-name /
 	// --default-gateway-namespace when omitted.
 	// +optional
 	GatewayRef *ObjectRef `json:"gatewayRef,omitempty"`
-	// GatewaySectionName sets parentRefs[0].sectionName; inherits
-	// --default-gateway-section-name when omitted.
+	// GatewaySectionName sets parentRefs[0].sectionName; inherits --default-gateway-section-name when omitted.
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	GatewaySectionName string `json:"gatewaySectionName,omitempty"`
-	// ModelNames lists one or more logical model names served by this pool.
-	// Defaults to [metadata.name] when empty.
+	// ModelNames lists logical model names matched by the HTTPRoute (defaults to [metadata.name] when empty).
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	ModelNames []string `json:"modelNames,omitempty"`
-	// Hostnames optionally restricts the HTTPRoute to these hostnames.
+	// Hostnames restricts the HTTPRoute to these hostnames.
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`
@@ -943,89 +629,126 @@ type InferExposeSpec struct {
 	RouteAnnotations map[string]string `json:"routeAnnotations,omitempty"`
 }
 
-// InferSchedulingSpec places workers on matching nodes. A configured flavorRef or role-level
-// selector merges cleanly with these fields, with explicit entries winning on conflict.
-type InferSchedulingSpec struct {
-	// CapacityPolicy controls preemption toleration, Surge-before-Evict defaults, and
-	// host-node preemption observation ("Guaranteed" vs "Preemptible").
-	// +kubebuilder:default=Guaranteed
+// GangSchedulingSpec configures all-or-nothing gang scheduling via Volcano or scheduler-plugins PodGroups when non-nil.
+type GangSchedulingSpec struct {
+	// Provider selects "volcano" (scheduling.volcano.sh/v1beta1), "scheduler-plugins"
+	// (scheduling.x-k8s.io/v1alpha1), or "auto" (prefers Volcano when installed).
+	// +kubebuilder:default=auto
+	// +kubebuilder:validation:Enum=auto;volcano;scheduler-plugins
 	// +optional
-	CapacityPolicy CapacityPolicy `json:"capacityPolicy,omitempty"`
-	// +kubebuilder:validation:MaxProperties=32
+	Provider string `json:"provider,omitempty"`
+	// Queue specifies the Volcano queue name (defaults to metadata.labels["kueue.x-k8s.io/queue-name"], then "default").
+	// +kubebuilder:validation:MaxLength=63
 	// +optional
-	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
-	// +kubebuilder:validation:MaxItems=32
+	Queue string `json:"queue,omitempty"`
+	// SchedulerName optionally overrides the Pod schedulerName used for gang scheduling.
+	// +kubebuilder:validation:MaxLength=63
 	// +optional
-	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+	SchedulerName string `json:"schedulerName,omitempty"`
+	// MinMember optionally overrides the aggregate co-scheduled Pod count.
+	// +kubebuilder:validation:Minimum=1
 	// +optional
-	Affinity *corev1.Affinity `json:"affinity,omitempty"`
-	// +kubebuilder:validation:MaxItems=16
+	MinMember int32 `json:"minMember,omitempty"`
+	// MinResources optionally overrides minimum aggregate resource requirements on the PodGroup.
+	// +kubebuilder:validation:MaxProperties=12
 	// +optional
-	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	PriorityClassName string `json:"priorityClassName,omitempty"`
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
-	// SpreadAcrossZones automatically adds a zone-level TopologySpreadConstraint when true.
-	// +optional
-	SpreadAcrossZones bool `json:"spreadAcrossZones,omitempty"`
-	// GangScheduling enables co-scheduling via Volcano or scheduler-plugins PodGroups.
-	// +optional
-	GangScheduling *InferGangSchedulingSpec `json:"gangScheduling,omitempty"`
+	MinResources map[corev1.ResourceName]resource.Quantity `json:"minResources,omitempty"`
 }
 
-// InferenceDeploymentSpec defines the desired serving deployment roles, engine, model, and policies.
-type InferenceDeploymentSpec struct {
-	// DisplayName is a human-readable description or label for this deployment (<=200 chars).
-	// +kubebuilder:validation:MaxLength=200
+// RolloutSpec configures RollingUpdate bounds applied to both Deployments and LeaderWorkerSets.
+type RolloutSpec struct {
+	// +kubebuilder:validation:Minimum=0
 	// +optional
-	DisplayName string `json:"displayName,omitempty"`
+	MaxSurge int32 `json:"maxSurge,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
+}
 
-	// Suspend stops all workloads, EPP, KEDA, and HTTPRoutes without deleting the resource;
-	// clearing Suspend resumes serving.
+// PDBSpec configures a PodDisruptionBudget for serving workloads when non-nil.
+// +kubebuilder:validation:XValidation:rule="!(has(self.minAvailable) && size(self.minAvailable) > 0 && has(self.maxUnavailable) && size(self.maxUnavailable) > 0)",message="minAvailable and maxUnavailable are mutually exclusive"
+type PDBSpec struct {
+	// MinAvailable accepts an integer or percentage string (e.g. "1" or "50%"). Mutually exclusive with MaxUnavailable.
+	// +optional
+	MinAvailable string `json:"minAvailable,omitempty"`
+	// MaxUnavailable accepts an integer or percentage string (e.g. "1" or "25%"). Mutually exclusive with MinAvailable.
+	// +optional
+	MaxUnavailable string `json:"maxUnavailable,omitempty"`
+}
+
+// HardwareFaultHealingSpec configures automatic GPU/RDMA hardware fault isolation
+// (including full LWS replica-group leader isolation) and eviction when non-nil.
+type HardwareFaultHealingSpec struct {
+	// AutoIsolate removes inference.scclabs.dev/serving and sets inference.scclabs.dev/isolated=true
+	// on impacted Pods (and同-group LWS Leader Pods) running on unhealthy nodes (default true).
+	// +optional
+	AutoIsolate *bool `json:"autoIsolate,omitempty"`
+	// AutoEvict deletes isolated Pods on faulty nodes so the workload controller reschedules them.
+	// +optional
+	AutoEvict bool `json:"autoEvict,omitempty"`
+	// UnhealthyNodeConditions optionally overrides the list of Node Condition types
+	// considered fatal when Status=True (e.g. "GPUProblem", "RDMAUnhealthy", "NVLinkUnhealthy").
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	UnhealthyNodeConditions []string `json:"unhealthyNodeConditions,omitempty"`
+}
+
+// AvailabilitySpec configures rollout bounds, PDB, hardware fault healing, and graceful shutdown.
+type AvailabilitySpec struct {
+	// Rollout configures RollingUpdate maxSurge / maxUnavailable across Deployments and LeaderWorkerSets.
+	// +optional
+	Rollout *RolloutSpec `json:"rollout,omitempty"`
+	// PDB renders PodDisruptionBudgets when non-nil.
+	// +optional
+	PDB *PDBSpec `json:"pdb,omitempty"`
+	// HardwareFaultHealing monitors host node GPU/RDMA health and isolates/evicts impacted Pods when non-nil.
+	// +optional
+	HardwareFaultHealing *HardwareFaultHealingSpec `json:"hardwareFaultHealing,omitempty"`
+	// TerminationGracePeriodSeconds overrides Pod terminationGracePeriodSeconds (default 120).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+	// PreStopSleepSeconds injects a preStop sleep hook before SIGTERM (default 15 when omitted).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=600
+	// +optional
+	PreStopSleepSeconds *int32 `json:"preStopSleepSeconds,omitempty"`
+}
+
+// InferenceDeploymentSpec defines the desired multi-role inference workloads, volumes, gateway pool, and policies.
+type InferenceDeploymentSpec struct {
+	// Suspend stops all workloads, EPP, ScaledObjects, and HTTPRoutes without deleting the resource.
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
 
-	// FlavorRef references a cluster-scoped compute flavor (defaults to built-in
-	// ClusterInferenceFlavor, or an external flavor adapter via apiGroup/kind).
-	// Expanded strictly in memory without mutating user spec; overridable per role.
-	// +optional
-	FlavorRef *TypedObjectRef `json:"flavorRef,omitempty"`
-
-	// ModelSource locates the model weights mounted into inference workers.
-	// +optional
-	ModelSource ModelSource `json:"modelSource,omitempty"`
-
-	// Engine configures the default serving engine type, image, flags, and health probes.
-	Engine InferEngineSpec `json:"engine"`
-
-	// Roles defines the workload topology (1-8 roles). Single-node and multi-node deployments
-	// typically declare 1 Serving role; disaggregated P/D or multimodal E/P/D deployments declare
-	// multiple heterogeneous roles (Prefill, Decode, Router, Worker).
-	// Per-role compute resources, RDMA, ports, podLabels/podAnnotations, and autoscaling live on each role.
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MinItems=1
+	// ServingPorts lists primary inference HTTP/gRPC ports (defaults to [8000] when omitted; max 8 matching GAIE InferencePool),
+	// exposed on the main Service and GAIE InferencePool.spec.targetPorts[].
+	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
-	Roles []RoleSpec `json:"roles"`
-
-	// KVTransferBackend sets the P/D KV-cache transfer backend (e.g. "nixl-rdma" or "mooncake-rdma").
-	// +kubebuilder:validation:MaxLength=64
 	// +optional
-	KVTransferBackend string `json:"kvTransferBackend,omitempty"`
+	ServingPorts []PortNumber `json:"servingPorts,omitempty"`
 
-	// SecurityContext configures safe pod-level UID/GID/FSGroup/RunAsNonRoot identity controls.
+	// PriorityClassName applies uniformly across all role Pods and the Gang PodGroup.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
+	// ImagePullSecrets configures image pull credentials shared across all roles and auxiliary containers.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// SecurityContext configures safe Pod-level UID/GID/FSGroup/RunAsNonRoot identity controls.
 	// +optional
 	SecurityContext *PodSecurityContextSpec `json:"securityContext,omitempty"`
 
-	// Volumes mounts PVCs, Secrets, ConfigMaps, EmptyDir, or inline CSI volumes into all or selected roles.
+	// Volumes mounts OCI images, PVCs, Secrets, ConfigMaps, EmptyDirs, or inline CSI volumes into all or selected roles.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
-	Volumes []InferVolume `json:"volumes,omitempty"`
+	Volumes []VolumeSpec `json:"volumes,omitempty"`
 
 	// InitContainers defines restricted pre-start containers sharing role volumes.
 	// +listType=map
@@ -1034,44 +757,44 @@ type InferenceDeploymentSpec struct {
 	// +optional
 	InitContainers []InitContainerSpec `json:"initContainers,omitempty"`
 
-	// Sidecars defines restricted Kubernetes native sidecar containers injected into engine worker Pods.
+	// Sidecars defines restricted Kubernetes native sidecar containers (initContainers with restartPolicy=Always).
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=4
 	// +optional
 	Sidecars []SidecarSpec `json:"sidecars,omitempty"`
 
-	// Discovery configures optional Pod-level headless Service discovery for engine workers.
-	// +optional
-	Discovery *InferDiscoverySpec `json:"discovery,omitempty"`
+	// Roles defines the workload topology (1-8 roles; groupSize=1 Deployment or groupSize>=2 LeaderWorkerSet).
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	Roles []RoleSpec `json:"roles"`
 
-	// Expose optionally exposes this single InferenceDeployment directly via a Gateway API
-	// HTTPRoute (ideploy-route-<name>) without creating a separate InferenceRoute.
+	// EPP configures GAIE / llm-d InferencePool, InferenceObjective, and Dedicated Endpoint Picker.
 	// +optional
-	Expose *InferExposeSpec `json:"expose,omitempty"`
+	EPP *EPPSpec `json:"epp,omitempty"`
 
-	// RoutingAndCache configures llm-d EPP, InferenceObjective SLO/priority, and KV caching.
+	// Expose renders a same-namespace 1:1 Gateway API HTTPRoute (ideploy-route-<name>) when non-nil.
 	// +optional
-	RoutingAndCache RoutingAndCacheSpec `json:"routingAndCache,omitempty"`
+	Expose *ExposeSpec `json:"expose,omitempty"`
 
-	// Rollout configures declarative Deployment RollingUpdate bounds.
+	// HeadlessService renders <name>-workers (clusterIP: None, publishNotReadyAddresses: true)
+	// selecting all workload Pods across spec.roles[] (excluding EPP Pods).
 	// +optional
-	Rollout *RolloutSpec `json:"rollout,omitempty"`
+	HeadlessService bool `json:"headlessService,omitempty"`
 
-	// Scheduling constrains where workload Pods run.
-	// +kubebuilder:default={}
+	// GangScheduling enables co-scheduling across all roles via Volcano or scheduler-plugins PodGroups when non-nil.
 	// +optional
-	Scheduling InferSchedulingSpec `json:"scheduling,omitempty"`
+	GangScheduling *GangSchedulingSpec `json:"gangScheduling,omitempty"`
 
-	// Availability configures PodDisruptionBudget, hardware fault healing, and graceful shutdown.
+	// Availability configures rollout bounds, PDB, hardware fault healing, and graceful shutdown.
 	// +optional
-	Availability *InferAvailabilitySpec `json:"availability,omitempty"`
+	Availability *AvailabilitySpec `json:"availability,omitempty"`
 
-	// Lifecycle configures automatic TTL and idle shutdown.
+	// TTLSecondsAfterReady automatically transitions workloads to Stopped after the deployment
+	// has been Ready (tracked via status.readySince) for this many seconds.
+	// +kubebuilder:validation:Minimum=1
 	// +optional
-	Lifecycle *InferLifecycleSpec `json:"lifecycle,omitempty"`
-
-	// NetworkPolicy optionally renders a NetworkPolicy restricting access to serving and internal ports.
-	// +optional
-	NetworkPolicy *InferNetworkPolicySpec `json:"networkPolicy,omitempty"`
+	TTLSecondsAfterReady *int64 `json:"ttlSecondsAfterReady,omitempty"`
 }
