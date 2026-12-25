@@ -1,31 +1,5 @@
 ---
 apiVersion: admissionregistration.k8s.io/v1
-kind: MutatingWebhookConfiguration
-metadata:
-  name: mutating-webhook-configuration
-webhooks:
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
-      path: /mutate-inference-scclabs-dev-v1alpha1-inferencedeployment
-  failurePolicy: Ignore
-  name: minferencedeployment.kb.io
-  rules:
-  - apiGroups:
-    - inference.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - inferencedeployments
-  sideEffects: None
----
-apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   name: validating-webhook-configuration
@@ -49,24 +23,4 @@ webhooks:
     - UPDATE
     resources:
     - inferencedeployments
-  sideEffects: None
-- admissionReviewVersions:
-  - v1
-  clientConfig:
-    service:
-      name: webhook-service
-      namespace: system
-      path: /validate-inference-scclabs-dev-v1alpha1-inferenceroute
-  failurePolicy: Fail
-  name: vinferenceroute.kb.io
-  rules:
-  - apiGroups:
-    - inference.scclabs.dev
-    apiVersions:
-    - v1alpha1
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - inferenceroutes
   sideEffects: None

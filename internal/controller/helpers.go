@@ -24,7 +24,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -100,11 +99,6 @@ func serverSideApply(ctx context.Context, c client.Client, obj client.Object) er
 	return nil
 }
 
-// applyOwnedTyped applies a typed owned resource via Server-Side Apply.
-// When forceReapply is false and the cached object's AnnotationSpecHash matches,
-// it skips the APIServer write in steady state. When forceReapply is true (e.g. after
-// external child drift was detected), it always executes SSA so external spec edits
-// are reliably healed even if AnnotationSpecHash was untouched.
 func applyOwnedTyped(
 	ctx context.Context,
 	c client.Client,
@@ -130,8 +124,6 @@ func applyOwnedTyped(
 	return serverSideApply(ctx, c, obj)
 }
 
-// applyOwnedLWS applies a typed compiler.LeaderWorkerSet directly using RawPatch SSA
-// without constructing intermediate unstructured map[string]any trees.
 func applyOwnedLWS(
 	ctx context.Context,
 	c client.Client,
@@ -183,8 +175,6 @@ func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
 		return &corev1.ServiceAccount{}, true
 	case *policyv1.PodDisruptionBudget:
 		return &policyv1.PodDisruptionBudget{}, true
-	case *networkingv1.NetworkPolicy:
-		return &networkingv1.NetworkPolicy{}, true
 	case *rbacv1.Role:
 		return &rbacv1.Role{}, true
 	case *rbacv1.RoleBinding:
@@ -194,9 +184,6 @@ func newEmptyTypedObject(obj client.Object) (client.Object, bool) {
 	}
 }
 
-// markDriftOnChildEvent wraps a predicate so any accepted event on an owned child
-// resource marks external drift in FingerprintCache, guaranteeing that mutated or
-// deleted children bypass AnnotationSpecHash shortcuts and self-heal on next reconcile.
 func markDriftOnChildEvent(base predicate.Predicate, fp *FingerprintCache) predicate.Predicate {
 	mark := func(obj client.Object) {
 		if fp == nil || obj == nil {
@@ -251,8 +238,6 @@ func serverSideApplyOwned(
 	return true, nil
 }
 
-// applyOwned server-side applies u with owner as its controller and returns the
-// raw apply error, so callers decide which failures mean "kind not served".
 func applyOwned(
 	ctx context.Context,
 	c client.Client,
@@ -282,8 +267,6 @@ func inferencePoolApplyResult(applyErr error) (bool, error) {
 	return false, applyErr
 }
 
-// isCRDNotInstalled checks strictly for RESTMapper NoMatch / unregistered kind errors
-// without swallowing genuine 404 NotFound errors (e.g., deleted namespaces).
 func isCRDNotInstalled(err error) bool {
 	return meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err)
 }
@@ -349,9 +332,6 @@ func serviceChangedPredicate() predicate.Predicate {
 	}
 }
 
-// deploymentChangedPredicate wakes the owning InferenceDeployment on both spec/meta drift
-// (marking drift in FingerprintCache so external edits self-heal via SSA) and status
-// readiness transitions (WITHOUT marking drift, eliminating unnecessary SSA write storms).
 func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -382,7 +362,6 @@ func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	}
 }
 
-// lwsChangedPredicate separates LeaderWorkerSet spec/meta drift from readiness status changes.
 func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -413,7 +392,6 @@ func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	}
 }
 
-// podGroupChangedPredicate separates PodGroup spec/meta drift from queue phase status changes.
 func podGroupChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -437,48 +415,6 @@ func podGroupChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 			oldPhase, _, _ := unstructured.NestedString(oldU.Object, "status", "phase")
 			newPhase, _, _ := unstructured.NestedString(newU.Object, "status", "phase")
 			return oldPhase != newPhase
-		},
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
-}
-
-// httpRouteChangedPredicate wakes the owning InferenceRoute on both spec/meta drift
-// (marking drift in FingerprintCache so the HTTPRoute is healed via SSA) and on
-// Gateway status.parents condition transitions (WITHOUT marking drift, so steady-state
-// GatewayAccepted / ResolvedRefs observation incurs zero APIServer SSA writes).
-func httpRouteChangedPredicate(fp *FingerprintCache) predicate.Predicate {
-	mark := func(obj client.Object) {
-		if fp == nil || obj == nil {
-			return
-		}
-		if ref := metav1.GetControllerOf(obj); ref != nil {
-			fp.MarkDrift(ref.UID)
-		}
-	}
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			mark(e.Object)
-			return true
-		},
-		DeleteFunc: func(e event.DeleteEvent) bool {
-			mark(e.Object)
-			return true
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration() ||
-				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
-				!maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
-				mark(e.ObjectNew)
-				return true
-			}
-			oldU, ok1 := e.ObjectOld.(*unstructured.Unstructured)
-			newU, ok2 := e.ObjectNew.(*unstructured.Unstructured)
-			if !ok1 || !ok2 {
-				return false
-			}
-			oldParents, _, _ := unstructured.NestedSlice(oldU.Object, "status", "parents")
-			newParents, _, _ := unstructured.NestedSlice(newU.Object, "status", "parents")
-			return !equality.Semantic.DeepEqual(oldParents, newParents)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}

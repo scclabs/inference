@@ -97,7 +97,7 @@ func (f *FingerprintCache) Set(uid types.UID, fp Fingerprint) {
 	f.mu.Unlock()
 }
 
-// Invalidate drops the cached fingerprint for uid (on error or deletion).
+// Invalidate drops the cached fingerprint for uid.
 func (f *FingerprintCache) Invalidate(uid types.UID) {
 	if f == nil || uid == "" {
 		return
@@ -171,26 +171,15 @@ type deploymentFingerprintInput struct {
 	Generation            int64
 	PropagatedLabels      map[string]string
 	PropagatedAnnotations map[string]string
-	ModelPVC              string
-	ModelSubPath          string
-	ModelMountPath        string
-	ModelOCIImage         string
-	ModelDigest           string
-	Flavor                string
-	FlavorRV              string
-	ExtraFlavorLabelKey   string
-	EPPMode               string
+	EPPEnabled            bool
 	GangProvider          string
 	AutoStopped           bool
-	CacheReady            bool
 	DefaultPromAddr       string
 	DefaultGateway        string
 	DefaultModelHeader    string
 }
 
-// computeDeploymentFingerprint hashes ONLY inputs that affect rendered child resources
-// (specifically excluding high-frequency non-propagated annotations such as
-// inference.scclabs.dev/last-active-at so activity heartbeats never bust the cache).
+// computeDeploymentFingerprint hashes ONLY inputs that affect rendered child resources.
 func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	h := fnv.New128a()
 	var buf [32]byte
@@ -213,21 +202,12 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	}
 
 	writeInt(in.Generation)
-	writeStr(in.ModelPVC)
-	writeStr(in.ModelSubPath)
-	writeStr(in.ModelMountPath)
-	writeStr(in.ModelOCIImage)
-	writeStr(in.ModelDigest)
-	writeStr(in.Flavor)
-	writeStr(in.FlavorRV)
-	writeStr(in.ExtraFlavorLabelKey)
-	writeStr(in.EPPMode)
+	writeBool(in.EPPEnabled)
 	writeStr(in.GangProvider)
 	writeStr(in.DefaultPromAddr)
 	writeStr(in.DefaultGateway)
 	writeStr(in.DefaultModelHeader)
 	writeBool(in.AutoStopped)
-	writeBool(in.CacheReady)
 
 	writeSortedMap := func(m map[string]string) {
 		if len(m) == 0 {
@@ -249,91 +229,6 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	}
 	writeSortedMap(in.PropagatedLabels)
 	writeSortedMap(in.PropagatedAnnotations)
-
-	var out Fingerprint
-	h.Sum(out[:0])
-	return out
-}
-
-type routeFingerprintInput struct {
-	Generation          int64
-	FailoverActive      bool
-	FallbackPort        int32
-	FallbackBackendKind string
-	DefaultGateway      string
-	DefaultModelHeader  string
-	BackendPorts        map[string]int32
-	BackendKinds        map[string]string
-	InactiveMirrors     map[string]bool
-}
-
-func computeRouteFingerprint(in routeFingerprintInput) Fingerprint {
-	h := fnv.New128a()
-	var buf [32]byte
-	writeSep := func() { _, _ = h.Write([]byte{'|'}) }
-	writeStr := func(s string) {
-		_, _ = h.Write([]byte(s))
-		writeSep()
-	}
-	writeInt := func(v int64) {
-		_, _ = h.Write(strconv.AppendInt(buf[:0], v, 10))
-		writeSep()
-	}
-	writeInt(in.Generation)
-	if in.FailoverActive {
-		writeStr("1")
-	} else {
-		writeStr("0")
-	}
-	writeInt(int64(in.FallbackPort))
-	writeStr(in.FallbackBackendKind)
-	writeStr(in.DefaultGateway)
-	writeStr(in.DefaultModelHeader)
-
-	if len(in.BackendPorts) > 0 {
-		keys := make([]string, 0, len(in.BackendPorts))
-		for k := range in.BackendPorts {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			_, _ = h.Write([]byte(k))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write(strconv.AppendInt(buf[:0], int64(in.BackendPorts[k]), 10))
-			_, _ = h.Write([]byte{';'})
-		}
-	}
-	writeSep()
-
-	if len(in.BackendKinds) > 0 {
-		keys := make([]string, 0, len(in.BackendKinds))
-		for k := range in.BackendKinds {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			_, _ = h.Write([]byte(k))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write([]byte(in.BackendKinds[k]))
-			_, _ = h.Write([]byte{';'})
-		}
-	}
-	writeSep()
-
-	if len(in.InactiveMirrors) > 0 {
-		keys := make([]string, 0, len(in.InactiveMirrors))
-		for k, inactive := range in.InactiveMirrors {
-			if inactive {
-				keys = append(keys, k)
-			}
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			_, _ = h.Write([]byte(k))
-			_, _ = h.Write([]byte{';'})
-		}
-	}
-	writeSep()
 
 	var out Fingerprint
 	h.Sum(out[:0])

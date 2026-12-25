@@ -34,6 +34,11 @@ import (
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
+const (
+	lwsNameLabel       = "leaderworkerset.x-k8s.io/name"
+	lwsGroupIndexLabel = "leaderworkerset.x-k8s.io/group-index"
+)
+
 var defaultUnhealthyNodeConditions = []string{
 	"GPUProblem",
 	"RDMAUnhealthy",
@@ -53,9 +58,9 @@ func inspectNodeHealthWithTaints(
 	node *corev1.Node,
 	customUnhealthyConds []string,
 	customUnhealthyTaints []string,
-) (faultReason string, spotPreempting bool) {
+) string {
 	if node == nil {
-		return "", false
+		return ""
 	}
 	unhealthySet := defaultUnhealthyNodeConditions
 	if len(customUnhealthyConds) > 0 {
@@ -68,31 +73,21 @@ func inspectNodeHealthWithTaints(
 
 	for _, cond := range node.Status.Conditions {
 		if cond.Type == corev1.NodeReady && (cond.Status == corev1.ConditionFalse || cond.Status == corev1.ConditionUnknown) {
-			faultReason = fmt.Sprintf("NodeReady=%s (%s)", cond.Status, cond.Reason)
-			break
+			return fmt.Sprintf("NodeReady=%s (%s)", cond.Status, cond.Reason)
 		}
 		if cond.Status == corev1.ConditionTrue && slices.Contains(unhealthySet, string(cond.Type)) {
-			faultReason = fmt.Sprintf("NodeCondition %s=True (%s)", cond.Type, cond.Reason)
-			break
+			return fmt.Sprintf("NodeCondition %s=True (%s)", cond.Type, cond.Reason)
 		}
 	}
 
 	for _, taint := range node.Spec.Taints {
 		keyLower := strings.ToLower(taint.Key)
 		valLower := strings.ToLower(taint.Value)
-		if faultReason == "" && matchesUnhealthyTaint(keyLower, valLower, taintRules) {
-			faultReason = fmt.Sprintf("NodeTaint %s=%s", taint.Key, taint.Value)
-		}
-		if strings.Contains(keyLower, "spot-preempt") ||
-			strings.Contains(keyLower, "preempting") ||
-			keyLower == "volcano.sh/preempting" {
-			spotPreempting = true
+		if matchesUnhealthyTaint(keyLower, valLower, taintRules) {
+			return fmt.Sprintf("NodeTaint %s=%s", taint.Key, taint.Value)
 		}
 	}
-	if node.Spec.Unschedulable {
-		spotPreempting = true
-	}
-	return faultReason, spotPreempting
+	return ""
 }
 
 func matchesUnhealthyTaint(keyLower, valLower string, rules []string) bool {
@@ -116,15 +111,13 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	pods []corev1.Pod,
-) (isolatedCount int32, nodePreempting bool, faultSummary string, err error) {
+) (isolatedCount int32, faultSummary string, err error) {
 	if r.DisableHardwareFaultHealing {
-		return 0, false, "", nil
+		return 0, "", nil
 	}
 	healCfg := hardwareHealingConfig(svc)
-	healingEnabled := healCfg != nil && healCfg.Enabled
-	checkSpot := svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible
-	if !healingEnabled && !checkSpot {
-		return 0, false, "", nil
+	if healCfg == nil {
+		return 0, "", nil
 	}
 
 	autoIsolate, autoEvict, customConds := resolveHealingOptions(healCfg)
@@ -137,17 +130,14 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 		}
 		node, ok, getErr := r.lookupNodeCached(ctx, pod.Spec.NodeName, nodeCache)
 		if getErr != nil {
-			return isolatedCount, nodePreempting, faultSummary, getErr
+			return isolatedCount, faultSummary, getErr
 		}
 		if !ok || node == nil {
 			continue
 		}
 
-		faultReason, spotPreempt := inspectNodeHealthWithTaints(node, customConds, r.UnhealthyNodeTaints)
-		if checkSpot && spotPreempt {
-			nodePreempting = true
-		}
-		if !healingEnabled || faultReason == "" {
+		faultReason := inspectNodeHealthWithTaints(node, customConds, r.UnhealthyNodeTaints)
+		if faultReason == "" {
 			continue
 		}
 		if faultSummary == "" {
@@ -155,23 +145,73 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 		}
 		isolated, actErr := r.healFaultyPod(ctx, svc, pod, node.Name, faultReason, autoIsolate, autoEvict)
 		if actErr != nil {
-			return isolatedCount, nodePreempting, faultSummary, actErr
+			return isolatedCount, faultSummary, actErr
 		}
 		if isolated {
 			isolatedCount++
 		}
+
+		// When a faulty node impacts an LWS Pod (especially a headless Worker), synchronously
+		// isolate the co-grouped LWS Leader Pod so InferencePool/Service stops routing traffic
+		// to the degraded multi-node replica group immediately.
+		if autoIsolate {
+			extraIsolated, grpErr := r.isolateLWSGroupSiblings(ctx, svc, pod, pods, node.Name, faultReason)
+			if grpErr != nil {
+				return isolatedCount, faultSummary, grpErr
+			}
+			isolatedCount += extraIsolated
+		}
 	}
-	return isolatedCount, nodePreempting, faultSummary, nil
+	return isolatedCount, faultSummary, nil
 }
 
-func hardwareHealingConfig(svc *v1.InferenceDeployment) *v1.InferHardwareFaultHealingSpec {
+func (r *InferenceDeploymentReconciler) isolateLWSGroupSiblings(
+	ctx context.Context,
+	svc *v1.InferenceDeployment,
+	faultyPod *corev1.Pod,
+	pods []corev1.Pod,
+	faultyNodeName, faultReason string,
+) (int32, error) {
+	lwsName := faultyPod.Labels[lwsNameLabel]
+	groupIdx := faultyPod.Labels[lwsGroupIndexLabel]
+	if lwsName == "" || groupIdx == "" {
+		return 0, nil
+	}
+	var count int32
+	for i := range pods {
+		sib := &pods[i]
+		if sib.UID == faultyPod.UID || !sib.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if sib.Labels[lwsNameLabel] != lwsName || sib.Labels[lwsGroupIndexLabel] != groupIdx {
+			continue
+		}
+		if sib.Labels[v1.LabelServing] != v1.LabelServingValue && sib.Labels[v1.LabelIsolate] == labelTrue {
+			continue
+		}
+		if sib.Labels[v1.LabelServing] != v1.LabelServingValue {
+			continue
+		}
+		changed, err := r.isolateSinglePodLabels(ctx, svc, sib,
+			fmt.Sprintf("co-grouped LWS Pod %s on faulty node %s (%s)", faultyPod.Name, faultyNodeName, faultReason))
+		if err != nil {
+			return count, err
+		}
+		if changed {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func hardwareHealingConfig(svc *v1.InferenceDeployment) *v1.HardwareFaultHealingSpec {
 	if svc.Spec.Availability == nil {
 		return nil
 	}
 	return svc.Spec.Availability.HardwareFaultHealing
 }
 
-func resolveHealingOptions(cfg *v1.InferHardwareFaultHealingSpec) (autoIsolate, autoEvict bool, customConds []string) {
+func resolveHealingOptions(cfg *v1.HardwareFaultHealingSpec) (autoIsolate, autoEvict bool, customConds []string) {
 	autoIsolate = true
 	if cfg == nil {
 		return autoIsolate, false, nil
@@ -197,8 +237,6 @@ func (r *InferenceDeploymentReconciler) lookupNodeCached(
 	if node, cached := local[nodeName]; cached {
 		return node, node != nil, nil
 	}
-	// Cache-backed client Get reads directly from the stripped Node informer in O(1)
-	// with zero APIServer I/O and no duplicate NodeHealthIndex copy.
 	var n corev1.Node
 	err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &n)
 	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
@@ -212,6 +250,30 @@ func (r *InferenceDeploymentReconciler) lookupNodeCached(
 	return &n, true, nil
 }
 
+func (r *InferenceDeploymentReconciler) isolateSinglePodLabels(
+	ctx context.Context,
+	svc *v1.InferenceDeployment,
+	pod *corev1.Pod,
+	reasonDetail string,
+) (bool, error) {
+	if pod.Labels[v1.LabelIsolate] == labelTrue && pod.Labels[v1.LabelServing] != v1.LabelServingValue {
+		return false, nil
+	}
+	patched := pod.DeepCopy()
+	if patched.Labels == nil {
+		patched.Labels = map[string]string{}
+	}
+	patched.Labels[v1.LabelIsolate] = labelTrue
+	delete(patched.Labels, v1.LabelServing)
+	if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("isolate Pod %s: %w", pod.Name, err)
+	}
+	pod.Labels = patched.Labels
+	logf.FromContext(ctx).Info("Isolated workload Pod from serving traffic",
+		"inferencedeployment", svc.Name, "pod", pod.Name, "reason", reasonDetail)
+	return true, nil
+}
+
 func (r *InferenceDeploymentReconciler) healFaultyPod(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
@@ -221,34 +283,27 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 ) (bool, error) {
 	log := logf.FromContext(ctx)
 	metricReason := metrics.NormalizeHardwareFaultReason(faultReason)
-	if autoIsolate && (pod.Labels[v1.LabelIsolate] != labelTrue || pod.Labels[v1.LabelServing] == v1.LabelServingValue) {
-		patched := pod.DeepCopy()
-		if patched.Labels == nil {
-			patched.Labels = map[string]string{}
+	if autoIsolate {
+		changed, err := r.isolateSinglePodLabels(ctx, svc, pod, fmt.Sprintf("node %s: %s", nodeName, faultReason))
+		if err != nil {
+			return false, err
 		}
-		patched.Labels[v1.LabelIsolate] = labelTrue
-		delete(patched.Labels, v1.LabelServing)
-		delete(patched.Labels, v1.LabelPDRole)
-		if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("isolate faulty Pod %s: %w", pod.Name, err)
+		if changed {
+			recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
+				fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
+			recordRelatedEvent(r.Recorder, svc,
+				&corev1.Node{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}, ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
+				corev1.EventTypeWarning, v1.EventReasonSuspectedNodeFault, "HardwareFaultHealing",
+				fmt.Sprintf("node=%s deployment=%s/%s pod=%s reason=%s", nodeName, svc.Namespace, svc.Name, pod.Name, faultReason))
+			metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", metricReason).Inc()
 		}
-		pod.Labels = patched.Labels
-		log.Info("Isolated serving Pod on unhealthy node",
-			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
-		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodIsolatedForHardwareFault", "HardwareFaultHealing",
-			fmt.Sprintf("Isolated Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))
-		recordRelatedEvent(r.Recorder, svc,
-			&corev1.Node{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}, ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
-			corev1.EventTypeWarning, v1.EventReasonSuspectedNodeFault, "HardwareFaultHealing",
-			fmt.Sprintf("node=%s deployment=%s/%s pod=%s reason=%s", nodeName, svc.Namespace, svc.Name, pod.Name, faultReason))
-		metrics.HardwareFaultIsolations.WithLabelValues(svc.Namespace, "isolate", metricReason).Inc()
 	}
 	isolated := pod.Labels[v1.LabelIsolate] == labelTrue
 	if autoEvict && pod.DeletionTimestamp.IsZero() {
 		if err := client.IgnoreNotFound(r.Delete(ctx, pod)); err != nil {
 			return isolated, fmt.Errorf("evict faulty Pod %s: %w", pod.Name, err)
 		}
-		log.Info("Evicted serving Pod on unhealthy node",
+		log.Info("Evicted workload Pod on unhealthy node",
 			"inferencedeployment", svc.Name, "pod", pod.Name, "node", nodeName, "reason", faultReason)
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "PodEvictedForHardwareFault", "HardwareFaultHealing",
 			fmt.Sprintf("Evicted Pod %s on unhealthy node %s: %s", pod.Name, nodeName, faultReason))

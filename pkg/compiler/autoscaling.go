@@ -17,9 +17,6 @@ limitations under the License.
 package compiler
 
 import (
-	"fmt"
-	"slices"
-	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,8 +24,8 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-// DefaultPrometheusAddress is the fallback Prometheus URL used by KEDA triggers
-// when neither the manager flag nor spec.autoscaling.prometheusAddress overrides it.
+// DefaultPrometheusAddress is the fallback Prometheus URL injected into KEDA prometheus
+// triggers when metadata.serverAddress is omitted.
 const DefaultPrometheusAddress = "http://prometheus-operated.monitoring.svc:9090"
 
 func resolveScalingBounds(spec *v1.AutoscalingSpec) (int32, int32) {
@@ -40,14 +37,6 @@ func resolveScalingBounds(spec *v1.AutoscalingSpec) (int32, int32) {
 		minRep = max(*spec.MinReplicas, 0)
 	}
 	maxRep := max(spec.MaxReplicas, max(minRep, 1))
-	for _, sched := range spec.CronSchedules {
-		if sched.MaxReplicas != nil && *sched.MaxReplicas > maxRep {
-			maxRep = *sched.MaxReplicas
-		}
-		if sched.MinReplicas != nil && *sched.MinReplicas > maxRep {
-			maxRep = *sched.MinReplicas
-		}
-	}
 	return minRep, maxRep
 }
 
@@ -58,14 +47,24 @@ func scaledObjectNameForPlan(svcName string, rp RolePlan) string {
 	return svcName + "-" + rp.Role + "-keda"
 }
 
-// renderScaledObjectsFromPlans compiles per-role KEDA ScaledObjects from normalized
-// RolePlans, targeting Deployments or LeaderWorkerSets accurately across SingleNode,
-// MultiNode, and multi-role Disaggregated topologies.
+// IsScaleToZeroEnabled reports whether any role on svc configures autoscaling.minReplicas == 0.
+func IsScaleToZeroEnabled(svc *v1.InferenceDeployment) bool {
+	if svc == nil {
+		return false
+	}
+	for i := range svc.Spec.Roles {
+		as := svc.Spec.Roles[i].Autoscaling
+		if as != nil && as.MinReplicas != nil && *as.MinReplicas == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func renderScaledObjectsFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
 	defaultPromAddr string,
-	reg *EngineProfileRegistry,
 	effectiveStopped bool,
 ) []*unstructured.Unstructured {
 	if effectiveStopped || svc.Spec.Suspend {
@@ -73,13 +72,11 @@ func renderScaledObjectsFromPlans(
 	}
 	var out []*unstructured.Unstructured
 	for _, rp := range plans {
-		if !rp.IsEngineWorker || rp.Autoscaling == nil {
+		if rp.Autoscaling == nil {
 			continue
 		}
-		so := renderScaledObject(
-			svc, rp, scaledObjectNameForPlan(svc.Name, rp), rp.Autoscaling, defaultPromAddr, reg,
-		)
-		if so != nil {
+		objName := scaledObjectNameForPlan(svc.Name, rp)
+		if so := renderScaledObject(svc, rp, objName, rp.Autoscaling, defaultPromAddr); so != nil {
 			out = append(out, so)
 		}
 	}
@@ -92,16 +89,16 @@ func renderScaledObject(
 	objectName string,
 	as *v1.AutoscalingSpec,
 	defaultPromAddr string,
-	reg *EngineProfileRegistry,
 ) *unstructured.Unstructured {
-	if as == nil {
+	if as == nil || len(as.Triggers) == 0 {
 		return nil
 	}
 	minRep, maxRep := resolveScalingBounds(as)
-	triggers := buildKEDATriggers(svc, rp, as, defaultPromAddr, reg)
+	triggers := buildKEDATriggers(as.Triggers, defaultPromAddr)
 	if len(triggers) == 0 {
 		return nil
 	}
+
 	targetRef := map[string]any{
 		fieldName: rp.WorkloadName,
 	}
@@ -109,15 +106,45 @@ func renderScaledObject(
 		targetRef["apiVersion"] = LeaderWorkerSetGVK.GroupVersion().String()
 		targetRef[fieldKind] = WorkloadKindLeaderWorkerSet
 	}
+
 	specMap := map[string]any{
 		"scaleTargetRef":  targetRef,
 		"minReplicaCount": int64(minRep),
 		"maxReplicaCount": int64(maxRep),
 		"triggers":        triggers,
 	}
-	if as.StabilizationWindowSeconds > 0 {
-		specMap["cooldownPeriod"] = int64(as.StabilizationWindowSeconds)
+	if as.PollingInterval != nil && *as.PollingInterval > 0 {
+		specMap["pollingInterval"] = int64(*as.PollingInterval)
 	}
+	if as.CooldownPeriod != nil && *as.CooldownPeriod > 0 {
+		specMap["cooldownPeriod"] = int64(*as.CooldownPeriod)
+	}
+
+	if as.ScaleDownStabilizationSeconds != nil || (as.MaxScaleDownPods != nil && *as.MaxScaleDownPods > 0) {
+		scaleDown := map[string]any{}
+		if as.ScaleDownStabilizationSeconds != nil && *as.ScaleDownStabilizationSeconds >= 0 {
+			scaleDown["stabilizationWindowSeconds"] = int64(*as.ScaleDownStabilizationSeconds)
+		}
+		if as.MaxScaleDownPods != nil && *as.MaxScaleDownPods > 0 {
+			scaleDown["policies"] = []any{
+				map[string]any{
+					fieldType:       "Pods",
+					fieldValue:      int64(*as.MaxScaleDownPods),
+					"periodSeconds": int64(60),
+				},
+			}
+		}
+		if len(scaleDown) > 0 {
+			specMap["advanced"] = map[string]any{
+				"horizontalPodAutoscalerConfig": map[string]any{
+					"behavior": map[string]any{
+						"scaleDown": scaleDown,
+					},
+				},
+			}
+		}
+	}
+
 	return newNamespacedUnstructured(
 		"keda.sh/v1alpha1",
 		"ScaledObject",
@@ -128,243 +155,36 @@ func renderScaledObject(
 	)
 }
 
-// IsScaleToZeroEnabled reports whether svc enables scale-to-zero via minReplicas == 0 on its primary single role.
-func IsScaleToZeroEnabled(svc *v1.InferenceDeployment) bool {
-	if svc == nil || len(svc.Spec.Roles) != 1 || svc.Spec.Roles[0].EffectiveKind() != v1.RoleKindServing {
-		return false
-	}
-	as := svc.Spec.Roles[0].Autoscaling
-	return as != nil && as.MinReplicas != nil && *as.MinReplicas == 0
-}
-
-func httpScaledObjectName(svcName string) string {
-	return svcName + "-http-keda"
-}
-
-func renderHTTPScaledObject(
-	svc *v1.InferenceDeployment,
-	plans []RolePlan,
-	effectiveStopped bool,
-) *unstructured.Unstructured {
-	if !IsScaleToZeroEnabled(svc) || effectiveStopped || svc.Spec.Suspend || len(plans) != 1 {
-		return nil
-	}
-	rp := plans[0]
-	as := rp.Autoscaling
-	if as == nil {
-		return nil
-	}
-	minRep, maxRep := resolveScalingBounds(as)
-	if minRep > 0 {
-		return nil
-	}
-	targetName := rp.WorkloadName
-	targetKind := ""
-	targetAPIVersion := ""
-	if rp.WorkloadKind == WorkloadKindLeaderWorkerSet {
-		targetKind = WorkloadKindLeaderWorkerSet
-		targetAPIVersion = LeaderWorkerSetGVK.GroupVersion().String()
-	}
-	cooldown := as.IdleTimeoutSeconds
-	if cooldown <= 0 {
-		cooldown = as.StabilizationWindowSeconds
-	}
-	if cooldown <= 0 {
-		cooldown = 300
-	}
-	targetRef := map[string]any{
-		fieldName: targetName,
-		"service": svc.Name,
-		fieldPort: int64(EffectiveServingPort(svc)),
-	}
-	if targetKind != "" {
-		targetRef["apiVersion"] = targetAPIVersion
-		targetRef[fieldKind] = targetKind
-	}
-	specMap := map[string]any{
-		"hosts":          []any{fmt.Sprintf("%s.%s.svc", svc.Name, svc.Namespace)},
-		"scaleTargetRef": targetRef,
-		"replicas": map[string]any{
-			"min": int64(0),
-			"max": int64(maxRep),
-		},
-		"scaledownPeriod": int64(cooldown),
-	}
-	if as.ScaleToZeroActivatorService != "" {
-		specMap["interceptor"] = map[string]any{
-			"service": as.ScaleToZeroActivatorService,
-		}
-	}
-	return newNamespacedUnstructured(
-		"http.keda.sh/v1alpha1",
-		"HTTPScaledObject",
-		httpScaledObjectName(svc.Name),
-		svc.Namespace,
-		workloadLabels(svc, roleServing),
-		specMap,
-	)
-}
-
-func buildKEDATriggers(
-	svc *v1.InferenceDeployment,
-	rp RolePlan,
-	as *v1.AutoscalingSpec,
-	defaultPromAddr string,
-	reg *EngineProfileRegistry,
-) []any {
-	promAddr := strings.TrimSpace(as.PrometheusAddress)
-	if promAddr == "" {
-		promAddr = strings.TrimSpace(defaultPromAddr)
-	}
+func buildKEDATriggers(specs []v1.KEDATriggerSpec, defaultPromAddr string) []any {
+	promAddr := strings.TrimSpace(defaultPromAddr)
 	if promAddr == "" {
 		promAddr = DefaultPrometheusAddress
 	}
-
-	var triggers []any
-	if as.ScaleUpQueueDepthThreshold > 0 {
-		query := as.CustomMetricQueries["queueDepth"]
-		if strings.TrimSpace(query) == "" {
-			query = fmt.Sprintf(
-				`avg(inference_pool_per_pod_queue_size{name=%q,namespace=%q})`,
-				InferencePoolName(svc.Name), svc.Namespace)
+	out := make([]any, 0, len(specs))
+	for _, tr := range specs {
+		metaMap := make(map[string]any, len(tr.Metadata)+1)
+		for k, v := range tr.Metadata {
+			metaMap[k] = v
 		}
-		triggers = append(triggers, map[string]any{
-			fieldType: "prometheus",
-			fieldMetadata: map[string]any{
-				"serverAddress": promAddr,
-				"metricName":    "epp_queue_depth",
-				"query":         query,
-				"threshold":     strconv.Itoa(int(as.ScaleUpQueueDepthThreshold)),
-			},
-		})
-	}
-	if as.ScaleUpKVCacheThresholdPercent > 0 {
-		query := strings.TrimSpace(as.CustomMetricQueries["kvCache"])
-		if query == "" {
-			query = defaultKVCacheQuery(svc, rp.ServiceName, reg)
+		if tr.Type == KEDATriggerTypePrometheus && strings.TrimSpace(tr.Metadata["serverAddress"]) == "" {
+			metaMap["serverAddress"] = promAddr
 		}
-		if query != "" {
-			triggers = append(triggers, map[string]any{
-				fieldType: "prometheus",
-				fieldMetadata: map[string]any{
-					"serverAddress": promAddr,
-					"metricName":    "engine_kv_cache_usage",
-					"query":         query,
-					"threshold":     strconv.Itoa(int(as.ScaleUpKVCacheThresholdPercent)),
-				},
-			})
+		item := map[string]any{
+			fieldType:     tr.Type,
+			fieldMetadata: metaMap,
 		}
-	}
-	baseMin := int32(1)
-	if as.MinReplicas != nil {
-		baseMin = max(*as.MinReplicas, 1)
-	}
-	for _, sched := range as.CronSchedules {
-		triggers = append(triggers, buildKEDACronTriggers(sched, baseMin)...)
-	}
-	return triggers
-}
-
-// buildKEDACronTriggers compiles an InferCronSchedule into one (same-day) or two
-// (overnight, startHourUTC > endHourUTC or full-day shifted startHourUTC == endHourUTC > 0)
-// valid KEDA cron triggers so KEDA never sees end < start.
-func buildKEDACronTriggers(sched v1.InferCronSchedule, fallbackReplicas int32) []any {
-	desired := max(fallbackReplicas, 1)
-	if sched.MinReplicas != nil {
-		desired = max(*sched.MinReplicas, 1)
-	}
-	desiredStr := strconv.Itoa(int(desired))
-	dow := formatCronDaysOfWeek(sched.DaysOfWeek)
-
-	makeTrigger := func(startExpr, endExpr string) map[string]any {
-		return map[string]any{
-			fieldType: "cron",
-			fieldMetadata: map[string]any{
-				"timezone":        "UTC",
-				"start":           startExpr,
-				"end":             endExpr,
-				"desiredReplicas": desiredStr,
-			},
+		if name := strings.TrimSpace(tr.Name); name != "" {
+			item[fieldName] = name
 		}
-	}
-
-	nextDOW := func() string {
-		nextDays := make([]int32, 0, len(sched.DaysOfWeek))
-		for _, d := range sched.DaysOfWeek {
-			if d >= 0 && d <= 6 {
-				nextDays = append(nextDays, (d+1)%7)
+		if tr.AuthenticationRef != nil && strings.TrimSpace(tr.AuthenticationRef.Name) != "" {
+			item["authenticationRef"] = map[string]any{
+				fieldName: strings.TrimSpace(tr.AuthenticationRef.Name),
 			}
 		}
-		return formatCronDaysOfWeek(nextDays)
-	}
-
-	if sched.StartHourUTC == sched.EndHourUTC {
-		if sched.StartHourUTC == 0 {
-			return []any{makeTrigger(
-				fmt.Sprintf("0 0 * * %s", dow),
-				fmt.Sprintf("59 23 * * %s", dow),
-			)}
+		if tr.UseCachedMetrics {
+			item["useCachedMetrics"] = true
 		}
-		nd := nextDOW()
-		return []any{
-			makeTrigger(
-				fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
-				fmt.Sprintf("59 23 * * %s", dow),
-			),
-			makeTrigger(
-				fmt.Sprintf("0 0 * * %s", nd),
-				fmt.Sprintf("59 %d * * %s", sched.StartHourUTC-1, nd),
-			),
-		}
-	}
-	if sched.StartHourUTC < sched.EndHourUTC {
-		return []any{makeTrigger(
-			fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
-			fmt.Sprintf("0 %d * * %s", sched.EndHourUTC, dow),
-		)}
-	}
-	// Overnight window: split into [startHourUTC:00 .. 23:59] on dow and [00:00 .. endHourUTC:00] on next-day dow.
-	nd := nextDOW()
-	out := []any{makeTrigger(
-		fmt.Sprintf("0 %d * * %s", sched.StartHourUTC, dow),
-		fmt.Sprintf("59 23 * * %s", dow),
-	)}
-	if sched.EndHourUTC > 0 {
-		out = append(out, makeTrigger(
-			fmt.Sprintf("0 0 * * %s", nd),
-			fmt.Sprintf("0 %d * * %s", sched.EndHourUTC, nd),
-		))
+		out = append(out, item)
 	}
 	return out
-}
-
-func formatCronDaysOfWeek(days []int32) string {
-	if len(days) == 0 {
-		return "*"
-	}
-	sorted := make([]int32, 0, len(days))
-	for _, d := range days {
-		if d >= 0 && d <= 6 && !slices.Contains(sorted, d) {
-			sorted = append(sorted, d)
-		}
-	}
-	if len(sorted) == 0 {
-		return "*"
-	}
-	slices.Sort(sorted)
-	parts := make([]string, len(sorted))
-	for i, d := range sorted {
-		parts[i] = strconv.Itoa(int(d))
-	}
-	return strings.Join(parts, ",")
-}
-
-func defaultKVCacheQuery(svc *v1.InferenceDeployment, svcName string, reg *EngineProfileRegistry) string {
-	if svcName == "" {
-		svcName = svc.Name
-	}
-	if profile, ok := resolveEngineProfile(svc, reg); ok && profile.DefaultKVCachePromQL != nil {
-		return profile.DefaultKVCachePromQL(svcName, svc.Namespace)
-	}
-	return ""
 }

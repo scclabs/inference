@@ -48,7 +48,7 @@ control-plane: controller-manager
 {{- end }}
 
 {{- define "inference.dedicatedEPPEnabled" -}}
-{{- if and (eq .Values.epp.defaultMode "Dedicated") (eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true") }}true{{- else }}false{{- end }}
+{{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true" }}true{{- else }}false{{- end }}
 {{- end }}
 
 {{/* Safely read .Values.integrations.<name>.enabled with an explicit default ("true" or "false"). */}}
@@ -67,12 +67,10 @@ control-plane: controller-manager
 - apiGroups: ["inference.scclabs.dev"]
   resources:
     - inferencedeployments
-    - inferenceroutes
   verbs: ["get", "list", "watch"]
 - apiGroups: ["inference.scclabs.dev"]
   resources:
     - inferencedeployments/status
-    - inferenceroutes/status
   verbs: ["get", "patch", "update"]
 - apiGroups: ["apps"]
   resources: ["deployments"]
@@ -88,9 +86,6 @@ control-plane: controller-manager
   verbs: ["create", "patch"]
 - apiGroups: ["policy"]
   resources: ["poddisruptionbudgets"]
-  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-- apiGroups: ["networking.k8s.io"]
-  resources: ["networkpolicies"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 {{- if eq (include "inference.dedicatedEPPEnabled" .) "true" }}
 - apiGroups: ["rbac.authorization.k8s.io"]
@@ -125,16 +120,10 @@ control-plane: controller-manager
 - apiGroups: ["gateway.networking.k8s.io"]
   resources: ["httproutes"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-- apiGroups: ["gateway.networking.k8s.io"]
-  resources: ["gateways", "referencegrants"]
-  verbs: ["get", "list", "watch"]
 {{- end }}
 {{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "keda" "default" "true")) "true" }}
 - apiGroups: ["keda.sh"]
   resources: ["scaledobjects"]
-  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-- apiGroups: ["http.keda.sh"]
-  resources: ["httpscaledobjects"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 {{- end }}
 {{- end }}

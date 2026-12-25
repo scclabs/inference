@@ -35,8 +35,8 @@ func pdbName(svcName, role string, isPrimarySingle bool) string {
 	return svcName + "-" + role + "-pdb"
 }
 
-func validatePDBSpec(pdb *v1.InferPDBSpec) error {
-	if pdb == nil || !pdb.Enabled {
+func validatePDBSpec(pdb *v1.PDBSpec) error {
+	if pdb == nil {
 		return nil
 	}
 	if pdb.MinAvailable != "" && pdb.MaxUnavailable != "" {
@@ -59,14 +59,10 @@ func renderPodDisruptionBudgetsFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
 ) []*policyv1.PodDisruptionBudget {
-	if svc == nil || svc.Spec.Suspend {
+	if svc == nil || svc.Spec.Suspend || svc.Spec.Availability == nil || svc.Spec.Availability.PDB == nil {
 		return nil
 	}
-	if svc.Spec.Availability == nil || svc.Spec.Availability.PDB == nil || !svc.Spec.Availability.PDB.Enabled {
-		return nil
-	}
-	pdbCfg := svc.Spec.Availability.PDB
-	minAvail, maxUnavail := resolvePDBBounds(pdbCfg)
+	minAvail, maxUnavail := resolvePDBBounds(svc.Spec.Availability.PDB)
 
 	out := make([]*policyv1.PodDisruptionBudget, 0, len(plans))
 	for _, rp := range plans {
@@ -100,7 +96,7 @@ func buildPDB(
 	}
 }
 
-func resolvePDBBounds(pdb *v1.InferPDBSpec) (minAvail, maxUnavail *intstr.IntOrString) {
+func resolvePDBBounds(pdb *v1.PDBSpec) (minAvail, maxUnavail *intstr.IntOrString) {
 	if pdb.MinAvailable != "" {
 		if v, err := parseIntOrPercent(pdb.MinAvailable); err == nil {
 			return &v, nil

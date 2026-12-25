@@ -110,6 +110,9 @@ jobs:
       - name: Run native fuzz smoke tests
         run: make fuzz
 
+      - name: Run full-process E2E tests
+        run: make test-e2e
+
   helm:
     name: Helm chart lint and render matrix
     runs-on: ubuntu-latest
@@ -136,7 +139,7 @@ jobs:
           helm template inference charts/inference --namespace inference-system \
             --set watchNamespaces='{ns-a,ns-b}' \
             --set webhook.enabled=true \
-            --set epp.defaultMode=Disabled \
+            --set epp.defaultEnabled=false \
             --set features.hardwareFaultHealing.enabled=false \
             --set integrations.keda.enabled=false \
             --set integrations.lws.enabled=false \

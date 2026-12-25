@@ -23,18 +23,17 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestLoadConfigFileWithFlagOverrides_DurationArraysAndPrecedence(t *testing.T) {
+func TestLoadConfigFileWithFlagOverrides_ArraysAndPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
-	yamlBody := `defaultEPPMode: Disabled
-activityProbeWindow: "7m30s"
+	yamlBody := `defaultEPPEnabled: false
 maxConcurrentReconciles: 16
 kubeAPIQPS: 150
 watchNamespaces: ["ns-a", "ns-b"]
 propagateLabelPrefixes: "kueue.x-k8s.io/,custom.io/"
+allowedKEDATriggerTypes: ["prometheus", "cron"]
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -45,8 +44,6 @@ propagateLabelPrefixes: "kueue.x-k8s.io/,custom.io/"
 	var parsedPath string
 	bindFlags(fs, &cfg, &parsedPath)
 
-	// Register a synthetic non-config flag to ensure loadConfigFileWithFlagOverrides
-	// never invokes its Set() a second time.
 	extraCalls := 0
 	fs.Func("synthetic-zap", "test", func(string) error {
 		extraCalls++
@@ -71,11 +68,8 @@ propagateLabelPrefixes: "kueue.x-k8s.io/,custom.io/"
 	if extraCalls != 1 {
 		t.Fatalf("loadConfigFileWithFlagOverrides re-invoked non-config flag: calls=%d", extraCalls)
 	}
-	if loaded.DefaultEPPMode != "Disabled" {
-		t.Fatalf("defaultEPPMode = %q, want Disabled", loaded.DefaultEPPMode)
-	}
-	if loaded.ActivityProbeWindow.Duration() != 7*time.Minute+30*time.Second {
-		t.Fatalf("activityProbeWindow = %s, want 7m30s", loaded.ActivityProbeWindow.Duration())
+	if loaded.DefaultEPPEnabled {
+		t.Fatalf("defaultEPPEnabled = true, want false")
 	}
 	if loaded.MaxConcurrentReconciles != 24 {
 		t.Fatalf("maxConcurrentReconciles = %d, want CLI override 24", loaded.MaxConcurrentReconciles)
@@ -89,10 +83,12 @@ propagateLabelPrefixes: "kueue.x-k8s.io/,custom.io/"
 	if !slices.Equal([]string(loaded.PropagateLabelPrefixes), []string{"kueue.x-k8s.io/", "custom.io/"}) {
 		t.Fatalf("propagateLabelPrefixes = %v, want [kueue.x-k8s.io/ custom.io/]", loaded.PropagateLabelPrefixes)
 	}
+	if !slices.Equal([]string(loaded.AllowedKEDATriggerTypes), []string{"prometheus", "cron"}) {
+		t.Fatalf("allowedKEDATriggerTypes = %v, want [prometheus cron]", loaded.AllowedKEDATriggerTypes)
+	}
 }
 
 func TestHelmConfigMapSchemaStrictlyMatchesManagerConfig(t *testing.T) {
-	// Representative full config.yaml matching charts/inference/templates/configmap.yaml.
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	yamlBody := `metricsBindAddress: ":8080"
@@ -105,7 +101,7 @@ kubeAPIQPS: 100
 kubeAPIBurst: 200
 maxConcurrentReconciles: 8
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
-defaultEPPMode: "Dedicated"
+defaultEPPEnabled: true
 defaultGatewayName: "shared"
 defaultGatewayNamespace: "gateway-system"
 defaultGatewaySectionName: "https"
@@ -118,28 +114,19 @@ enableKEDAIntegration: true
 preStopHandlerMode: "sleep"
 enableHardwareFaultHealing: true
 unhealthyNodeTaints: ["nvidia.com/gpu=unhealthy","node.kubernetes.io/out-of-service"]
-enablePrometheusActivityProbe: false
-activityProbePromQL: ""
-activityProbeWindow: "5m"
 propagateLabelPrefixes: ["kueue.x-k8s.io/"]
 propagateAnnotationPrefixes: ["kueue.x-k8s.io/"]
-tenantLabelKey: ""
-spotTolerationKey: "cloud.kubernetes.io/spot"
-defaultRDMAMode: "IB"
-defaultStorageInitializerImage: ""
 omitDefaultResources: false
 defaultWorkerCPU: "8"
 defaultWorkerMemory: "32Gi"
 defaultShmSize: "8Gi"
 allowedEngineImagePrefixes: []
-allowedFetcherImagePrefixes: []
 allowedEPPImagePrefixes: []
 allowedSidecarImagePrefixes: []
-allowedPrometheusHosts: []
+allowedKEDATriggerTypes: ["prometheus","cron","cpu","memory"]
 allowedCSIDrivers: []
 enforceCSIDriverAllowlist: false
 allowCustomPrometheusAddress: false
-allowCustomMetricQueries: false
 allowTenantHostNetwork: false
 requireSecretMountLabel: false
 requireNonRoot: false
@@ -171,16 +158,6 @@ func TestValidateManagerConfig(t *testing.T) {
 		mutate  func(*managerConfig)
 		wantErr string
 	}{
-		{
-			name:    "invalid default-epp-mode",
-			mutate:  func(c *managerConfig) { c.DefaultEPPMode = "Shared" },
-			wantErr: "default-epp-mode",
-		},
-		{
-			name:    "invalid default-rdma-mode",
-			mutate:  func(c *managerConfig) { c.DefaultRDMAMode = "BadMode" },
-			wantErr: "default-rdma-mode",
-		},
 		{
 			name:    "invalid prestop-handler-mode",
 			mutate:  func(c *managerConfig) { c.PreStopHandlerMode = "invalid" },

@@ -25,12 +25,10 @@ import (
 type DeploymentPhase string
 
 const (
-	DeploymentPhaseWarmingCache DeploymentPhase = "WarmingCache"
 	DeploymentPhaseQueued       DeploymentPhase = "Queued"
 	DeploymentPhaseStarting     DeploymentPhase = "Starting"
 	DeploymentPhaseReady        DeploymentPhase = "Ready"
 	DeploymentPhaseUpdating     DeploymentPhase = "Updating"
-	DeploymentPhasePreempting   DeploymentPhase = "Preempting"
 	DeploymentPhaseDegraded     DeploymentPhase = "Degraded"
 	DeploymentPhaseStopped      DeploymentPhase = "Stopped"
 	DeploymentPhaseScaledToZero DeploymentPhase = "ScaledToZero"
@@ -39,12 +37,10 @@ const (
 // Standardized machine-readable Condition Reason constants for InferenceDeployment.
 const (
 	ReasonDeploymentReady          = "DeploymentReady"
-	ReasonWarmingCache             = "WarmingCache"
 	ReasonQueuePending             = "QueuePending"
 	ReasonUnschedulable            = "Unschedulable"
 	ReasonStarting                 = "Starting"
 	ReasonUpdating                 = "Updating"
-	ReasonPreempting               = "Preempting"
 	ReasonStopped                  = "Stopped"
 	ReasonScaledToZero             = "ScaledToZero"
 	ReasonInvalidSpec              = "InvalidSpec"
@@ -55,8 +51,6 @@ const (
 	ReasonHardwareFaultIsolated    = "HardwareFaultIsolated"
 	ReasonLeaderWorkerSetCRDAbsent = "LeaderWorkerSetCRDAbsent"
 	ReasonEPPDisabled              = "EPPDisabled"
-	ReasonNoAvailableBackends      = "NoAvailableBackends"
-	ReasonBackendsMissing          = "BackendsMissing"
 )
 
 // Starting steps reported alongside Starting phase for cold-start visibility.
@@ -91,10 +85,10 @@ type ServiceEndpoint struct {
 // webhooks) and live replica progress for a single workload role.
 type RoleStatus struct {
 	Name            string              `json:"name"`
-	Kind            RoleKind            `json:"kind,omitempty"`
+	Ingress         bool                `json:"ingress,omitempty"`
+	GroupSize       int32               `json:"groupSize,omitempty"`
 	WorkloadKind    string              `json:"workloadKind,omitempty"`
 	WorkloadName    string              `json:"workloadName,omitempty"`
-	Flavor          string              `json:"flavor,omitempty"`
 	GPUType         string              `json:"gpuType,omitempty"`
 	GPUs            int32               `json:"gpus,omitempty"`
 	Resources       corev1.ResourceList `json:"resources,omitempty"`
@@ -110,9 +104,6 @@ type InferenceDeploymentStatus struct {
 	Message            string          `json:"message,omitempty"`
 	FailureDiagnosis   string          `json:"failureDiagnosis,omitempty"`
 	ObservedGeneration int64           `json:"observedGeneration,omitempty"`
-	ActiveModelDigest  string          `json:"activeModelDigest,omitempty"`
-	Flavor             string          `json:"flavor,omitempty"`
-	BoundModelCache    string          `json:"boundModelCache,omitempty"`
 	InferencePoolName  string          `json:"inferencePoolName,omitempty"`
 	EPPServiceEndpoint string          `json:"eppServiceEndpoint,omitempty"`
 	HTTPRouteName      string          `json:"httpRouteName,omitempty"`
@@ -129,7 +120,6 @@ type InferenceDeploymentStatus struct {
 	Roles           []RoleStatus `json:"roles,omitempty"`
 	CurrentRevision string       `json:"currentRevision,omitempty"`
 	ReadySince      *metav1.Time `json:"readySince,omitempty"`
-	LastActiveTime  *metav1.Time `json:"lastActiveTime,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

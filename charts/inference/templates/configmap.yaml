@@ -21,7 +21,7 @@ data:
     kubeAPIBurst: {{ .Values.kubeAPI.burst }}
     maxConcurrentReconciles: {{ .Values.concurrency.maxConcurrentReconciles }}
     prometheusAddress: {{ .Values.prometheusAddress | quote }}
-    defaultEPPMode: {{ .Values.epp.defaultMode | quote }}
+    defaultEPPEnabled: {{ .Values.epp.defaultEnabled }}
     defaultGatewayName: {{ .Values.gateway.defaultName | quote }}
     defaultGatewayNamespace: {{ .Values.gateway.defaultNamespace | quote }}
     defaultGatewaySectionName: {{ .Values.gateway.defaultSectionName | quote }}
@@ -34,28 +34,19 @@ data:
     preStopHandlerMode: {{ .Values.features.preStopMode | default "sleep" | quote }}
     enableHardwareFaultHealing: {{ .Values.features.hardwareFaultHealing.enabled }}
     unhealthyNodeTaints: {{ toJson (.Values.features.hardwareFaultHealing.unhealthyNodeTaints | default list) }}
-    enablePrometheusActivityProbe: {{ .Values.features.activityProbe.prometheusEnabled }}
-    activityProbePromQL: {{ .Values.features.activityProbe.promQL | default "" | quote }}
-    activityProbeWindow: {{ .Values.features.activityProbe.window | default "5m" | quote }}
     propagateLabelPrefixes: {{ toJson (.Values.propagateLabelPrefixes | default list) }}
     propagateAnnotationPrefixes: {{ toJson (.Values.propagateAnnotationPrefixes | default list) }}
-    tenantLabelKey: {{ .Values.tenantLabelKey | default "" | quote }}
-    spotTolerationKey: {{ .Values.spotTolerationKey | default "" | quote }}
-    defaultRDMAMode: {{ .Values.defaultRDMAMode | default "IB" | quote }}
-    defaultStorageInitializerImage: {{ .Values.defaultStorageInitializerImage | default "" | quote }}
     omitDefaultResources: {{ .Values.omitDefaultResources | default false }}
     defaultWorkerCPU: {{ .Values.defaultWorkerCPU | default "8" | quote }}
     defaultWorkerMemory: {{ .Values.defaultWorkerMemory | default "32Gi" | quote }}
     defaultShmSize: {{ .Values.defaultShmSize | default "8Gi" | quote }}
     allowedEngineImagePrefixes: {{ toJson (.Values.security.allowedEngineImagePrefixes | default list) }}
-    allowedFetcherImagePrefixes: {{ toJson (.Values.security.allowedFetcherImagePrefixes | default list) }}
     allowedEPPImagePrefixes: {{ toJson (.Values.security.allowedEPPImagePrefixes | default list) }}
     allowedSidecarImagePrefixes: {{ toJson (.Values.security.allowedSidecarImagePrefixes | default list) }}
-    allowedPrometheusHosts: {{ toJson (.Values.security.allowedPrometheusHosts | default list) }}
+    allowedKEDATriggerTypes: {{ toJson (.Values.security.allowedKEDATriggerTypes | default list) }}
     allowedCSIDrivers: {{ toJson (.Values.security.allowedCSIDrivers | default list) }}
     enforceCSIDriverAllowlist: {{ .Values.security.enforceCSIDriverAllowlist | default false }}
     allowCustomPrometheusAddress: {{ .Values.security.allowCustomPrometheusAddress | default false }}
-    allowCustomMetricQueries: {{ .Values.security.allowCustomMetricQueries | default false }}
     allowTenantHostNetwork: {{ .Values.security.allowTenantHostNetwork | default false }}
     requireSecretMountLabel: {{ .Values.security.requireSecretMountLabel | default false }}
     requireNonRoot: {{ .Values.security.requireNonRoot | default false }}

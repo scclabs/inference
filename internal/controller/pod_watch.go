@@ -23,7 +23,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -51,16 +50,14 @@ const (
 // CacheConfig tunes controller-runtime informer cache scope and memory stripping.
 type CacheConfig struct {
 	// EnableNodeCache attaches a heavily stripped Node informer (<500B/node)
-	// for instant O(1) hardware fault healing and Spot preemption detection.
+	// for instant O(1) hardware fault healing.
 	EnableNodeCache bool
-	// WatchNamespaces restricts informer caches to these namespaces when non-empty
-	// (enabling least-privilege namespace-scoped Role deployments).
+	// WatchNamespaces restricts informer caches to these namespaces when non-empty.
 	WatchNamespaces []string
 }
 
 // CacheOptions restricts the manager's informers to operator-managed workload
-// objects (Pods, Deployments, Services, PDBs, NetworkPolicies, Nodes)
-// and strips ManagedFields, last-applied-configuration annotations, and heavy
+// objects and strips ManagedFields, last-applied-configuration annotations, and heavy
 // unused Pod/Deployment/Node fields to minimize cluster-scale RSS.
 func CacheOptions(cfg CacheConfig) cache.Options {
 	managedSelector := managedPodSelector()
@@ -78,10 +75,6 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 			Transform: stripCacheMetadata,
 		},
 		&policyv1.PodDisruptionBudget{}: {
-			Label:     managedSelector,
-			Transform: stripCacheMetadata,
-		},
-		&networkingv1.NetworkPolicy{}: {
 			Label:     managedSelector,
 			Transform: stripCacheMetadata,
 		},
@@ -135,9 +128,6 @@ func stripCacheMetadata(obj any) (any, error) {
 	return obj, nil
 }
 
-// transformCachedPod discards heavy PodSpec fields (containers, env, volumes) and
-// retains only NodeName, Phase, Conditions (for DisruptionTarget/PodScheduled), and
-// non-running ContainerStatuses needed for failure diagnosis and hardware fault healing.
 func transformCachedPod(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -154,9 +144,6 @@ func transformCachedPod(obj any) (any, error) {
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.PodReady {
 			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status})
-		}
-		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
-			keptConds = append(keptConds, corev1.PodCondition{Type: c.Type, Status: c.Status, Reason: c.Reason})
 		}
 		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
 			keptConds = append(keptConds, corev1.PodCondition{
@@ -192,10 +179,6 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 	return out
 }
 
-// transformCachedDeployment discards heavy PodTemplateSpec fields from cached Deployments
-// while preserving metadata (including AnnotationSpecHash), Replicas, Status, and only the
-// compact primary container Resources + NodeSelector needed to read back effective GPU/CPU/Memory
-// mutated by external Mutating Webhooks in O(1) without extra APIServer GETs.
 func transformCachedDeployment(obj any) (any, error) {
 	dep, ok := obj.(*appsv1.Deployment)
 	if !ok {
@@ -232,10 +215,6 @@ func transformCachedDeployment(obj any) (any, error) {
 	return dep, nil
 }
 
-// transformCachedNode strips heavy Node fields (Images, Capacity, Allocatable,
-// Addresses, ManagedFields, Labels, Annotations) leaving < 500 bytes per Node
-// directly inside the controller-runtime informer cache (eliminating any duplicate
-// in-memory Node copy).
 func transformCachedNode(obj any) (any, error) {
 	node, ok := obj.(*corev1.Node)
 	if !ok {
@@ -274,9 +253,6 @@ func compactNode(node *corev1.Node) *corev1.Node {
 	return out
 }
 
-// nodeHealthPredicate wakes InferenceDeployment reconciles only when a Node's
-// hardware-fault or preemption state changes (using order-independent condition
-// comparison and configured custom unhealthyNodeTaints on startup Create events).
 func nodeHealthPredicate(unhealthyTaints []string) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -284,8 +260,7 @@ func nodeHealthPredicate(unhealthyTaints []string) predicate.Predicate {
 			if !ok {
 				return false
 			}
-			fault, preempt := inspectNodeHealthWithTaints(node, nil, unhealthyTaints)
-			return fault != "" || preempt
+			return inspectNodeHealthWithTaints(node, nil, unhealthyTaints) != ""
 		},
 		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -301,22 +276,15 @@ func nodeHealthPredicate(unhealthyTaints []string) predicate.Predicate {
 }
 
 func nodeHealthStateChanged(oldNode, newNode *corev1.Node) bool {
-	if oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable {
-		return true
-	}
 	if !equality.Semantic.DeepEqual(oldNode.Spec.Taints, newNode.Spec.Taints) {
 		return true
 	}
 	return !nodeConditionsEqual(oldNode.Status.Conditions, newNode.Status.Conditions)
 }
 
-// nodeConditionsEqual compares NodeConditions independent of slice ordering.
 func nodeConditionsEqual(a, b []corev1.NodeCondition) bool {
 	if len(a) != len(b) {
 		return false
-	}
-	if len(a) == 0 {
-		return true
 	}
 	for i := range a {
 		matched := false
@@ -367,7 +335,6 @@ func indexPodNode(obj client.Object) []string {
 	return []string{pod.Spec.NodeName}
 }
 
-// workloadPodPredicate filters reconcile wakeups to meaningful managed Pod health transitions.
 func workloadPodPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -409,21 +376,9 @@ func podHealthChanged(oldObject, newObject client.Object) bool {
 		!equality.Semantic.DeepEqual(oldPod.Status.InitContainerStatuses, newPod.Status.InitContainerStatuses) {
 		return true
 	}
-	if podDisruptionTarget(oldPod) != podDisruptionTarget(newPod) {
-		return true
-	}
 	oldUnsched, oldMsg := podUnschedulable(oldPod)
 	newUnsched, newMsg := podUnschedulable(newPod)
 	return oldUnsched != newUnsched || oldMsg != newMsg
-}
-
-func podDisruptionTarget(pod *corev1.Pod) bool {
-	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	return false
 }
 
 func podUnschedulable(pod *corev1.Pod) (bool, string) {
@@ -438,8 +393,6 @@ func podUnschedulable(pod *corev1.Pod) (bool, string) {
 	return false, ""
 }
 
-// servicesForPod maps a Pod back to the InferenceDeployment in its namespace that
-// carries its name in LabelDeployment.
 func (r *InferenceDeploymentReconciler) servicesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	name := obj.GetLabels()[v1.LabelDeployment]
 	if name == "" {
@@ -449,6 +402,9 @@ func (r *InferenceDeploymentReconciler) servicesForPod(ctx context.Context, obj 
 	log.V(1).Info("Queued InferenceDeployment for workload Pod event",
 		"namespace", obj.GetNamespace(), "pod", obj.GetName(), "inferencedeployment", name)
 	return []reconcile.Request{{
-		NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name},
+		NamespacedName: types.NamespacedName{
+			Namespace: obj.GetNamespace(),
+			Name:      name,
+		},
 	}}
 }

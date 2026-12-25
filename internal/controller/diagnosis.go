@@ -32,18 +32,17 @@ const (
 	DiagnosisCategoryOOMKilled = v1.ReasonOOMKilled
 	// DiagnosisCategoryImagePullFailure indicates container image pull or registry auth failure.
 	DiagnosisCategoryImagePullFailure = v1.ReasonImagePullFailure
-	// DiagnosisCategoryInitContainerFailed indicates model-fetcher or another init container failed.
+	// DiagnosisCategoryInitContainerFailed indicates an init or native sidecar container failed.
 	DiagnosisCategoryInitContainerFailed = v1.ReasonInitContainerFailed
-	// DiagnosisCategoryEngineCrash indicates engine CrashLoopBackOff or non-zero termination (e.g. CUDA OOM / NCCL error).
+	// DiagnosisCategoryEngineCrash indicates workload container CrashLoopBackOff or non-zero termination.
 	DiagnosisCategoryEngineCrash = v1.ReasonEngineCrash
 )
 
-// PodHealthSummary aggregates structured root-cause diagnosis, preemption signals,
-// unschedulable queue signals, worker counts, cold-start step, and isolated pod counts.
+// PodHealthSummary aggregates structured root-cause diagnosis, unschedulable queue signals,
+// worker counts, cold-start step, and isolated pod counts.
 type PodHealthSummary struct {
 	FailureCategory      string
 	FailureMessage       string
-	Preempting           bool
 	Unschedulable        bool
 	UnschedulableMessage string
 	IsolatedPods         int32
@@ -52,8 +51,7 @@ type PodHealthSummary struct {
 }
 
 // DiagnoseServicePods inspects workload Pods for container failure root causes,
-// Kubernetes DisruptionTarget preemption signals, worker counts, starting step,
-// and hardware fault isolation labels.
+// worker counts, starting step, and hardware fault isolation labels.
 func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 	var summary PodHealthSummary
 	var ws v1.WorkerSummary
@@ -64,11 +62,6 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 		}
 		if pod.Labels[v1.LabelIsolate] == labelTrue {
 			summary.IsolatedPods++
-		}
-		for _, cond := range pod.Status.Conditions {
-			if cond.Type == corev1.DisruptionTarget && cond.Status == corev1.ConditionTrue {
-				summary.Preempting = true
-			}
 		}
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
@@ -178,7 +171,6 @@ func mergeStartingStep(cur, next string) string {
 	if next == "" {
 		return cur
 	}
-	// Report the earliest blocking step across pods (e.g. AllocatingResources < PullingImage < StartingContainers).
 	if startingStepRank(next) < startingStepRank(cur) {
 		return next
 	}

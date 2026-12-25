@@ -62,19 +62,15 @@ func PodGroupName(svcName string) string {
 
 // IsGangSchedulingEnabled reports whether svc requests gang co-scheduling while running.
 func IsGangSchedulingEnabled(svc *v1.InferenceDeployment) bool {
-	return !svc.Spec.Suspend &&
-		svc.Spec.Scheduling.GangScheduling != nil &&
-		svc.Spec.Scheduling.GangScheduling.Enabled
+	return svc != nil && !svc.Spec.Suspend && svc.Spec.GangScheduling != nil
 }
 
-// EffectiveGangProvider resolves the provider requested by spec.scheduling.gangScheduling.
-// When spec specifies "auto" or empty, detectedProvider (discovered from cluster RESTMapper)
-// is used, falling back to Volcano.
+// EffectiveGangProvider resolves the provider requested by spec.gangScheduling.
 func EffectiveGangProvider(svc *v1.InferenceDeployment, detectedProvider string) string {
-	if svc.Spec.Scheduling.GangScheduling == nil {
+	if svc == nil || svc.Spec.GangScheduling == nil {
 		return ""
 	}
-	p := strings.ToLower(strings.TrimSpace(svc.Spec.Scheduling.GangScheduling.Provider))
+	p := strings.ToLower(strings.TrimSpace(svc.Spec.GangScheduling.Provider))
 	if p == GangProviderVolcano || p == GangProviderSchedulerPlugins {
 		return p
 	}
@@ -85,24 +81,21 @@ func EffectiveGangProvider(svc *v1.InferenceDeployment, detectedProvider string)
 }
 
 // EffectiveGangMinMemberFromPlans calculates the minimum co-scheduled Pod count
-// directly from normalized RolePlans so multi-replica LWS and heterogeneous P/D
-// pools never deadlock on partial groups.
+// across all roles using minReplicas (when autoscaled) or static replicas.
 func EffectiveGangMinMemberFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) int32 {
-	if gs := svc.Spec.Scheduling.GangScheduling; gs != nil && gs.MinMember > 0 {
+	if gs := svc.Spec.GangScheduling; gs != nil && gs.MinMember > 0 {
 		return gs.MinMember
 	}
 	var total int32
 	for _, rp := range plans {
-		if !rp.IsEngineWorker {
-			continue
-		}
-		total += max(rp.DesiredReplicas, 1) * max(rp.PodsPerReplica, 1)
+		baseRep := max(rp.MinReplicas, 1)
+		total += baseRep * max(rp.PodsPerReplica, 1)
 	}
 	return max(total, 1)
 }
 
 func effectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) corev1.ResourceList {
-	if gs := svc.Spec.Scheduling.GangScheduling; gs != nil && len(gs.MinResources) > 0 {
+	if gs := svc.Spec.GangScheduling; gs != nil && len(gs.MinResources) > 0 {
 		out := make(corev1.ResourceList, len(gs.MinResources))
 		for k, q := range gs.MinResources {
 			out[k] = q.DeepCopy()
@@ -110,30 +103,21 @@ func effectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []Rol
 		return out
 	}
 	out := corev1.ResourceList{}
+	if len(plans) == 0 {
+		return out
+	}
 	var totalMilliCPU int64
 	var totalMemBytes int64
 	explicitMin := int32(0)
-	if gs := svc.Spec.Scheduling.GangScheduling; gs != nil && gs.MinMember > 0 {
+	if gs := svc.Spec.GangScheduling; gs != nil && gs.MinMember > 0 {
 		explicitMin = gs.MinMember
 	}
 
-	var enginePlans []RolePlan
-	for _, rp := range plans {
-		if rp.IsEngineWorker {
-			enginePlans = append(enginePlans, rp)
-		}
-	}
-	if len(enginePlans) == 0 {
-		return out
-	}
-
-	if explicitMin > 0 && len(enginePlans) == 1 {
-		rp := enginePlans[0]
-		members := int64(explicitMin)
-		accumulateRoleResources(svc, out, rp, members, &totalMilliCPU, &totalMemBytes)
+	if explicitMin > 0 && len(plans) == 1 {
+		accumulateRoleResources(svc, out, plans[0], int64(explicitMin), &totalMilliCPU, &totalMemBytes)
 	} else {
-		for _, rp := range enginePlans {
-			members := int64(max(rp.DesiredReplicas, 1)) * int64(max(rp.PodsPerReplica, 1))
+		for _, rp := range plans {
+			members := int64(max(rp.MinReplicas, 1)) * int64(max(rp.PodsPerReplica, 1))
 			accumulateRoleResources(svc, out, rp, members, &totalMilliCPU, &totalMemBytes)
 		}
 	}
@@ -164,22 +148,30 @@ func accumulateRoleResources(
 	}
 }
 
-func validateGangScheduling(gs *v1.InferGangSchedulingSpec) error {
+func validateGangScheduling(svc *v1.InferenceDeployment) error {
+	gs := svc.Spec.GangScheduling
 	if gs == nil {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(gs.Provider)) {
 	case "", GangProviderAuto, GangProviderVolcano, GangProviderSchedulerPlugins:
 	default:
-		return fmt.Errorf(
-			"spec.scheduling.gangScheduling.provider %q must be auto, volcano, or scheduler-plugins", gs.Provider,
-		)
+		return fmt.Errorf("spec.gangScheduling.provider %q must be auto, volcano, or scheduler-plugins", gs.Provider)
 	}
 	if gs.MinMember < 0 {
-		return fmt.Errorf("spec.scheduling.gangScheduling.minMember must be non-negative")
+		return fmt.Errorf("spec.gangScheduling.minMember must be non-negative")
 	}
 	if strings.ContainsAny(gs.SchedulerName, "\x00\r\n \t") {
-		return fmt.Errorf("spec.scheduling.gangScheduling.schedulerName %q is invalid", gs.SchedulerName)
+		return fmt.Errorf("spec.gangScheduling.schedulerName %q is invalid", gs.SchedulerName)
+	}
+	if err := validateResourceList("spec.gangScheduling.minResources", gs.MinResources, false); err != nil {
+		return err
+	}
+	for i := range svc.Spec.Roles {
+		as := svc.Spec.Roles[i].Autoscaling
+		if as != nil && as.MinReplicas != nil && *as.MinReplicas == 0 {
+			return fmt.Errorf("spec.gangScheduling cannot be combined with spec.roles[%d].autoscaling.minReplicas=0", i)
+		}
 	}
 	return nil
 }
@@ -196,6 +188,7 @@ func renderPodGroupFromPlans(
 	provider := EffectiveGangProvider(svc, detectedProvider)
 	minMember := int64(EffectiveGangMinMemberFromPlans(svc, plans))
 	minRes := resourceListToMap(effectiveGangMinResourcesFromPlans(svc, plans))
+	primaryRole := primaryRoleLabel(svc)
 
 	switch provider {
 	case GangProviderSchedulerPlugins:
@@ -208,11 +201,11 @@ func renderPodGroupFromPlans(
 			SchedulerPluginsPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			workloadLabels(svc, roleServing),
+			workloadLabels(svc, primaryRole),
 			specMap,
 		)
 	default:
-		queue := strings.TrimSpace(svc.Spec.Scheduling.GangScheduling.Queue)
+		queue := strings.TrimSpace(svc.Spec.GangScheduling.Queue)
 		if queue == "" {
 			queue = effectiveQueueName(svc)
 		}
@@ -224,22 +217,20 @@ func renderPodGroupFromPlans(
 			"queue":        queue,
 			"minResources": minRes,
 		}
-		if svc.Spec.Scheduling.PriorityClassName != "" {
-			specMap["priorityClassName"] = svc.Spec.Scheduling.PriorityClassName
+		if svc.Spec.PriorityClassName != "" {
+			specMap["priorityClassName"] = svc.Spec.PriorityClassName
 		}
 		return newNamespacedUnstructured(
 			VolcanoPodGroupGVK.GroupVersion().String(),
 			VolcanoPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			workloadLabels(svc, roleServing),
+			workloadLabels(svc, primaryRole),
 			specMap,
 		)
 	}
 }
 
-// applyGangSchedulingToPodTemplate attaches schedulerName and group annotations/labels
-// required by Volcano or scheduler-plugins PodGroups when detectedProvider is non-empty.
 func applyGangSchedulingToPodTemplate(
 	svc *v1.InferenceDeployment,
 	detectedProvider string,
@@ -250,7 +241,7 @@ func applyGangSchedulingToPodTemplate(
 	}
 	provider := EffectiveGangProvider(svc, detectedProvider)
 	pgName := PodGroupName(svc.Name)
-	explicitSched := strings.TrimSpace(svc.Spec.Scheduling.GangScheduling.SchedulerName)
+	explicitSched := strings.TrimSpace(svc.Spec.GangScheduling.SchedulerName)
 	switch provider {
 	case GangProviderSchedulerPlugins:
 		if explicitSched != "" && tmpl.Spec.SchedulerName == "" {

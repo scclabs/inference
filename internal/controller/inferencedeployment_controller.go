@@ -25,7 +25,6 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -45,11 +44,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
-	"github.com/scclabs/inference/internal/adapters/activity"
-	"github.com/scclabs/inference/internal/adapters/builtin"
 	"github.com/scclabs/inference/internal/metrics"
 	"github.com/scclabs/inference/pkg/compiler"
-	"github.com/scclabs/inference/pkg/spi"
 )
 
 const (
@@ -59,10 +55,8 @@ const (
 	condAutoscalingReady         = "AutoscalingReady"
 	condWorkloadDiagnosis        = "WorkloadDiagnosis"
 	condHardwareHealth           = "HardwareHealth"
-	condPDRouterReady            = "PDRouterReady"
 	condExposeReady              = "ExposeReady"
 	condReasonGatewayRefRequired = "GatewayRefRequired"
-	warmingCacheRequeue          = 15 * time.Second
 	secretValidationTTL          = 30 * time.Second
 	secretValidationMaxEntries   = 10_000
 )
@@ -72,55 +66,47 @@ type secretValidationEntry struct {
 	expiresAt  time.Time
 }
 
-// InferenceDeploymentReconciler compiles InferenceDeployment objects into workloads,
-// gang PodGroups, llm-d objects, KEDA autoscalers, and runtime fault/diagnosis status.
-// It depends strictly on pkg/spi and zero-dependency built-in resolvers.
+// InferenceDeploymentReconciler compiles InferenceDeployment objects into Deployments,
+// LeaderWorkerSets, gang PodGroups, GAIE InferencePools/EPP, HTTPRoutes, KEDA ScaledObjects,
+// and runtime hardware-fault / diagnosis status.
 type InferenceDeploymentReconciler struct {
 	client.Client
-	APIReader                      client.Reader
-	Scheme                         *runtime.Scheme
-	Recorder                       events.EventRecorder
-	RESTMapper                     meta.RESTMapper
-	Now                            func() time.Time
-	MaxConcurrentReconciles        int
-	DefaultPrometheusAddress       string
-	DefaultEPPMode                 v1.EPPMode
-	DefaultGatewayName             string
-	DefaultGatewayNamespace        string
-	DefaultGatewaySectionName      string
-	DefaultModelHeader             string
-	Fingerprints                   *FingerprintCache
-	DisableGangIntegration         bool
-	DisableLWSIntegration          bool
-	DisableGatewayIntegration      bool
-	DisableKEDAIntegration         bool
-	DisableHardwareFaultHealing    bool
-	ModelResolver                  spi.ModelSourceResolver
-	FlavorResolver                 spi.FlavorResolver
-	ActivityProbe                  spi.ActivityProbe
-	EngineProfiles                 *compiler.EngineProfileRegistry
-	SecurityPolicy                 compiler.SecurityPolicy
-	PropagateLabelPrefixes         []string
-	PropagateAnnotationPrefixes    []string
-	TenantLabelKey                 string
-	SpotTolerationKey              string
-	DefaultRDMAMode                string
-	DefaultStorageInitializerImage string
-	UseExecPreStop                 bool
-	OmitDefaultResources           bool
-	DefaultWorkerCPU               string
-	DefaultWorkerMemory            string
-	DefaultShmSize                 string
-	UnhealthyNodeTaints            []string
-	DetectedGangProvider           string
+	APIReader                   client.Reader
+	Scheme                      *runtime.Scheme
+	Recorder                    events.EventRecorder
+	RESTMapper                  meta.RESTMapper
+	Now                         func() time.Time
+	MaxConcurrentReconciles     int
+	DefaultPrometheusAddress    string
+	DefaultEPPEnabled           bool
+	DefaultGatewayName          string
+	DefaultGatewayNamespace     string
+	DefaultGatewaySectionName   string
+	DefaultModelHeader          string
+	Fingerprints                *FingerprintCache
+	DisableGangIntegration      bool
+	DisableLWSIntegration       bool
+	DisableGatewayIntegration   bool
+	DisableKEDAIntegration      bool
+	DisableHardwareFaultHealing bool
+	SecurityPolicy              compiler.SecurityPolicy
+	PropagateLabelPrefixes      []string
+	PropagateAnnotationPrefixes []string
+	UseExecPreStop              bool
+	OmitDefaultResources        bool
+	DefaultWorkerCPU            string
+	DefaultWorkerMemory         string
+	DefaultShmSize              string
+	UnhealthyNodeTaints         []string
+	DetectedGangProvider        string
 
 	gangMu          sync.RWMutex
 	secretMu        sync.Mutex
-	secretValidated map[types.UID]secretValidationEntry // bounded short-TTL cache for steady-state secret label checks
+	secretValidated map[types.UID]secretValidationEntry
 }
 
-// +kubebuilder:rbac:groups=inference.scclabs.dev,resources=inferencedeployments;inferenceroutes;clusterinferenceflavors,verbs=get;list;watch
-// +kubebuilder:rbac:groups=inference.scclabs.dev,resources=inferencedeployments/status;inferenceroutes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=inference.scclabs.dev,resources=inferencedeployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=inference.scclabs.dev,resources=inferencedeployments/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
@@ -128,7 +114,6 @@ type InferenceDeploymentReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferenceobjectives,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inference.networking.x-k8s.io,resources=inferencemodelrewrites,verbs=get;list;watch;create;update;patch;delete
@@ -139,9 +124,11 @@ type InferenceDeploymentReconciler struct {
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=inference.networking.k8s.io,resources=inferencepools,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=http.keda.sh,resources=httpscaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;referencegrants,verbs=get;list;watch
+
+func (r *InferenceDeploymentReconciler) reader() client.Reader {
+	return directReader(r.APIReader, r.Client)
+}
 
 func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -164,8 +151,6 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	origStatus := &origObj.Status
 	now := r.now()
 
-	// SEC-01: Always validate raw tenant spec BEFORE expanding any cluster-scoped flavor,
-	// so attaching a flavorRef can never bypass DenyTenantHostNetwork or other policies.
 	if err := r.validateServicePolicy(ctx, &svc, now); err != nil {
 		if isTransientAPIError(err) {
 			return ctrl.Result{}, err
@@ -174,54 +159,18 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, patchDeploymentStatus(ctx, r.Client, origObj, &svc)
 	}
 
-	flavorRes, err := r.resolveFlavors(ctx, &svc)
-	if err != nil {
-		if isTransientAPIError(err) {
-			return ctrl.Result{}, err
-		}
-		r.markFlavorFailed(&svc, err)
-		recordEvent(r.Recorder, &svc, corev1.EventTypeWarning, spi.ReasonFlavorUnavailable, "ResolveFlavor", err.Error())
-		metrics.ReconcileErrors.WithLabelValues("inferencedeployment", spi.ReasonFlavorUnavailable).Inc()
-		metrics.ObserveDeploymentStatus(&svc)
-		return ctrl.Result{}, patchDeploymentStatus(ctx, r.Client, origObj, &svc)
-	}
-
-	// Refresh observed activity before evaluating idleStopSeconds (O(1) lock-free lookup).
-	// Skip adopting stale pre-stop activity timestamps while waking from Stopped phase.
-	r.refreshLastActiveTime(ctx, &svc, origStatus.Phase)
-
-	// Evaluate TTL / idle auto-stop without mutating svc.Spec.
 	autoStopped, autoStopReason, autoStopMsg, lifecycleRequeue := r.evaluateAutoStop(&svc, now)
 	effectiveStopped := autoStopped || svc.Spec.Suspend
 
-	resolved, err := r.effectiveModelResolver().ResolveModel(ctx, &svc)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	mount, cacheReady, cacheReason, cacheMsg := resolved.Mount, resolved.Ready, resolved.Reason, resolved.Message
-
-	// Build RolePlans and RevisionHash once and reuse across compilation, status, and readiness.
-	rolePlans := compiler.BuildRolePlansWithFlavors(&svc, flavorRes.flavors, effectiveStopped)
+	rolePlans := compiler.BuildRolePlansWithState(&svc, effectiveStopped)
 	rev := compiler.RevisionHash(&svc)
-	eppMode := compiler.EffectiveEPPMode(&svc, r.DefaultEPPMode)
-	if r.DisableGatewayIntegration {
-		eppMode = v1.EPPModeDisabled
-	}
-	topo := compiler.EffectiveTopologyFromPlans(&svc, rolePlans)
+	eppEnabled := !r.DisableGatewayIntegration && compiler.EffectiveEPPEnabled(&svc, r.DefaultEPPEnabled)
 	desiredPods := compiler.ComputeDesiredPodsFromPlans(rolePlans)
 
-	if handled, res, earlyErr := r.reconcilePendingModelSource(
-		ctx, origObj, &svc, rolePlans, rev, topo, mount, desiredPods,
-		cacheReady, cacheReason, cacheMsg,
-		autoStopped, autoStopReason, autoStopMsg, now, lifecycleRequeue,
-	); handled || earlyErr != nil {
-		return res, earlyErr
-	}
-
-	r.populateBaseStatus(&svc, mount, rev, eppMode, desiredPods)
+	r.populateBaseStatus(&svc, rev, eppEnabled, desiredPods)
 
 	applyRes, fingerprintHit, err := r.syncCompiledPlan(
-		ctx, &svc, rolePlans, rev, flavorRes, mount, cacheReady, autoStopped, effectiveStopped, eppMode,
+		ctx, &svc, rolePlans, rev, autoStopped, effectiveStopped, eppEnabled,
 	)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -249,14 +198,17 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	r.recordRuntimeConditions(&svc, podHealth, hwFaultSummary, origStatus)
 
 	r.updateServiceStatus(
-		&svc, origStatus.Phase, eppMode, !fingerprintHit, applyRes.poolApplied, applyRes.poolErr,
-		cacheReady, cacheReason, cacheMsg,
+		&svc, eppEnabled, !fingerprintHit, applyRes.poolApplied, applyRes.poolErr,
 		readiness, desiredPods, podHealth, autoStopped, autoStopReason, autoStopMsg, now,
 	)
 
-	lifecycleRequeue = r.computeLifecycleRequeue(&svc, effectiveStopped, lifecycleRequeue, now)
+	if !effectiveStopped {
+		if evalAfter := compiler.EvaluateLifecycle(&svc, now); evalAfter.RequeueAfter > 0 {
+			lifecycleRequeue = evalAfter.RequeueAfter
+		}
+	}
 
-	r.emitPhaseChangeObservability(&svc, origStatus, topo, now)
+	r.emitPhaseChangeObservability(&svc, origStatus, now)
 
 	if err := patchDeploymentStatus(ctx, r.Client, origObj, &svc); err != nil {
 		return ctrl.Result{}, err
@@ -268,7 +220,10 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "InferencePoolApplyFailed").Inc()
 		return ctrl.Result{}, fmt.Errorf("apply InferencePool %s: %w", compiler.InferencePoolName(svc.Name), applyRes.poolErr)
 	}
-	return r.nextRequeueResult(&svc, lifecycleRequeue), nil
+	if lifecycleRequeue > 0 {
+		return ctrl.Result{RequeueAfter: lifecycleRequeue}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *InferenceDeploymentReconciler) syncCompiledPlan(
@@ -276,13 +231,10 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	svc *v1.InferenceDeployment,
 	rolePlans []compiler.RolePlan,
 	rev string,
-	flavorRes resolvedFlavorsResult,
-	mount compiler.ModelMountSpec,
-	cacheReady, autoStopped, effectiveStopped bool,
-	eppMode v1.EPPMode,
+	autoStopped, effectiveStopped, eppEnabled bool,
 ) (applyPlanResult, bool, error) {
 	gangProvider := r.detectGangProvider()
-	fp := r.buildDeploymentFingerprint(svc, flavorRes, mount, cacheReady, autoStopped, eppMode, gangProvider)
+	fp := r.buildDeploymentFingerprint(svc, autoStopped, eppEnabled, gangProvider)
 	drifted := r.Fingerprints.ConsumeDrift(svc.UID)
 	fingerprintHit := !drifted && r.Fingerprints != nil && r.Fingerprints.Matches(svc.UID, fp)
 
@@ -292,8 +244,7 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	}
 
 	applyRes, err := r.compileAndApplyPlan(
-		ctx, svc, rolePlans, rev, fp.Hex(), flavorRes, mount, gangProvider,
-		cacheReady, effectiveStopped, drifted,
+		ctx, svc, rolePlans, rev, fp.Hex(), gangProvider, effectiveStopped, drifted,
 	)
 	if err != nil {
 		if drifted {
@@ -314,97 +265,14 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	return applyRes, false, nil
 }
 
-func (r *InferenceDeploymentReconciler) computeLifecycleRequeue(
-	svc *v1.InferenceDeployment,
-	effectiveStopped bool,
-	current time.Duration,
-	now time.Time,
-) time.Duration {
-	if effectiveStopped {
-		return current
-	}
-	if evalAfter := compiler.EvaluateLifecycle(svc, now); evalAfter.RequeueAfter > 0 {
-		current = evalAfter.RequeueAfter
-	}
-	// Cap periodic requeue when an external ActivityProbe is configured alongside
-	// idleStopSeconds so status.lastActiveTime is refreshed before snapshot retention expires.
-	if r.ActivityProbe != nil && svc.Spec.Lifecycle != nil &&
-		svc.Spec.Lifecycle.IdleStopSeconds != nil && *svc.Spec.Lifecycle.IdleStopSeconds > 0 {
-		const maxProbeRefresh = 30 * time.Minute
-		if current == 0 || current > maxProbeRefresh {
-			current = maxProbeRefresh
-		}
-	}
-	return current
-}
-
-func (r *InferenceDeploymentReconciler) reconcilePendingModelSource(
-	ctx context.Context,
-	origObj, svc *v1.InferenceDeployment,
-	rolePlans []compiler.RolePlan,
-	rev string,
-	topo v1.TopologyMode,
-	mount compiler.ModelMountSpec,
-	desiredPods int32,
-	cacheReady bool,
-	cacheReason, cacheMsg string,
-	autoStopped bool,
-	autoStopReason, autoStopMsg string,
-	now time.Time,
-	lifecycleRequeue time.Duration,
-) (bool, ctrl.Result, error) {
-	if cacheReady || autoStopped || svc.Spec.Suspend {
-		return false, ctrl.Result{}, nil
-	}
-	hasExisting, err := r.hasServingWorkloads(ctx, svc, rolePlans)
-	if err != nil {
-		return false, ctrl.Result{}, err
-	}
-	if hasExisting {
-		return false, ctrl.Result{}, nil
-	}
-	if r.Fingerprints != nil {
-		r.Fingerprints.Invalidate(svc.UID)
-	}
-	r.populateBaseStatus(svc, mount, rev, v1.EPPModeDisabled, desiredPods)
-	svc.Status.ReadyReplicas = 0
-	svc.Status.Roles = nil
-	r.updateServiceStatus(
-		svc, origObj.Status.Phase, v1.EPPModeDisabled, false, false, nil,
-		cacheReady, cacheReason, cacheMsg,
-		workloadReadiness{}, desiredPods, PodHealthSummary{},
-		autoStopped, autoStopReason, autoStopMsg, now,
-	)
-	r.emitPhaseChangeObservability(svc, &origObj.Status, topo, now)
-	if err := patchDeploymentStatus(ctx, r.Client, origObj, svc); err != nil {
-		return true, ctrl.Result{}, err
-	}
-	return true, r.nextRequeueResult(svc, lifecycleRequeue), nil
-}
-
 func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	rolePlans []compiler.RolePlan,
-	rev, planFP string,
-	flavorRes resolvedFlavorsResult,
-	mount compiler.ModelMountSpec,
-	gangProvider string,
-	cacheReady, effectiveStopped, forceReapply bool,
+	rev, planFP, gangProvider string,
+	effectiveStopped, forceReapply bool,
 ) (applyPlanResult, error) {
-	includeWorkloads := cacheReady
-	if !includeWorkloads {
-		var err error
-		includeWorkloads, err = r.hasServingWorkloads(ctx, svc, rolePlans)
-		if err != nil {
-			return applyPlanResult{}, err
-		}
-	}
-
-	// RACE-03: When KEDA CRD is active, omit spec.replicas from the main SSA field manager
-	// on autoscaled workloads so "inference" never takes SSA ownership of spec.replicas
-	// and never resets KEDA-scaled replica counts or drops spec.replicas back to 1.
-	autoscaledWorkloads := r.detectAutoscaledWorkloads(svc, rolePlans)
+	autoscaledWorkloads := r.detectAutoscaledWorkloads(rolePlans)
 
 	effectiveGangProvider := ""
 	if !r.DisableGangIntegration && !effectiveStopped && compiler.IsGangSchedulingEnabled(svc) {
@@ -412,27 +280,19 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 	}
 
 	renderOpts := compiler.RenderOptions{
-		GangProvider:                   effectiveGangProvider,
-		PropagateLabelPrefixes:         r.PropagateLabelPrefixes,
-		PropagateAnnotationPrefixes:    r.PropagateAnnotationPrefixes,
-		TenantLabelKey:                 r.TenantLabelKey,
-		SpotTolerationKey:              r.SpotTolerationKey,
-		DefaultRDMAMode:                r.DefaultRDMAMode,
-		DefaultStorageInitializerImage: r.DefaultStorageInitializerImage,
-		ExtraFlavorLabelKey:            flavorRes.extraFlavorLabelKey,
-		EngineProfiles:                 r.EngineProfiles,
-		UseExecPreStop:                 r.UseExecPreStop,
-		OmitDefaultResources:           r.OmitDefaultResources,
-		DefaultWorkerCPU:               r.DefaultWorkerCPU,
-		DefaultWorkerMemory:            r.DefaultWorkerMemory,
-		DefaultShmSize:                 r.DefaultShmSize,
+		GangProvider:                effectiveGangProvider,
+		PropagateLabelPrefixes:      r.PropagateLabelPrefixes,
+		PropagateAnnotationPrefixes: r.PropagateAnnotationPrefixes,
+		UseExecPreStop:              r.UseExecPreStop,
+		OmitDefaultResources:        r.OmitDefaultResources,
+		DefaultWorkerCPU:            r.DefaultWorkerCPU,
+		DefaultWorkerMemory:         r.DefaultWorkerMemory,
+		DefaultShmSize:              r.DefaultShmSize,
 	}
 
 	plan, err := compiler.Compile(svc, compiler.CompileInput{
-		Flavors:                     flavorRes.flavors,
-		ModelMount:                  mount,
 		RenderOptions:               renderOpts,
-		DefaultEPPMode:              r.DefaultEPPMode,
+		DefaultEPPEnabled:           r.DefaultEPPEnabled,
 		DefaultGatewayName:          r.DefaultGatewayName,
 		DefaultGatewayNamespace:     r.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:   r.DefaultGatewaySectionName,
@@ -440,7 +300,7 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultPrometheusAddress:    r.DefaultPrometheusAddress,
 		PlanFingerprint:             planFP,
 		EffectiveStopped:            effectiveStopped,
-		IncludeWorkloads:            includeWorkloads,
+		IncludeWorkloads:            true,
 		EnableGang:                  !r.DisableGangIntegration,
 		EnableLWS:                   !r.DisableLWSIntegration,
 		EnableGateway:               !r.DisableGatewayIntegration,
@@ -470,30 +330,13 @@ func (r *InferenceDeploymentReconciler) hasKEDAGVKInstalled(gvk schema.GroupVers
 	return false
 }
 
-func (r *InferenceDeploymentReconciler) detectAutoscaledWorkloads(
-	svc *v1.InferenceDeployment,
-	plans []compiler.RolePlan,
-) map[string]bool {
-	if r.DisableKEDAIntegration {
-		return nil
-	}
-	scaledInstalled := r.hasKEDAGVKInstalled(compiler.ScaledObjectGVK)
-	httpScaledInstalled := r.hasKEDAGVKInstalled(compiler.HTTPScaledObjectGVK)
-	if !scaledInstalled && !httpScaledInstalled {
+func (r *InferenceDeploymentReconciler) detectAutoscaledWorkloads(plans []compiler.RolePlan) map[string]bool {
+	if r.DisableKEDAIntegration || !r.hasKEDAGVKInstalled(compiler.ScaledObjectGVK) {
 		return nil
 	}
 	var out map[string]bool
 	for _, rp := range plans {
-		if !rp.IsEngineWorker || rp.Autoscaling == nil {
-			continue
-		}
-		as := rp.Autoscaling
-		managedByHTTP := rp.IsPrimarySingle && compiler.IsScaleToZeroEnabled(svc) && httpScaledInstalled
-		hasKEDATriggers := as.ScaleUpQueueDepthThreshold > 0 ||
-			as.ScaleUpKVCacheThresholdPercent > 0 ||
-			len(as.CronSchedules) > 0
-		managedByScaled := hasKEDATriggers && scaledInstalled
-		if !managedByHTTP && !managedByScaled {
+		if rp.Autoscaling == nil || len(rp.Autoscaling.Triggers) == 0 {
 			continue
 		}
 		if out == nil {
@@ -511,8 +354,6 @@ func (r *InferenceDeploymentReconciler) detectGangProvider() string {
 	if p != "" || r.RESTMapper == nil || r.DisableGangIntegration {
 		return p
 	}
-	// Dynamic CRD discovery: if Volcano or scheduler-plugins CRD was installed after startup,
-	// detect it lazily without requiring a manager restart.
 	detected := ""
 	if _, err := r.RESTMapper.RESTMapping(compiler.VolcanoPodGroupGVK.GroupKind(), compiler.VolcanoPodGroupGVK.Version); err == nil {
 		detected = compiler.GangProviderVolcano
@@ -532,7 +373,6 @@ func (r *InferenceDeploymentReconciler) detectGangProvider() string {
 func (r *InferenceDeploymentReconciler) resolveActiveGangProvider(svc *v1.InferenceDeployment, detected string) string {
 	provider := compiler.EffectiveGangProvider(svc, detected)
 	if r.RESTMapper == nil {
-		// Unit tests using fake client without RESTMapper rely on apply-time probing.
 		return provider
 	}
 	gvk := compiler.VolcanoPodGroupGVK
@@ -543,50 +383,6 @@ func (r *InferenceDeploymentReconciler) resolveActiveGangProvider(svc *v1.Infere
 		return ""
 	}
 	return provider
-}
-
-func (r *InferenceDeploymentReconciler) effectiveActivityProbe() spi.ActivityProbe {
-	if r.ActivityProbe != nil {
-		return r.ActivityProbe
-	}
-	return activity.AnnotationHeartbeatProbe{}
-}
-
-func (r *InferenceDeploymentReconciler) refreshLastActiveTime(
-	ctx context.Context,
-	svc *v1.InferenceDeployment,
-	origPhase v1.DeploymentPhase,
-) {
-	if svc.Spec.Suspend ||
-		origPhase == v1.DeploymentPhaseStopped ||
-		svc.Spec.Lifecycle == nil ||
-		svc.Spec.Lifecycle.IdleStopSeconds == nil ||
-		*svc.Spec.Lifecycle.IdleStopSeconds <= 0 {
-		return
-	}
-	ts, err := r.effectiveActivityProbe().LastActiveTime(ctx, svc)
-	if err != nil {
-		logf.FromContext(ctx).V(1).Info("InferenceDeployment activity probe lookup failed; keeping previous lastActiveTime",
-			"inferencedeployment", svc.Name, "error", err.Error())
-		return
-	}
-	if ts == nil || ts.IsZero() {
-		return
-	}
-	if svc.Status.ReadySince != nil && ts.Before(svc.Status.ReadySince.Time) {
-		return
-	}
-	if svc.Status.LastActiveTime == nil || ts.After(svc.Status.LastActiveTime.Time) {
-		t := metav1.NewTime(*ts)
-		svc.Status.LastActiveTime = &t
-	}
-}
-
-func (r *InferenceDeploymentReconciler) effectiveModelResolver() spi.ModelSourceResolver {
-	if r.ModelResolver != nil {
-		return r.ModelResolver
-	}
-	return builtin.ModelSourceResolver{}
 }
 
 func (r *InferenceDeploymentReconciler) isSecretValidationFresh(uid types.UID, gen int64, now time.Time) bool {
@@ -645,12 +441,10 @@ func isTransientAPIError(err error) bool {
 }
 
 func (r *InferenceDeploymentReconciler) validateServicePolicy(ctx context.Context, svc *v1.InferenceDeployment, now time.Time) error {
-	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, r.SecurityPolicy, r.EngineProfiles); err != nil {
+	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, r.SecurityPolicy); err != nil {
 		return err
 	}
 	if r.SecurityPolicy.RequireSecretMountLabel {
-		// Memoize Secret label validation with a bounded short TTL so steady-state Pod/status
-		// reconciles avoid hitting APIReader repeatedly while revocations take effect promptly.
 		if r.isSecretValidationFresh(svc.UID, svc.Generation, now) {
 			return nil
 		}
@@ -678,20 +472,17 @@ func (r *InferenceDeploymentReconciler) markValidationFailed(svc *v1.InferenceDe
 
 func (r *InferenceDeploymentReconciler) populateBaseStatus(
 	svc *v1.InferenceDeployment,
-	mount compiler.ModelMountSpec,
 	rev string,
-	eppMode v1.EPPMode,
+	eppEnabled bool,
 	desiredPods int32,
 ) {
 	svc.Status.ObservedGeneration = svc.Generation
-	svc.Status.ActiveModelDigest = mount.ActiveDigest
-	svc.Status.BoundModelCache = mount.BoundCache
-	if eppMode == v1.EPPModeDisabled {
+	if !eppEnabled {
 		svc.Status.InferencePoolName = ""
 		svc.Status.EPPServiceEndpoint = ""
 	} else {
 		svc.Status.InferencePoolName = compiler.InferencePoolName(svc.Name)
-		svc.Status.EPPServiceEndpoint = compiler.EPPServiceEndpoint(svc, r.DefaultEPPMode)
+		svc.Status.EPPServiceEndpoint = compiler.EPPServiceEndpoint(svc, r.DefaultEPPEnabled)
 	}
 	svc.Status.CurrentRevision = rev
 	svc.Status.DesiredReplicas = desiredPods
@@ -699,41 +490,19 @@ func (r *InferenceDeploymentReconciler) populateBaseStatus(
 
 func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 	svc *v1.InferenceDeployment,
-	flavorRes resolvedFlavorsResult,
-	mount compiler.ModelMountSpec,
-	cacheReady, autoStopped bool,
-	eppMode v1.EPPMode,
+	autoStopped, eppEnabled bool,
 	gangProvider string,
 ) Fingerprint {
 	propLabels := filterPrefixedMap(svc.Labels, r.PropagateLabelPrefixes, compiler.DefaultPropagateLabelPrefixes)
-	if r.TenantLabelKey != "" {
-		if v, ok := svc.Labels[r.TenantLabelKey]; ok {
-			if propLabels == nil {
-				propLabels = map[string]string{}
-			}
-			propLabels[r.TenantLabelKey] = v
-		}
-	}
-	// Hash ONLY propagated annotations — strictly excluding inference.scclabs.dev/last-active-at
-	// so external gateway activity heartbeats never invalidate the fingerprint or cause APIServer write storms.
 	propAnnotations := compiler.PropagatedAnnotations(svc, r.PropagateAnnotationPrefixes)
 
 	return computeDeploymentFingerprint(deploymentFingerprintInput{
 		Generation:            svc.Generation,
 		PropagatedLabels:      propLabels,
 		PropagatedAnnotations: propAnnotations,
-		ModelPVC:              mount.PVCName,
-		ModelSubPath:          mount.SubPath,
-		ModelMountPath:        mount.MountPath,
-		ModelOCIImage:         mount.OCIImage,
-		ModelDigest:           mount.ActiveDigest,
-		Flavor:                svc.Status.Flavor,
-		FlavorRV:              flavorRes.compositeRV,
-		ExtraFlavorLabelKey:   flavorRes.extraFlavorLabelKey,
-		EPPMode:               string(eppMode),
+		EPPEnabled:            eppEnabled,
 		GangProvider:          gangProvider,
 		AutoStopped:           autoStopped,
-		CacheReady:            cacheReady,
 		DefaultPromAddr:       r.DefaultPrometheusAddress,
 		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
 		DefaultModelHeader:    r.DefaultModelHeader,
@@ -766,8 +535,7 @@ func (r *InferenceDeploymentReconciler) preserveFingerprintHitStatus(
 	svc *v1.InferenceDeployment,
 	effectiveStopped bool,
 ) {
-	if svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
-		effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
+	if svc.Spec.Expose == nil || effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
 	}
@@ -789,15 +557,12 @@ func (r *InferenceDeploymentReconciler) reconcilePodHealthAndFaults(
 		return PodHealthSummary{}, "", err
 	}
 	podHealth := DiagnoseServicePods(pods)
-	isolatedCount, nodePreempt, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
+	isolatedCount, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
 	if err != nil {
 		return PodHealthSummary{}, "", err
 	}
 	if isolatedCount > podHealth.IsolatedPods {
 		podHealth.IsolatedPods = isolatedCount
-	}
-	if nodePreempt {
-		podHealth.Preempting = true
 	}
 	return podHealth, faultSummary, nil
 }
@@ -822,13 +587,12 @@ func (r *InferenceDeploymentReconciler) listServicePods(ctx context.Context, svc
 func (r *InferenceDeploymentReconciler) emitPhaseChangeObservability(
 	svc *v1.InferenceDeployment,
 	origStatus *v1.InferenceDeploymentStatus,
-	topo v1.TopologyMode,
 	now time.Time,
 ) {
 	prevPhase := origStatus.Phase
 	if prevPhase != svc.Status.Phase {
 		eventType := corev1.EventTypeNormal
-		if svc.Status.Phase == v1.DeploymentPhaseDegraded || svc.Status.Phase == v1.DeploymentPhasePreempting {
+		if svc.Status.Phase == v1.DeploymentPhaseDegraded {
 			eventType = corev1.EventTypeWarning
 		}
 		recordEvent(r.Recorder, svc, eventType, "PhaseChanged", "Reconcile",
@@ -840,29 +604,10 @@ func (r *InferenceDeploymentReconciler) emitPhaseChangeObservability(
 			prevPhase != v1.DeploymentPhaseUpdating &&
 			prevPhase != v1.DeploymentPhaseDegraded
 		if initialReady && !svc.CreationTimestamp.IsZero() {
-			metrics.ColdStartDuration.WithLabelValues(
-				svc.Namespace, metrics.NormalizeEngineLabel(svc.Spec.Engine.Type), string(topo),
-			).Observe(now.Sub(svc.CreationTimestamp.Time).Seconds())
+			metrics.ColdStartDuration.WithLabelValues(svc.Namespace).Observe(now.Sub(svc.CreationTimestamp.Time).Seconds())
 		}
 	}
 	metrics.ObserveDeploymentStatus(svc)
-}
-
-func (r *InferenceDeploymentReconciler) nextRequeueResult(
-	svc *v1.InferenceDeployment,
-	lifecycleRequeue time.Duration,
-) ctrl.Result {
-	var requeueAfter time.Duration
-	if svc.Status.Phase == v1.DeploymentPhaseWarmingCache {
-		requeueAfter = warmingCacheRequeue
-	}
-	if lifecycleRequeue > 0 && (requeueAfter == 0 || lifecycleRequeue < requeueAfter) {
-		requeueAfter = lifecycleRequeue
-	}
-	if requeueAfter > 0 {
-		return ctrl.Result{RequeueAfter: requeueAfter}
-	}
-	return ctrl.Result{}
 }
 
 func (r *InferenceDeploymentReconciler) evaluateAutoStop(
@@ -885,39 +630,6 @@ func (r *InferenceDeploymentReconciler) evaluateAutoStop(
 		return true, eval.Reason, eval.Message, 0
 	}
 	return false, "", "", eval.RequeueAfter
-}
-
-func (r *InferenceDeploymentReconciler) hasServingWorkloads(
-	ctx context.Context,
-	svc *v1.InferenceDeployment,
-	plans []compiler.RolePlan,
-) (bool, error) {
-	for _, rp := range plans {
-		if rp.WorkloadKind == compiler.WorkloadKindLeaderWorkerSet {
-			if r.DisableLWSIntegration {
-				continue
-			}
-			cur := &unstructured.Unstructured{}
-			cur.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
-			err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: rp.WorkloadName}, cur)
-			if err == nil {
-				return true, nil
-			}
-			if !isCRDNotInstalled(err) && !apierrors.IsNotFound(err) {
-				return false, err
-			}
-			continue
-		}
-		var cur appsv1.Deployment
-		err := r.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: rp.WorkloadName}, &cur)
-		if err == nil {
-			return true, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
-	}
-	return false, nil
 }
 
 func (r *InferenceDeploymentReconciler) now() time.Time {
@@ -962,9 +674,6 @@ func (r *InferenceDeploymentReconciler) servicesForNode(ctx context.Context, obj
 }
 
 func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := ensureFieldIndex(mgr, &v1.InferenceDeployment{}, flavorRefIndex, indexInferenceDeploymentFlavor); err != nil {
-		return err
-	}
 	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podServiceIndex, indexPodService); err != nil {
 		return err
 	}
@@ -1009,9 +718,6 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(
 			markDriftOnChildEvent(specOrMetaChangedPredicate(), r.Fingerprints),
 		)).
-		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(
-			markDriftOnChildEvent(specOrMetaChangedPredicate(), r.Fingerprints),
-		)).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
 			builder.WithPredicates(workloadPodPredicate()))
@@ -1020,25 +726,6 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 		bldr = bldr.Watches(&corev1.Node{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForNode),
 			builder.WithPredicates(nodeHealthPredicate(r.UnhealthyNodeTaints)))
-	}
-
-	if _, err := r.RESTMapper.RESTMapping(v1.GroupVersion.WithKind("ClusterInferenceFlavor").GroupKind()); err == nil {
-		bldr = bldr.Watches(&v1.ClusterInferenceFlavor{},
-			handler.EnqueueRequestsFromMapFunc(r.servicesForFlavor),
-			builder.WithPredicates(specOrMetaChangedPredicate()))
-	}
-
-	// Allow externally plugged FlavorResolvers to register cluster flavor watches via SPI.
-	if wp, ok := r.FlavorResolver.(spi.FlavorWatchProvider); ok {
-		for _, gvk := range wp.WatchGVKs() {
-			if _, err := r.RESTMapper.RESTMapping(gvk.GroupKind(), gvk.Version); err == nil {
-				u := &unstructured.Unstructured{}
-				u.SetGroupVersionKind(gvk)
-				bldr = bldr.Watches(u,
-					handler.EnqueueRequestsFromMapFunc(r.servicesForFlavor),
-					builder.WithPredicates(specOrMetaChangedPredicate()))
-			}
-		}
 	}
 
 	bldr = r.attachOptionalOwnedWatches(bldr)
@@ -1085,9 +772,6 @@ func (r *InferenceDeploymentReconciler) attachOptionalOwnedWatches(bldr *builder
 	}
 	if !r.DisableKEDAIntegration {
 		watchOwnedGVK(compiler.ScaledObjectGVK, builder.WithPredicates(
-			markDriftOnChildEvent(specOrMetaChangedPredicate(), r.Fingerprints),
-		))
-		watchOwnedGVK(compiler.HTTPScaledObjectGVK, builder.WithPredicates(
 			markDriftOnChildEvent(specOrMetaChangedPredicate(), r.Fingerprints),
 		))
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package compiler
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -27,14 +28,6 @@ import (
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
-
-type resolvedNetworkDevice struct {
-	Enabled      bool
-	ResourceName corev1.ResourceName
-	Count        int32
-	Mode         string
-	EnvOverrides map[string]string
-}
 
 type effectivePodResources struct {
 	CPUPerPod            resource.Quantity
@@ -120,46 +113,8 @@ func primaryFabric(res corev1.ResourceList) (corev1.ResourceName, int32) {
 	return primary, clampInt32(max(q.Value(), 0))
 }
 
-func resolveRoleFabric(rp RolePlan, defaultRDMAMode string) resolvedNetworkDevice {
-	resolveMode := func(raw string) string {
-		m := strings.TrimSpace(raw)
-		if m == "" {
-			m = strings.TrimSpace(defaultRDMAMode)
-		}
-		if m == "" {
-			m = v1.RDMAModeIB
-		}
-		return m
-	}
-
-	if rp.RDMAExplicit != nil && !*rp.RDMAExplicit {
-		return resolvedNetworkDevice{Enabled: false, Mode: resolveMode(rp.RDMAMode)}
-	}
-	fabricName, fabricCount := primaryFabric(rp.Resources)
-	_, accCount := PrimaryAccelerator(rp.Resources)
-	explicitTrue := rp.RDMAExplicit != nil && *rp.RDMAExplicit
-	enabled := fabricCount > 0 || explicitTrue || (rp.ForceRDMA && accCount >= 8)
-	if !enabled {
-		return resolvedNetworkDevice{Enabled: false, Mode: resolveMode(rp.RDMAMode)}
-	}
-	if fabricName == "" {
-		fabricName = rdmaResourceKey
-	}
-	if fabricCount == 0 {
-		fabricCount = 1
-	}
-	return resolvedNetworkDevice{
-		Enabled:      true,
-		ResourceName: fabricName,
-		Count:        fabricCount,
-		Mode:         resolveMode(rp.RDMAMode),
-		EnvOverrides: rp.FlavorEnvOverrides,
-	}
-}
-
 func buildWorkerResources(
 	rp RolePlan,
-	netDev resolvedNetworkDevice,
 	opts RenderOptions,
 ) (corev1.ResourceRequirements, []corev1.PodResourceClaim, resource.Quantity, bool) {
 	limits := corev1.ResourceList{}
@@ -188,14 +143,6 @@ func buildWorkerResources(
 		}
 	}
 
-	if netDev.Enabled && netDev.ResourceName != "" && netDev.Count > 0 {
-		if _, exists := requests[netDev.ResourceName]; !exists {
-			netQty := *resource.NewQuantity(int64(netDev.Count), resource.DecimalSI)
-			limits[netDev.ResourceName] = netQty
-			requests[netDev.ResourceName] = netQty.DeepCopy()
-		}
-	}
-
 	containerRes := corev1.ResourceRequirements{}
 	if len(requests) > 0 {
 		containerRes.Requests = requests
@@ -218,22 +165,10 @@ func buildWorkerResources(
 }
 
 // roleEffectivePodResources calculates the effective per-Pod compute, accelerator,
-// and fabric footprint of one role (accounting for Kubernetes sidecar/initContainer
+// and fabric footprint of one role (accounting for Kubernetes native sidecar/initContainer
 // sizing rules) for PodGroup minResources reservation.
 func roleEffectivePodResources(svc *v1.InferenceDeployment, rp RolePlan) effectivePodResources {
 	var out effectivePodResources
-	if !rp.IsEngineWorker {
-		out.CPUPerPod = resource.MustParse("250m")
-		out.MemoryPerPod = resource.MustParse("256Mi")
-		if q, ok := rp.Resources[corev1.ResourceCPU]; ok && q.Sign() > 0 {
-			out.CPUPerPod = q.DeepCopy()
-		}
-		if q, ok := rp.Resources[corev1.ResourceMemory]; ok && q.Sign() > 0 {
-			out.MemoryPerPod = q.DeepCopy()
-		}
-		return out
-	}
-
 	out.CPUPerPod = defaultCPUQty.DeepCopy()
 	if q, ok := rp.Resources[corev1.ResourceCPU]; ok && q.Sign() > 0 {
 		out.CPUPerPod = q.DeepCopy()
@@ -249,10 +184,9 @@ func roleEffectivePodResources(svc *v1.InferenceDeployment, rp RolePlan) effecti
 			out.AcceleratorsPerPod = accCount
 		}
 	}
-	netDev := resolveRoleFabric(rp, "")
-	if netDev.Enabled {
-		out.NetworkDeviceName = netDev.ResourceName
-		out.NetworkDevicesPerPod = netDev.Count
+	if fabName, fabCount := primaryFabric(rp.Resources); fabCount > 0 && fabName != "" {
+		out.NetworkDeviceName = fabName
+		out.NetworkDevicesPerPod = fabCount
 	}
 
 	if svc == nil {
@@ -293,6 +227,19 @@ func resourceListCompute(res corev1.ResourceList) (milliCPU, memBytes int64) {
 		memBytes = q.Value()
 	}
 	return milliCPU, memBytes
+}
+
+func mergeStringMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 {
+		return maps.Clone(override)
+	}
+	if len(override) == 0 {
+		return maps.Clone(base)
+	}
+	merged := make(map[string]string, len(base)+len(override))
+	maps.Copy(merged, base)
+	maps.Copy(merged, override)
+	return merged
 }
 
 func parseQty(raw, fallback string) resource.Quantity {

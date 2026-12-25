@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,49 +32,15 @@ import (
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
-const (
-	kindInferenceDeployment = "InferenceDeployment"
-	kindInferenceRoute      = "InferenceRoute"
-)
+const kindInferenceDeployment = "InferenceDeployment"
 
-// +kubebuilder:webhook:path=/mutate-inference-scclabs-dev-v1alpha1-inferencedeployment,mutating=true,failurePolicy=ignore,sideEffects=None,groups=inference.scclabs.dev,resources=inferencedeployments,verbs=create;update,versions=v1alpha1,name=minferencedeployment.kb.io,admissionReviewVersions=v1
 // +kubebuilder:webhook:path=/validate-inference-scclabs-dev-v1alpha1-inferencedeployment,mutating=false,failurePolicy=fail,sideEffects=None,groups=inference.scclabs.dev,resources=inferencedeployments,verbs=create;update,versions=v1alpha1,name=vinferencedeployment.kb.io,admissionReviewVersions=v1
-// +kubebuilder:webhook:path=/validate-inference-scclabs-dev-v1alpha1-inferenceroute,mutating=false,failurePolicy=fail,sideEffects=None,groups=inference.scclabs.dev,resources=inferenceroutes,verbs=create;update,versions=v1alpha1,name=vinferenceroute.kb.io,admissionReviewVersions=v1
-
-// InferenceDeploymentDefaulter fills standard enum defaults on InferenceDeployment without
-// touching flavorRef (which is expanded strictly in memory during reconcile).
-type InferenceDeploymentDefaulter struct{}
-
-var _ admission.Defaulter[*v1.InferenceDeployment] = &InferenceDeploymentDefaulter{}
-
-func (d *InferenceDeploymentDefaulter) Default(_ context.Context, svc *v1.InferenceDeployment) error {
-	if svc.Spec.Engine.Type == "" {
-		svc.Spec.Engine.Type = v1.EngineVLLM
-	}
-	if svc.Spec.Scheduling.CapacityPolicy == "" {
-		svc.Spec.Scheduling.CapacityPolicy = v1.CapacityPolicyGuaranteed
-	}
-	for i := range svc.Spec.Roles {
-		if svc.Spec.Roles[i].Kind == "" {
-			svc.Spec.Roles[i].Kind = v1.RoleKindServing
-		}
-		if svc.Spec.Roles[i].WorkloadMode == "" {
-			svc.Spec.Roles[i].WorkloadMode = v1.RoleWorkloadAuto
-		}
-		if svc.Spec.Roles[i].Replicas == 0 {
-			svc.Spec.Roles[i].Replicas = 1
-		}
-	}
-	return nil
-}
 
 // InferenceDeploymentValidator rejects invalid InferenceDeployment specs at admission time
 // and enforces the same SecurityPolicy applied in InferenceDeploymentReconciler.
 type InferenceDeploymentValidator struct {
-	Reader                         client.Reader
-	SecurityPolicy                 compiler.SecurityPolicy
-	EngineProfiles                 *compiler.EngineProfileRegistry
-	DefaultStorageInitializerImage string
+	Reader         client.Reader
+	SecurityPolicy compiler.SecurityPolicy
 }
 
 var _ admission.Validator[*v1.InferenceDeployment] = &InferenceDeploymentValidator{}
@@ -93,27 +58,14 @@ func (v *InferenceDeploymentValidator) ValidateDelete(_ context.Context, _ *v1.I
 }
 
 func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.InferenceDeployment) (admission.Warnings, error) {
-	if strings.TrimSpace(svc.Spec.ModelSource.StorageURI) != "" &&
-		strings.TrimSpace(svc.Spec.ModelSource.FetcherImage) == "" &&
-		strings.TrimSpace(v.DefaultStorageInitializerImage) == "" {
-		return nil, apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
-			svc.Name,
-			field.ErrorList{field.Required(
-				field.NewPath("spec", "modelSource", "fetcherImage"),
-				"spec.modelSource.storageUri requires spec.modelSource.fetcherImage or manager --default-storage-initializer-image",
-			)},
-		)
-	}
-	policy := v.SecurityPolicy
-	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, policy, v.EngineProfiles); err != nil {
+	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, v.SecurityPolicy); err != nil {
 		return nil, apierrors.NewInvalid(
 			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
 			svc.Name,
 			field.ErrorList{field.Invalid(field.NewPath("spec"), svc.Name, err.Error())},
 		)
 	}
-	if policy.RequireSecretMountLabel && v.Reader != nil {
+	if v.SecurityPolicy.RequireSecretMountLabel && v.Reader != nil {
 		if err := validateReferencedSecretLabels(ctx, v.Reader, svc); err != nil {
 			return nil, apierrors.NewInvalid(
 				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
@@ -122,24 +74,7 @@ func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.Inf
 			)
 		}
 	}
-
-	var warnings admission.Warnings
-	for _, rp := range compiler.BuildRolePlans(svc) {
-		if rp.EffectiveTopology == v1.TopologyMultiNode && (rp.TP*rp.PP)%rp.PodsPerReplica != 0 {
-			warnings = append(warnings, fmt.Sprintf(
-				"Role %q MultiNode world size (TP=%d * PP=%d = %d) is not divisible by groupSize (%d)",
-				rp.Role, rp.TP, rp.PP, rp.TP*rp.PP, rp.PodsPerReplica))
-		}
-	}
-	if svc.Spec.NetworkPolicy != nil && svc.Spec.NetworkPolicy.Enabled {
-		for _, r := range svc.Spec.Roles {
-			if r.RDMAMode == v1.RDMAModeHostNetwork {
-				warnings = append(warnings, "HostNetwork RDMA bypasses Kubernetes CNI NetworkPolicy enforcement")
-				break
-			}
-		}
-	}
-	return warnings, nil
+	return nil, nil
 }
 
 // validateReferencedSecretLabels verifies that every Secret mounted or referenced by svc
@@ -159,34 +94,6 @@ func validateReferencedSecretLabels(ctx context.Context, reader client.Reader, s
 			return fmt.Errorf("referenced Secret %s/%s is missing opt-in label %s=true",
 				svc.Namespace, secretName, v1.LabelAllowSecretMount)
 		}
-	}
-	return nil
-}
-
-// InferenceRouteValidator rejects malformed InferenceRoute specs at admission time.
-type InferenceRouteValidator struct{}
-
-var _ admission.Validator[*v1.InferenceRoute] = &InferenceRouteValidator{}
-
-func (v *InferenceRouteValidator) ValidateCreate(_ context.Context, route *v1.InferenceRoute) (admission.Warnings, error) {
-	return nil, v.validate(route)
-}
-
-func (v *InferenceRouteValidator) ValidateUpdate(_ context.Context, _, route *v1.InferenceRoute) (admission.Warnings, error) {
-	return nil, v.validate(route)
-}
-
-func (v *InferenceRouteValidator) ValidateDelete(_ context.Context, _ *v1.InferenceRoute) (admission.Warnings, error) {
-	return nil, nil
-}
-
-func (v *InferenceRouteValidator) validate(route *v1.InferenceRoute) error {
-	if err := compiler.ValidateInferenceRoute(route); err != nil {
-		return apierrors.NewInvalid(
-			schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceRoute},
-			route.Name,
-			field.ErrorList{field.Invalid(field.NewPath("spec"), route.Name, err.Error())},
-		)
 	}
 	return nil
 }

@@ -1,0 +1,70 @@
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
+metadata:
+  name: qwen3-32b-oci-keda
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: prod-gpu
+spec:
+  servingPorts: [8000]
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+  volumes:
+    - name: model
+      mountPath: /models
+      readOnly: true
+      image:
+        reference: ghcr.io/models/qwen3-32b:fp8
+        pullPolicy: IfNotPresent
+  roles:
+    - name: serving
+      image: vllm/vllm-openai:v0.9.2
+      args:
+        - --model=/models
+        - --served-model-name=Qwen/Qwen3-32B
+        - --tensor-parallel-size=4
+      resources:
+        cpu: "32"
+        memory: 256Gi
+        nvidia.com/gpu: "4"
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: 8000
+      autoscaling:
+        minReplicas: 1
+        maxReplicas: 6
+        cooldownPeriod: 300
+        scaleDownStabilizationSeconds: 300
+        maxScaleDownPods: 1
+        triggers:
+          - type: prometheus
+            metadata:
+              query: avg(inference_pool_per_pod_queue_size{name="ipool-qwen3-32b-oci-keda",namespace="default"})
+              threshold: "10"
+          - type: cron
+            metadata:
+              timezone: Asia/Shanghai
+              start: 0 9 * * 1-5
+              end: 0 21 * * 1-5
+              desiredReplicas: "3"
+  epp:
+    enabled: true
+    replicas: 2
+    failureMode: FailOpen
+    priority: 100
+  expose:
+    gatewayRef:
+      name: ai-gateway
+      namespace: gateway-system
+    modelNames:
+      - Qwen/Qwen3-32B
+  availability:
+    pdb:
+      minAvailable: "1"
+    preStopSleepSeconds: 15
+    hardwareFaultHealing:
+      autoIsolate: true
+      autoEvict: true

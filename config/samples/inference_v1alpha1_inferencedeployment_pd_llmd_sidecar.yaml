@@ -1,0 +1,70 @@
+apiVersion: inference.scclabs.dev/v1alpha1
+kind: InferenceDeployment
+metadata:
+  name: deepseek-v3-pd-llmd
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: prod-reserved
+spec:
+  servingPorts: [8000]
+  volumes:
+    - name: model
+      mountPath: /models
+      readOnly: true
+      persistentVolumeClaim:
+        claimName: models-pvc
+      subPath: deepseek-v3-fp8
+  sidecars:
+    - name: routing-proxy
+      image: ghcr.io/llm-d/llm-d-routing-sidecar:v0.2.0
+      roles: [decode]
+      leaderOnly: true
+      args: ["--port=8000", "--decoder-port=8001"]
+      ports:
+        - name: proxy
+          containerPort: 8000
+      readyCheck:
+        httpGet:
+          path: /healthz
+          port: 8000
+  roles:
+    - name: prefill
+      ingress: true
+      replicas: 2
+      groupSize: 1
+      image: vllm/vllm-openai:v0.9.2
+      args: ["--model=/models", "--port=8000", "--tensor-parallel-size=8"]
+      podLabels:
+        llm-d.ai/role: prefill
+      resources:
+        cpu: "64"
+        memory: 512Gi
+        nvidia.com/gpu: "8"
+        rdma/hca: "4"
+    - name: decode
+      ingress: true
+      replicas: 2
+      groupSize: 2
+      image: vllm/vllm-openai:v0.9.2
+      script: |
+        ray start --head --port=6379 && \
+        vllm serve /models --port=8001 --tensor-parallel-size=8 --pipeline-parallel-size=2
+      worker:
+        script: |
+          ray start --address=${LWS_LEADER_ADDRESS}:6379 --block
+      podLabels:
+        llm-d.ai/role: decode
+      resources:
+        cpu: "64"
+        memory: 512Gi
+        nvidia.com/gpu: "8"
+        rdma/hca: "4"
+  epp:
+    enabled: true
+    replicas: 2
+    failureMode: FailOpen
+    configMapRef:
+      name: epp-pd-profile-config
+    args: ["--config-file=/etc/epp/config.yaml"]
+  gangScheduling:
+    provider: auto
