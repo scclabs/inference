@@ -28,16 +28,14 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-// PDBName returns the deterministic PodDisruptionBudget name for a workload role.
-func PDBName(svcName, role string, isPrimarySingle bool) string {
+func pdbName(svcName, role string, isPrimarySingle bool) string {
 	if isPrimarySingle || role == "" {
 		return svcName + "-pdb"
 	}
 	return svcName + "-" + role + "-pdb"
 }
 
-// ValidatePDBSpec validates spec.availability.pdb bounds.
-func ValidatePDBSpec(pdb *v1.InferPDBSpec) error {
+func validatePDBSpec(pdb *v1.InferPDBSpec) error {
 	if pdb == nil || !pdb.Enabled {
 		return nil
 	}
@@ -55,12 +53,6 @@ func ValidatePDBSpec(pdb *v1.InferPDBSpec) error {
 		}
 	}
 	return nil
-}
-
-// RenderPodDisruptionBudgets compiles PodDisruptionBudgets for all roles when
-// spec.availability.pdb.enabled is true and the deployment is not suspended.
-func RenderPodDisruptionBudgets(svc *v1.InferenceDeployment) []*policyv1.PodDisruptionBudget {
-	return renderPodDisruptionBudgetsFromPlans(svc, BuildRolePlans(svc))
 }
 
 func renderPodDisruptionBudgetsFromPlans(
@@ -91,9 +83,9 @@ func buildPDB(
 ) *policyv1.PodDisruptionBudget {
 	return &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      PDBName(svc.Name, role, isPrimarySingle),
+			Name:      pdbName(svc.Name, role, isPrimarySingle),
 			Namespace: svc.Namespace,
-			Labels:    WorkloadLabels(svc, role),
+			Labels:    workloadLabels(svc, role),
 		},
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			MinAvailable:   minAvail,

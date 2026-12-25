@@ -32,17 +32,17 @@ import (
 )
 
 func TestReviewP0_FlavorNetworkDeviceQuotaEscalationAndSidecarSmuggling(t *testing.T) {
-	// 1. Hugepages and non-positive resource quantities must be rejected on spec and roles.
+	// 1. Hugepages and non-positive resource quantities must be rejected on roles.
 	for _, tc := range []struct {
 		name string
 		res  corev1.ResourceList
 	}{
-		{"hugepages on spec", testResourceList("hugepages-2Mi", "2Gi")},
+		{"hugepages on role", testResourceList("hugepages-2Mi", "2Gi")},
 		{"zero gpu", corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")}},
 		{"negative cpu", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("-1")}},
 	} {
 		svc := baseService()
-		svc.Spec.Resources = tc.res
+		svc.Spec.Roles[0].Resources = tc.res
 		if err := ValidateInferenceDeployment(svc); err == nil {
 			t.Fatalf("expected %s to be rejected", tc.name)
 		}
@@ -81,13 +81,15 @@ func TestReviewP0_FlavorNetworkDeviceQuotaEscalationAndSidecarSmuggling(t *testi
 			rp.RDMAMode, rp.PodAnnotations)
 	}
 
-	// 3. Sidecar GPU/RDMA smuggling rejected; legitimate sidecar CPU/Memory accounted in ResourceBill & Gang.
+	// 3. Sidecar GPU/RDMA smuggling rejected; legitimate sidecar CPU/Memory accounted in Gang minResources.
 	for _, badRes := range []string{"nvidia.com/gpu", "amd.com/gpu", "rdma/hca", "vpc.amazonaws.com/efa"} {
 		smuggle := baseService()
 		smuggle.Spec.Sidecars = []v1.SidecarSpec{{
-			Name:      "gpu-thief",
-			Image:     "ghcr.io/trusted/sidecar:v1",
-			Resources: testResourceList(badRes, "1"),
+			AuxContainerSpec: v1.AuxContainerSpec{
+				Name:      "gpu-thief",
+				Image:     "ghcr.io/trusted/sidecar:v1",
+				Resources: testResourceList(badRes, "1"),
+			},
 		}}
 		if err := ValidateInferenceDeployment(smuggle); err == nil {
 			t.Fatalf("expected sidecar requesting %s to be rejected", badRes)
@@ -97,20 +99,15 @@ func TestReviewP0_FlavorNetworkDeviceQuotaEscalationAndSidecarSmuggling(t *testi
 	withSidecar := baseService()
 	withSidecar.Spec.Roles[0].Resources = testResourceList("cpu", "4", "memory", "16Gi", "nvidia.com/gpu", "2")
 	withSidecar.Spec.Sidecars = []v1.SidecarSpec{{
-		Name:      "metrics-agent",
-		Image:     "ghcr.io/trusted/agent:v1",
-		Resources: testResourceList("cpu", "2", "memory", "4Gi"),
+		AuxContainerSpec: v1.AuxContainerSpec{
+			Name:      "metrics-agent",
+			Image:     "ghcr.io/trusted/agent:v1",
+			Resources: testResourceList("cpu", "2", "memory", "4Gi"),
+		},
 	}}
-	bill, err := CalculateResourceBill(withSidecar, nil)
-	if err != nil {
-		t.Fatalf("CalculateResourceBill: %v", err)
-	}
-	if bill.DesiredCPU.Value() != 6 || bill.DesiredMemory.Value() != 20*(1<<30) {
-		t.Fatalf("bill did not account for sidecar compute: cpu=%s mem=%s", bill.DesiredCPU.String(), bill.DesiredMemory.String())
-	}
-	gangRes := EffectiveGangMinResources(withSidecar)
-	if cpu := gangRes[corev1.ResourceCPU]; cpu.Value() != 6 {
-		t.Fatalf("gang minResources cpu=%s, want 6", cpu.String())
+	gangRes := effectiveGangMinResourcesFromPlans(withSidecar, BuildRolePlans(withSidecar))
+	if cpu, mem := gangRes[corev1.ResourceCPU], gangRes[corev1.ResourceMemory]; cpu.Value() != 6 || mem.Value() != 20*(1<<30) {
+		t.Fatalf("gang minResources did not account for sidecar compute: cpu=%s mem=%s", cpu.String(), mem.String())
 	}
 }
 
@@ -141,7 +138,7 @@ func TestReviewP1_SSRFAndPromQLBypassHardening(t *testing.T) {
 		`sum(vllm:kv_cache_usage_perc{namespace="tenant-a"}) + sum(up)`,
 	}
 	for _, q := range badQueries {
-		if err := ValidateCustomMetricQuery("tenant-a", q); err == nil {
+		if err := validateCustomMetricQuery("tenant-a", q); err == nil {
 			t.Errorf("expected PromQL bypass %q to be rejected", q)
 		}
 	}
@@ -151,23 +148,23 @@ func TestReviewP1_SSRFAndPromQLBypassHardening(t *testing.T) {
 		`sum by (service) (rate(vllm:request_queue_size{namespace="tenant-a"}[5m]))`,
 	}
 	for _, q := range goodQueries {
-		if err := ValidateCustomMetricQuery("tenant-a", q); err != nil {
+		if err := validateCustomMetricQuery("tenant-a", q); err != nil {
 			t.Errorf("valid PromQL %q rejected: %v", q, err)
 		}
 	}
 }
 
 func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) {
-	// Reserved prefixes in podLabels and podAnnotations rejected on spec and roles.
+	// Reserved prefixes in podLabels and podAnnotations rejected on roles.
 	for _, key := range []string{
 		"kueue.x-k8s.io/queue-name",
 		"inference.scclabs.dev/serving",
 		"leaderworkerset.x-k8s.io/name",
 	} {
 		svc := baseService()
-		svc.Spec.PodAnnotations = map[string]string{key: "spoof"}
+		svc.Spec.Roles[0].PodAnnotations = map[string]string{key: "spoof"}
 		if err := ValidateInferenceDeployment(svc); err == nil {
-			t.Fatalf("expected reserved spec.podAnnotations[%q] to be rejected", key)
+			t.Fatalf("expected reserved role.podAnnotations[%q] to be rejected", key)
 		}
 		svc2 := baseService()
 		svc2.Spec.Roles[0].PodLabels = map[string]string{key: "spoof"}
@@ -185,15 +182,17 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 			name: "sidecar hugepages resource",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name: "s1", Image: "ghcr.io/trusted/s:v1",
-					Resources: testResourceList("hugepages-2Mi", "2Gi"),
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name: "s1", Image: "ghcr.io/trusted/s:v1",
+						Resources: testResourceList("hugepages-2Mi", "2Gi"),
+					},
 				}}
 			},
 		},
 		{
 			name: "sidecar reserved name engine",
 			mutate: func(s *v1.InferenceDeployment) {
-				s.Spec.Sidecars = []v1.SidecarSpec{{Name: "engine", Image: "ghcr.io/trusted/s:v1"}}
+				s.Spec.Sidecars = []v1.SidecarSpec{{AuxContainerSpec: v1.AuxContainerSpec{Name: "engine", Image: "ghcr.io/trusted/s:v1"}}}
 			},
 		},
 		{
@@ -206,8 +205,10 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 			name: "sidecar leaderOnly and roles mutually exclusive",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name: "s1", Image: "ghcr.io/trusted/s:v1",
-					LeaderOnly: true, Roles: []string{roleServing},
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name: "s1", Image: "ghcr.io/trusted/s:v1",
+						LeaderOnly: true, Roles: []string{roleServing},
+					},
 				}}
 			},
 		},
@@ -215,8 +216,10 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 			name: "sidecar unknown role name",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name: "s1", Image: "ghcr.io/trusted/s:v1",
-					Roles: []string{"nonexistent"},
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name: "s1", Image: "ghcr.io/trusted/s:v1",
+						Roles: []string{"nonexistent"},
+					},
 				}}
 			},
 		},
@@ -242,14 +245,14 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 			name: "cross-list duplicate container name",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.InitContainers = []v1.InitContainerSpec{{Name: "helper", Image: "ghcr.io/trusted/h:v1"}}
-				s.Spec.Sidecars = []v1.SidecarSpec{{Name: "helper", Image: "ghcr.io/trusted/h:v1"}}
+				s.Spec.Sidecars = []v1.SidecarSpec{{AuxContainerSpec: v1.AuxContainerSpec{Name: "helper", Image: "ghcr.io/trusted/h:v1"}}}
 			},
 		},
 		{
 			name: "sidecar readyCheck with two handlers",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Sidecars = []v1.SidecarSpec{{
-					Name: "s1", Image: "ghcr.io/trusted/s:v1",
+					AuxContainerSpec: v1.AuxContainerSpec{Name: "s1", Image: "ghcr.io/trusted/s:v1"},
 					ReadyCheck: &v1.ReadyCheckSpec{
 						TCPSocket: &v1.TCPSocketProbeSpec{Port: 9090},
 						HTTPGet:   &v1.HTTPGetProbeSpec{Port: 9090},
@@ -277,7 +280,7 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 	if len(shared) != 1 || shared[0].Name != DefaultModelVolumeName || !shared[0].ReadOnly {
 		t.Fatalf("sharedAuxiliaryVolumeMounts = %+v, want only readOnly model-weights", shared)
 	}
-	rendered := renderNativeSidecar(&v1.SidecarSpec{Name: "ok", Image: "img"}, shared, nil)
+	rendered := renderNativeSidecar(&v1.SidecarSpec{AuxContainerSpec: v1.AuxContainerSpec{Name: "ok", Image: "img"}}, shared, nil)
 	if rendered.SecurityContext == nil || rendered.SecurityContext.RunAsNonRoot == nil || !*rendered.SecurityContext.RunAsNonRoot {
 		t.Fatalf("expected native sidecar to enforce RunAsNonRoot=true: %+v", rendered.SecurityContext)
 	}
@@ -289,7 +292,6 @@ func TestReviewP1_AuxContainerSandboxAndMultusAnnotationHardening(t *testing.T) 
 func TestReviewP1_DisaggregatedLWSServicesKEDACronAndHTTPRouteChunking(t *testing.T) {
 	// 1. Disaggregated MultiNode LWS pool Service selects leader pods only; KEDA KV query uses role service.
 	disagg := baseService()
-	disagg.Spec.Autoscaling = nil
 	disagg.Spec.Roles = []v1.RoleSpec{
 		{
 			Name:        "prefill",
@@ -331,9 +333,9 @@ func TestReviewP1_DisaggregatedLWSServicesKEDACronAndHTTPRouteChunking(t *testin
 	var prefillSvc, decodeSvc *corev1.Service
 	for _, s := range plan.Services {
 		switch s.Name {
-		case RoleServiceName(disagg.Name, "prefill"):
+		case roleServiceName(disagg.Name, "prefill"):
 			prefillSvc = s
-		case RoleServiceName(disagg.Name, "decode"):
+		case roleServiceName(disagg.Name, "decode"):
 			decodeSvc = s
 		}
 	}
@@ -348,8 +350,8 @@ func TestReviewP1_DisaggregatedLWSServicesKEDACronAndHTTPRouteChunking(t *testin
 	}
 	triggers, _, _ := unstructured.NestedSlice(plan.ScaledObjects[0].Object, "spec", "triggers")
 	metaMap := triggers[0].(map[string]any)["metadata"].(map[string]any)
-	if !strings.Contains(metaMap["query"].(string), RoleServiceName(disagg.Name, "prefill")) {
-		t.Fatalf("prefill KEDA KV query must target %s, got %q", RoleServiceName(disagg.Name, "prefill"), metaMap["query"])
+	if !strings.Contains(metaMap["query"].(string), roleServiceName(disagg.Name, "prefill")) {
+		t.Fatalf("prefill KEDA KV query must target %s, got %q", roleServiceName(disagg.Name, "prefill"), metaMap["query"])
 	}
 	// PDBs include prefill, decode, and pd-router.
 	if len(plan.PDBs) != 3 {
@@ -358,7 +360,7 @@ func TestReviewP1_DisaggregatedLWSServicesKEDACronAndHTTPRouteChunking(t *testin
 
 	// 2. Scale-to-zero (HTTPScaledObject) suppresses conflicting roleServing ScaledObject.
 	s2z := baseService()
-	s2z.Spec.Autoscaling = &v1.AutoscalingSpec{
+	s2z.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
 		MinReplicas:                new(int32(0)),
 		MaxReplicas:                4,
 		ScaleUpQueueDepthThreshold: 5,

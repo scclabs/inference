@@ -58,24 +58,35 @@ spec:
     servingPort: 8000
     maxModelLen: 32768
     gpuMemoryUtilization: "0.90"
-  # 统一角色数组：单机只需 1 个 Serving 角色；P/D 分离声明 Prefill + Decode (+ 可选 Router)
+  # 统一角色数组：所有角色计算属性（resources/rdma/ports/podLabels/podAnnotations/autoscaling）均声明在 roles[] 下
   roles:
     - name: serving
       kind: Serving                       # Serving | Prefill | Decode | Router | Worker
       replicas: 2
       workloadMode: Auto                  # Auto | SingleNode | MultiNode
       parallelism:
-        tensorParallelSize: 1
-        pipelineParallelSize: 1
-      resources:                          # 可选：原生 ResourceList（与 flavorRef / 顶层 spec.resources 合并）
+        tp: 1
+        pp: 1
+      resources:                          # 可选：原生 ResourceList（与生效 flavorRef 合并）
         nvidia.com/gpu: "1"
       # command / args 或 script（二选一互斥）；podLabels / podAnnotations 可透传自定义业务或外部 Webhook 标签
-  ports:                                  # 可选：声明额外端口并按需自动创建 ClusterIP Service 与 status.endpoints[]
-    - name: metrics
-      containerPort: 9090
-      appProtocol: http
-      expose: true
-      exposeTarget: All                   # Leader | All
+      ports:                              # 可选：声明额外端口并按需自动创建 ClusterIP Service 与 status.endpoints[]
+        - name: metrics
+          containerPort: 9090
+          appProtocol: http
+          expose: true
+          exposeTarget: All               # Leader | All
+      autoscaling:                        # 可选：角色级 KEDA 弹性扩缩容
+        minReplicas: 1
+        maxReplicas: 8
+        scaleUpQueueDepthThreshold: 12
+        scaleUpKVCacheThresholdPercent: 82
+        cronSchedules:                    # 原生编译为 KEDA type=cron Trigger（自动支持跨午夜拆分）
+          - name: weekday-peak
+            startHourUTC: 9
+            endHourUTC: 18
+            daysOfWeek: [1, 2, 3, 4, 5]
+            minReplicas: 4
   volumes:                                # 标准 K8s 卷子对象（严格五选一）+ 按 roles[] 定向挂载
     - name: compile-cache
       emptyDir: {}                        # persistentVolumeClaim | secret | configMap | emptyDir | csi
@@ -128,23 +139,12 @@ spec:
     kvCacheRoutingMode: Heuristic         # Heuristic | PreciseEvents
     enforceTenantCacheSalt: true
     priority: 100                         # 映射至 GAIE InferenceObjective.spec.priority
-  autoscaling:                            # 单角色可配在顶层；多角色（如 P/D）配在对应 roles[].autoscaling
-    minReplicas: 1
-    maxReplicas: 8
-    scaleUpQueueDepthThreshold: 12
-    scaleUpKVCacheThresholdPercent: 82
-    cronSchedules:                        # 原生编译为 KEDA type=cron Trigger（自动支持跨午夜拆分）
-      - name: weekday-peak
-        startHourUTC: 9
-        endHourUTC: 18
-        daysOfWeek: [1, 2, 3, 4, 5]
-        minReplicas: 4
 ```
 
 `status` 关键字段：
 - `phase`：`WarmingCache` / `Queued` / `Starting` / `Ready` / `Updating` / `Preempting` / `Degraded` / `Stopped` / `ScaledToZero`
 - `startingStep`：`Starting` 阶段的细分进度（`AllocatingResources` / `PullingImage` / `MountingStorage` / `StartingContainers`）
-- `workerSummary`：全拓扑工作负载 Pod 聚合计数（`desired` / `scheduled` / `running` / `ready` / `failed`）
+- `workerSummary`：全拓扑工作负载 Pod 聚合计数（`total` / `pending` / `running` / `ready` / `failed`）
 - `resolvedTotalGPUs`：从实际 `Deployment` / `LeaderWorkerSet` 模板回读聚合的总加速卡数（自动反映外部 Mutating Webhook 注入的资源）
 - `roles[]`：分角色状态（`name`、`kind`、`workloadKind`、`workloadName`、`flavor`、`gpuType`、`gpus`、`resources`、`desiredReplicas`、`readyReplicas`、`updatedReplicas`）
 - `endpoints[]`：统一服务端点列表（主服务、P/D 内部服务、`ports[].expose` 服务与外部 Gateway 地址）

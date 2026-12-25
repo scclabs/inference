@@ -164,43 +164,6 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 	return isolatedCount, nodePreempting, faultSummary, nil
 }
 
-// inspectHostNodesFast checks host node health in O(1) directly from the stripped
-// controller-runtime Node informer cache, skipping Pod listings when all hosts are healthy.
-func (r *InferenceDeploymentReconciler) inspectHostNodesFast(
-	ctx context.Context,
-	svc *v1.InferenceDeployment,
-	hostNodes []string,
-) (needsPodHealing bool, nodePreempting bool, err error) {
-	if r.DisableHardwareFaultHealing || len(hostNodes) == 0 {
-		return false, false, nil
-	}
-	healCfg := hardwareHealingConfig(svc)
-	healingEnabled := healCfg != nil && healCfg.Enabled
-	checkSpot := svc.Spec.Scheduling.CapacityPolicy == v1.CapacityPolicyPreemptible
-	if !healingEnabled && !checkSpot {
-		return false, false, nil
-	}
-	_, _, customConds := resolveHealingOptions(healCfg)
-	nodeCache := make(map[string]*corev1.Node, len(hostNodes))
-	for _, nodeName := range hostNodes {
-		node, ok, getErr := r.lookupNodeCached(ctx, nodeName, nodeCache)
-		if getErr != nil {
-			return false, false, getErr
-		}
-		if !ok || node == nil {
-			continue
-		}
-		faultReason, spotPreempt := inspectNodeHealthWithTaints(node, customConds, r.UnhealthyNodeTaints)
-		if checkSpot && spotPreempt {
-			nodePreempting = true
-		}
-		if healingEnabled && faultReason != "" {
-			needsPodHealing = true
-		}
-	}
-	return needsPodHealing, nodePreempting, nil
-}
-
 func hardwareHealingConfig(svc *v1.InferenceDeployment) *v1.InferHardwareFaultHealingSpec {
 	if svc.Spec.Availability == nil {
 		return nil

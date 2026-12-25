@@ -45,8 +45,7 @@ const (
 	livenessFailureThreshold = 6
 )
 
-// ValidateProbesSpec validates optional probe overrides.
-func ValidateProbesSpec(probes *v1.InferProbesSpec) error {
+func validateProbesSpec(probes *v1.InferProbesSpec) error {
 	if probes == nil {
 		return nil
 	}

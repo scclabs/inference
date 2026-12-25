@@ -139,12 +139,12 @@ func TestClusterInferenceFlavorSpecAndValidation(t *testing.T) {
 
 func TestNeutralDefaultsAndTenantCacheSaltFallback(t *testing.T) {
 	svc := baseService()
-	if got := TenantCacheSalt(svc, ""); got != svc.Namespace {
-		t.Errorf("TenantCacheSalt(empty key) = %q, want %q", got, svc.Namespace)
+	if got := tenantCacheSalt(svc, ""); got != svc.Namespace {
+		t.Errorf("tenantCacheSalt(empty key) = %q, want %q", got, svc.Namespace)
 	}
 	svc.Labels["tenant.example.com/id"] = "team-a"
-	if got := TenantCacheSalt(svc, "tenant.example.com/id"); got != "team-a" {
-		t.Errorf("TenantCacheSalt(custom key) = %q, want team-a", got)
+	if got := tenantCacheSalt(svc, "tenant.example.com/id"); got != "team-a" {
+		t.Errorf("tenantCacheSalt(custom key) = %q, want team-a", got)
 	}
 	if DefaultSpotTolerationKey != "cloud.kubernetes.io/spot" {
 		t.Errorf("DefaultSpotTolerationKey = %q, want cloud.kubernetes.io/spot", DefaultSpotTolerationKey)

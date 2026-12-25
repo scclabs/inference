@@ -30,18 +30,13 @@ import (
 func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 	t.Run("SEC-01 blocks explicit tenant HostNetwork even when flavorRef is attached", func(t *testing.T) {
 		svc := baseService()
-		svc.Spec.RDMAMode = v1.RDMAModeHostNetwork
+		svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 		policy := SecurityPolicy{DenyTenantHostNetwork: true}
 		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to reject direct tenant HostNetwork")
 		}
-		// Attaching flavorRef MUST NOT let a tenant smuggle explicit HostNetwork in spec.
+		// Attaching flavorRef MUST NOT let a tenant smuggle explicit HostNetwork in role spec.
 		svc.Spec.FlavorRef = &v1.TypedObjectRef{Name: "h800-8x-rdma"}
-		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
-			t.Fatal("expected DenyTenantHostNetwork to still reject explicit tenant HostNetwork when flavorRef is set")
-		}
-		svc.Spec.RDMAMode = ""
-		svc.Spec.Roles[0].RDMAMode = v1.RDMAModeHostNetwork
 		if err := ValidateInferenceDeploymentWithOptions(svc, policy, nil); err == nil {
 			t.Fatal("expected DenyTenantHostNetwork to reject role-level HostNetwork even when flavorRef is set")
 		}
@@ -72,17 +67,17 @@ func TestSecurityPolicyEnforcementCoversAllVectors(t *testing.T) {
 			"http://user:pass@prom.monitoring.svc:9090",
 			"http://metadata.google.internal/computeMetadata/v1/",
 		} {
-			if err := ValidatePrometheusAddress(bad); err == nil {
-				t.Errorf("ValidatePrometheusAddress(%q) = nil, want error", bad)
+			if err := validatePrometheusAddress(bad); err == nil {
+				t.Errorf("validatePrometheusAddress(%q) = nil, want error", bad)
 			}
 		}
-		if err := ValidateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-b"})`); err == nil {
+		if err := validateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-b"})`); err == nil {
 			t.Fatal("expected cross-namespace PromQL query to be rejected")
 		}
-		if err := ValidateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace=~".*"})`); err == nil {
+		if err := validateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace=~".*"})`); err == nil {
 			t.Fatal("expected regex namespace PromQL query to be rejected")
 		}
-		if err := ValidateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-a"})`); err != nil {
+		if err := validateCustomMetricQuery("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-a"})`); err != nil {
 			t.Fatalf("same-namespace PromQL should pass, got: %v", err)
 		}
 	})
@@ -291,7 +286,7 @@ func FuzzSecurityAndRouteValidators(f *testing.F) {
 	f.Add("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-a"})`, "https://example.com/model", "my-model", int32(100))
 	f.Add("team-a", `avg(vllm:kv_cache_usage_perc{namespace="team-b"})`, "http://[::ffff:127.0.0.1]/a", "", int32(-1))
 	f.Fuzz(func(_ *testing.T, ns, query, rawURL, modelName string, weight int32) {
-		_ = ValidateCustomMetricQuery(ns, query)
+		_ = validateCustomMetricQuery(ns, query)
 		_ = ValidateHTTPURLNoSSRF(rawURL)
 		_ = ValidateInferenceRoute(&v1.InferenceRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: ns},

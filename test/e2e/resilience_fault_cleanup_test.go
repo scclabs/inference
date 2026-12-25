@@ -22,9 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -164,7 +162,7 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 	// Pre-create an UNOWNED foreign Deployment with colliding name "<name>-router" and
 	// matching deployment labels (but NO OwnerReference) to verify orphan pruning never deletes foreign objects.
 	const name = "full-prune"
-	foreignRouterName := compiler.RoleDeploymentName(name, "router", false)
+	foreignRouterName := name + "-router"
 	foreignRouter := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      foreignRouterName,
@@ -191,9 +189,18 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving", WorkloadMode: v1.RoleWorkloadSingleNode, Replicas: 1}},
-			Ports:           []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, AppProtocol: "http", Expose: true}},
+			Engine: v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name:         "serving",
+				WorkloadMode: v1.RoleWorkloadSingleNode,
+				Replicas:     1,
+				Ports:        []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091, AppProtocol: "http", Expose: true}},
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                &minRep,
+					MaxReplicas:                4,
+					ScaleUpQueueDepthThreshold: 8,
+				},
+			}},
 			Discovery:       &v1.InferDiscoverySpec{HeadlessService: true},
 			Availability:    &v1.InferAvailabilitySpec{PDB: &v1.InferPDBSpec{Enabled: true, MinAvailable: "1"}},
 			NetworkPolicy:   &v1.InferNetworkPolicySpec{Enabled: true},
@@ -204,11 +211,6 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 				ModelNames: []string{"prune-model"},
 				Match:      &v1.RouteMatchSpec{EmitInferenceModelRewrite: true},
 			},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:                &minRep,
-				MaxReplicas:                4,
-				ScaleUpQueueDepthThreshold: 8,
-			},
 		},
 	}
 	if err := sharedSuite.cl.Create(ctx, svc); err != nil {
@@ -216,7 +218,7 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 	}
 	key := types.NamespacedName{Namespace: ns, Name: name}
 	eppKey := types.NamespacedName{Namespace: ns, Name: compiler.EPPName(name)}
-	metricsSvcName := compiler.ExposedPortServiceName(name, "serving", true, "metrics")
+	metricsSvcName := name + "-metrics"
 
 	// 1. Verify every child resource is created AND carries controller OwnerReference.
 	eventually(t, defaultE2ETimeout, "all optional feature resources created with OwnerReferences", func() error {
@@ -239,16 +241,16 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 			return err
 		}
 		assertOwnedBy(t, &metricsSvc, owner.UID, owner.Name)
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.WorkersHeadlessServiceName(name)}, &corev1.Service{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name + "-workers"}, &corev1.Service{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(name, "serving", true)}, &policyv1.PodDisruptionBudget{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name + "-pdb"}, &policyv1.PodDisruptionBudget{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name + "-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.EPPNetworkPolicyName(name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name + "-epp-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
 		for _, pair := range []struct {
@@ -256,9 +258,9 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 			name string
 		}{
 			{compiler.InferencePoolGVK, compiler.InferencePoolName(name)},
-			{compiler.InferenceObjectiveGVK, compiler.InferenceObjectiveName(name)},
-			{compiler.HTTPRouteGVK, compiler.ServiceHTTPRouteName(name)},
-			{compiler.InferenceModelRewriteGVK, compiler.ServiceModelRewriteName(name)},
+			{compiler.InferenceObjectiveGVK, "iobj-" + name},
+			{compiler.HTTPRouteGVK, "ideploy-route-" + name},
+			{compiler.InferenceModelRewriteGVK, "ideploy-rewrite-" + name},
 			{compiler.VolcanoPodGroupGVK, compiler.PodGroupName(name)},
 			{compiler.ScaledObjectGVK, name + "-keda"},
 		} {
@@ -280,12 +282,12 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 		cur.Spec.RoutingAndCache.EPPMode = v1.EPPModeDisabled
 		cur.Spec.RoutingAndCache.Priority = nil
 		cur.Spec.Expose.Enabled = false
-		cur.Spec.Ports = nil
+		cur.Spec.Roles[0].Ports = nil
 		cur.Spec.Discovery.HeadlessService = false
 		cur.Spec.Availability.PDB.Enabled = false
 		cur.Spec.NetworkPolicy.Enabled = false
 		cur.Spec.Scheduling.GangScheduling.Enabled = false
-		cur.Spec.Autoscaling = nil
+		cur.Spec.Roles[0].Autoscaling = nil
 		return sharedSuite.cl.Update(ctx, &cur)
 	})
 
@@ -297,14 +299,14 @@ func TestE2E_FeatureToggleOrphanPruningAndZeroResidueCleanup(t *testing.T) {
 			mustBeNotFound(ctx, sharedSuite.cl, &rbacv1.Role{}, ns, compiler.EPPName(name)),
 			mustBeNotFound(ctx, sharedSuite.cl, &rbacv1.RoleBinding{}, ns, compiler.EPPName(name)),
 			mustBeNotFound(ctx, sharedSuite.cl, &corev1.Service{}, ns, metricsSvcName),
-			mustBeNotFound(ctx, sharedSuite.cl, &corev1.Service{}, ns, compiler.WorkersHeadlessServiceName(name)),
-			mustBeNotFound(ctx, sharedSuite.cl, &policyv1.PodDisruptionBudget{}, ns, compiler.PDBName(name, "serving", true)),
-			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, compiler.NetworkPolicyName(name)),
-			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, compiler.EPPNetworkPolicyName(name)),
+			mustBeNotFound(ctx, sharedSuite.cl, &corev1.Service{}, ns, name+"-workers"),
+			mustBeNotFound(ctx, sharedSuite.cl, &policyv1.PodDisruptionBudget{}, ns, name+"-pdb"),
+			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, name+"-netpol"),
+			mustBeNotFound(ctx, sharedSuite.cl, &networkingv1.NetworkPolicy{}, ns, name+"-epp-netpol"),
 			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferencePoolGVK, ns, compiler.InferencePoolName(name)),
-			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferenceObjectiveGVK, ns, compiler.InferenceObjectiveName(name)),
-			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.HTTPRouteGVK, ns, compiler.ServiceHTTPRouteName(name)),
-			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferenceModelRewriteGVK, ns, compiler.ServiceModelRewriteName(name)),
+			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferenceObjectiveGVK, ns, "iobj-"+name),
+			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.HTTPRouteGVK, ns, "ideploy-route-"+name),
+			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.InferenceModelRewriteGVK, ns, "ideploy-rewrite-"+name),
 			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.VolcanoPodGroupGVK, ns, compiler.PodGroupName(name)),
 			mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.ScaledObjectGVK, ns, name+"-keda"),
 		} {
@@ -683,7 +685,7 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, keepKey, &corev1.Service{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(svcKeep.Name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svcKeep.Name + "-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
 		return sharedSuite.cl.Get(ctx, dropKey, &appsv1.Deployment{})
@@ -718,7 +720,7 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 	if err := sharedSuite.cl.Delete(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svcKeep.Name, Namespace: ns}}); err != nil {
 		t.Fatalf("delete Service while dead: %v", err)
 	}
-	if err := sharedSuite.cl.Delete(ctx, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: compiler.NetworkPolicyName(svcKeep.Name), Namespace: ns}}); err != nil {
+	if err := sharedSuite.cl.Delete(ctx, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: svcKeep.Name + "-netpol", Namespace: ns}}); err != nil {
 		t.Fatalf("delete NetworkPolicy while dead: %v", err)
 	}
 	if err := sharedSuite.cl.Delete(ctx, &v1.InferenceDeployment{ObjectMeta: metav1.ObjectMeta{Name: svcDrop.Name, Namespace: ns}}); err != nil {
@@ -753,7 +755,7 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, keepKey, &corev1.Service{}); err != nil {
 			return fmt.Errorf("deleted Service not recreated: %w", err)
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(svcKeep.Name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svcKeep.Name + "-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return fmt.Errorf("deleted NetworkPolicy not recreated: %w", err)
 		}
 		val, ok := sharedSuite.metricValue(t, "inference_deployments_by_phase", map[string]string{"namespace": ns})
@@ -778,177 +780,6 @@ func TestE2E_ManagerCrashRestartDriftHealingAndLeaseRecovery(t *testing.T) {
 	if elapsed := time.Since(restartStart); elapsed > 12*time.Second {
 		t.Errorf("graceful SIGTERM Lease handoff took %s, expected fast release (<12s)", elapsed)
 	}
-}
-
-// TestE2E_HorizontalShardingAndCrossShardRoute runs TWO real compiled manager OS processes
-// simultaneously (--total-shards=2 --shard-id=-1 --enable-shard-label-filter=true --leader-elect=true)
-// with MutatingWebhook shard stamping, verifying independent per-shard Leases, exact shard ownership,
-// and cross-shard InferenceRoute backend resolution via APIReader fallback!
-func TestE2E_HorizontalShardingAndCrossShardRoute(t *testing.T) {
-	ctx := context.Background()
-	env := newEnvTestEnvironment(sharedSuite.repoRoot, true)
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("start sharded envtest: %v", err)
-	}
-	t.Cleanup(func() { _ = env.Stop() })
-
-	s := newE2EScheme()
-	cl, err := client.New(cfg, client.Options{Scheme: s})
-	if err != nil {
-		t.Fatalf("new sharded client: %v", err)
-	}
-
-	tmpDir := t.TempDir()
-	kcPath := filepath.Join(tmpDir, "kubeconfig")
-	if err := writeKubeconfig(cfg, kcPath); err != nil {
-		t.Fatalf("write sharded kubeconfig: %v", err)
-	}
-
-	const ns = "e2e-sharded"
-	if err := cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatalf("create ns: %v", err)
-	}
-
-	// Launch shard-0 (also serving admission webhooks) and shard-1 simultaneously.
-	startShard := func(podName string, withWebhook bool) {
-		mPort, err := freeTCPPort()
-		if err != nil {
-			t.Fatal(err)
-		}
-		pPort, err := freeTCPPort()
-		if err != nil {
-			t.Fatal(err)
-		}
-		mAddr := fmt.Sprintf("127.0.0.1:%d", mPort)
-		pAddr := fmt.Sprintf("127.0.0.1:%d", pPort)
-		args := []string{
-			"--kubeconfig=" + kcPath,
-			"--metrics-bind-address=" + mAddr,
-			"--health-probe-bind-address=" + pAddr,
-			"--default-epp-mode=Disabled",
-			"--default-gateway-name=ai-gateway",
-			"--shard-id=-1",
-			"--total-shards=2",
-			"--enable-shard-label-filter=true",
-			"--leader-elect=true",
-			"--leader-election-namespace=kube-system",
-		}
-		wAddr := ""
-		if withWebhook {
-			wHost := env.WebhookInstallOptions.LocalServingHost
-			wPort := env.WebhookInstallOptions.LocalServingPort
-			wAddr = wHost + ":" + strconv.Itoa(wPort)
-			args = append(args,
-				"--enable-webhooks=true",
-				"--webhook-host="+wHost,
-				"--webhook-port="+strconv.Itoa(wPort),
-				"--webhook-cert-dir="+env.WebhookInstallOptions.LocalServingCertDir,
-			)
-		}
-		proc, err := launchManagerProcess(sharedSuite.managerBin, args, []string{"POD_NAME=" + podName}, mAddr, pAddr, wAddr)
-		if err != nil {
-			t.Fatalf("launch %s: %v", podName, err)
-		}
-		t.Cleanup(func() { _ = proc.stop(syscall.SIGTERM, 10*time.Second) })
-		if err := waitManagerReady(proc, 25*time.Second); err != nil {
-			t.Fatalf("%s not ready: %v\n%s", podName, err, proc.logs.String())
-		}
-	}
-
-	startShard("inference-0", true)
-	startShard("inference-1", false)
-
-	// Verify BOTH distinct per-shard Leases are acquired (not sharing a single Lease and not using POD_NAME!).
-	if err := waitForLease(cl, "kube-system", "inference.scclabs.dev-shard-0", 20*time.Second); err != nil {
-		t.Fatalf("shard-0 Lease missing: %v", err)
-	}
-	if err := waitForLease(cl, "kube-system", "inference.scclabs.dev-shard-1", 20*time.Second); err != nil {
-		t.Fatalf("shard-1 Lease missing: %v", err)
-	}
-
-	// Create deployments spanning BOTH shard 0 and shard 1, and verify MutatingWebhook stamps shard labels.
-	var shard0Dep, shard1Dep string
-	for i := range 12 {
-		name := fmt.Sprintf("shard-svc-%d", i)
-		d := &v1.InferenceDeployment{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-			Spec: v1.InferenceDeploymentSpec{
-				Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-				Roles:           []v1.RoleSpec{{Name: "serving"}},
-				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			},
-		}
-		if err := cl.Create(ctx, d); err != nil {
-			t.Fatalf("create %s: %v", name, err)
-		}
-		shard := d.Labels[v1.LabelShard]
-		if shard != "0" && shard != "1" {
-			t.Fatalf("MutatingWebhook failed to stamp %s on %s: labels=%+v", v1.LabelShard, name, d.Labels)
-		}
-		if shard == "0" && shard0Dep == "" {
-			shard0Dep = name
-		}
-		if shard == "1" && shard1Dep == "" {
-			shard1Dep = name
-		}
-	}
-	if shard0Dep == "" || shard1Dep == "" {
-		t.Fatalf("expected deployments on both shards, got shard0=%q shard1=%q", shard0Dep, shard1Dep)
-	}
-
-	// Wait for BOTH shards to reconcile their respective deployments and mark them Ready.
-	for _, name := range []string{shard0Dep, shard1Dep} {
-		key := types.NamespacedName{Namespace: ns, Name: name}
-		eventually(t, defaultE2ETimeout, "sharded Deployment "+name+" reconciled and Ready", func() error {
-			var dep appsv1.Deployment
-			if err := cl.Get(ctx, key, &dep); err != nil {
-				return err
-			}
-			if dep.Status.ReadyReplicas == 0 {
-				dep.Status.Replicas, dep.Status.ReadyReplicas, dep.Status.UpdatedReplicas = 1, 1, 1
-				_ = cl.Status().Update(ctx, &dep)
-			}
-			var cur v1.InferenceDeployment
-			if err := cl.Get(ctx, key, &cur); err != nil {
-				return err
-			}
-			if cur.Status.Phase != v1.DeploymentPhaseReady {
-				return fmt.Errorf("phase=%q", cur.Status.Phase)
-			}
-			return nil
-		})
-	}
-
-	// Create an InferenceRoute spanning BOTH shards (one backend on shard 0, one on shard 1!)
-	// -> proves InferenceRouteDefaulter stamps shard label AND cross-shard APIReader fallback works!
-	crossShardRoute := &v1.InferenceRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "cross-shard-route", Namespace: ns},
-		Spec: v1.InferenceRouteSpec{
-			ModelNames: []string{"sharded-model"},
-			Backends: []v1.RouteBackend{
-				{DeploymentRef: v1.ObjectRef{Name: shard0Dep}, Weight: 50},
-				{DeploymentRef: v1.ObjectRef{Name: shard1Dep}, Weight: 50},
-			},
-		},
-	}
-	if err := cl.Create(ctx, crossShardRoute); err != nil {
-		t.Fatalf("create cross-shard-route: %v", err)
-	}
-	if sVal := crossShardRoute.Labels[v1.LabelShard]; sVal != "0" && sVal != "1" {
-		t.Fatalf("InferenceRouteDefaulter did not stamp shard label: labels=%+v", crossShardRoute.Labels)
-	}
-	eventually(t, defaultE2ETimeout, "cross-shard InferenceRoute reaches Ready with HTTPRoute", func() error {
-		var cur v1.InferenceRoute
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: crossShardRoute.Name}, &cur); err != nil {
-			return err
-		}
-		if cur.Status.Phase != v1.InferenceRouteReady {
-			return fmt.Errorf("phase=%q msg=%q", cur.Status.Phase, cur.Status.Message)
-		}
-		_, err := getUnstructured(ctx, cl, compiler.HTTPRouteGVK, ns, compiler.HTTPRouteName(crossShardRoute.Name))
-		return err
-	})
 }
 
 type funcModelResolver struct {

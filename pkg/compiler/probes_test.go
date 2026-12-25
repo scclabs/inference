@@ -57,7 +57,7 @@ func assertEngineHTTPProbes(t *testing.T, who string, readiness, startup *corev1
 func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	svc := baseService()
 	minRep := int32(2)
-	svc.Spec.Autoscaling.MinReplicas = &minRep
+	svc.Spec.Roles[0].Autoscaling.MinReplicas = &minRep
 	svc.Spec.Rollout = &v1.RolloutSpec{MaxSurge: 1}
 
 	for _, d := range testCompileDeployments(t, svc, ModelMountSpec{}, RenderOptions{}) {
@@ -66,7 +66,6 @@ func TestEngineProbesOnSingleNodeAndDisaggregatedDeployments(t *testing.T) {
 	}
 
 	svc = baseService()
-	svc.Spec.Autoscaling = nil
 	svc.Spec.Roles = []v1.RoleSpec{
 		{
 			Name:        "prefill",

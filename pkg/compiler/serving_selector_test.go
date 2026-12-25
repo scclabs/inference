@@ -150,7 +150,6 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 		{
 			name: "Disaggregated without router (decode entry)",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
 				svc.Spec.Roles = []v1.RoleSpec{
 					{
 						Name:        "prefill",
@@ -172,7 +171,6 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 		{
 			name: "Disaggregated with dedicated PD router",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
 				svc.Spec.Roles = []v1.RoleSpec{
 					{
 						Name:        "prefill",
@@ -199,7 +197,6 @@ func TestUserServiceAndPoolSelectServingPods(t *testing.T) {
 		{
 			name: "Serving with auxiliary Worker role",
 			mutate: func(svc *v1.InferenceDeployment) {
-				svc.Spec.Autoscaling = nil
 				svc.Spec.Roles = []v1.RoleSpec{
 					{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1},
 					{Name: "encoder", Kind: v1.RoleKindWorker, Replicas: 1},

@@ -20,18 +20,21 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestLoadConfigFileWithFlagOverrides_DurationAndPrecedence(t *testing.T) {
+func TestLoadConfigFileWithFlagOverrides_DurationArraysAndPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	yamlBody := `defaultEPPMode: Disabled
 activityProbeWindow: "7m30s"
 maxConcurrentReconciles: 16
 kubeAPIQPS: 150
+watchNamespaces: ["ns-a", "ns-b"]
+propagateLabelPrefixes: "kueue.x-k8s.io/,custom.io/"
 `
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -80,18 +83,92 @@ kubeAPIQPS: 150
 	if loaded.KubeAPIQPS != 150 {
 		t.Fatalf("kubeAPIQPS = %v, want 150", loaded.KubeAPIQPS)
 	}
+	if !slices.Equal([]string(loaded.WatchNamespaces), []string{"ns-a", "ns-b"}) {
+		t.Fatalf("watchNamespaces = %v, want [ns-a ns-b]", loaded.WatchNamespaces)
+	}
+	if !slices.Equal([]string(loaded.PropagateLabelPrefixes), []string{"kueue.x-k8s.io/", "custom.io/"}) {
+		t.Fatalf("propagateLabelPrefixes = %v, want [kueue.x-k8s.io/ custom.io/]", loaded.PropagateLabelPrefixes)
+	}
+}
+
+func TestHelmConfigMapSchemaStrictlyMatchesManagerConfig(t *testing.T) {
+	// Representative full config.yaml matching charts/inference/templates/configmap.yaml.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlBody := `metricsBindAddress: ":8080"
+metricsSecure: false
+enablePerDeploymentMetrics: false
+healthProbeBindAddress: ":8081"
+leaderElect: true
+enableWebhooks: true
+kubeAPIQPS: 100
+kubeAPIBurst: 200
+maxConcurrentReconciles: 8
+prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
+defaultEPPMode: "Dedicated"
+defaultGatewayName: "shared"
+defaultGatewayNamespace: "gateway-system"
+defaultGatewaySectionName: "https"
+defaultModelHeader: "X-Gateway-Model-Name"
+watchNamespaces: []
+enableGangIntegration: true
+enableLWSIntegration: true
+enableGatewayIntegration: true
+enableKEDAIntegration: true
+preStopHandlerMode: "sleep"
+enableHardwareFaultHealing: true
+unhealthyNodeTaints: ["nvidia.com/gpu=unhealthy","node.kubernetes.io/out-of-service"]
+enablePrometheusActivityProbe: false
+activityProbePromQL: ""
+activityProbeWindow: "5m"
+propagateLabelPrefixes: ["kueue.x-k8s.io/"]
+propagateAnnotationPrefixes: ["kueue.x-k8s.io/"]
+tenantLabelKey: ""
+spotTolerationKey: "cloud.kubernetes.io/spot"
+defaultRDMAMode: "IB"
+defaultStorageInitializerImage: ""
+omitDefaultResources: false
+defaultWorkerCPU: "8"
+defaultWorkerMemory: "32Gi"
+defaultShmSize: "8Gi"
+allowedEngineImagePrefixes: []
+allowedFetcherImagePrefixes: []
+allowedEPPImagePrefixes: []
+allowedSidecarImagePrefixes: []
+allowedPrometheusHosts: []
+allowedCSIDrivers: []
+enforceCSIDriverAllowlist: false
+allowCustomPrometheusAddress: false
+allowCustomMetricQueries: false
+allowTenantHostNetwork: false
+requireSecretMountLabel: false
+requireNonRoot: false
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	fs := flag.NewFlagSet("helm-schema", flag.ContinueOnError)
+	cfg := defaultManagerConfig()
+	var unused string
+	bindFlags(fs, &cfg, &unused)
+	loaded, err := loadConfigFileWithFlagOverrides(cfgPath, fs)
+	if err != nil {
+		t.Fatalf("Helm ConfigMap config.yaml failed strict parse: %v", err)
+	}
+	if err := validateManagerConfig(loaded); err != nil {
+		t.Fatalf("Helm ConfigMap config.yaml failed validation: %v", err)
+	}
 }
 
 func TestValidateManagerConfig(t *testing.T) {
 	base := defaultManagerConfig()
-	if id, err := validateManagerConfig(base, ""); err != nil || id != 0 {
-		t.Fatalf("default config failed: id=%d err=%v", id, err)
+	if err := validateManagerConfig(base); err != nil {
+		t.Fatalf("default config failed: err=%v", err)
 	}
 
 	cases := []struct {
 		name    string
 		mutate  func(*managerConfig)
-		podName string
 		wantErr string
 	}{
 		{
@@ -110,28 +187,6 @@ func TestValidateManagerConfig(t *testing.T) {
 			wantErr: "prestop-handler-mode",
 		},
 		{
-			name:    "total-shards zero",
-			mutate:  func(c *managerConfig) { c.TotalShards = 0 },
-			wantErr: "total-shards",
-		},
-		{
-			name:    "auto-shard missing POD_NAME ordinal",
-			mutate:  func(c *managerConfig) { c.TotalShards = 4; c.ShardID = -1 },
-			podName: "inference-7dd6944dc5-9f642",
-			wantErr: "parse ordinal",
-		},
-		{
-			name:    "auto-shard ordinal out of range",
-			mutate:  func(c *managerConfig) { c.TotalShards = 2; c.ShardID = -1 },
-			podName: "inference-3",
-			wantErr: "out of range",
-		},
-		{
-			name:    "explicit shard-id out of range",
-			mutate:  func(c *managerConfig) { c.TotalShards = 2; c.ShardID = 2 },
-			wantErr: "out of range",
-		},
-		{
 			name:    "invalid webhook port",
 			mutate:  func(c *managerConfig) { c.EnableWebhooks = true; c.WebhookPort = 70000 },
 			wantErr: "webhook-port",
@@ -147,18 +202,10 @@ func TestValidateManagerConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := defaultManagerConfig()
 			tc.mutate(&c)
-			_, err := validateManagerConfig(c, tc.podName)
+			err := validateManagerConfig(c)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
-	}
-
-	// Valid StatefulSet auto-ordinal mode.
-	sharded := defaultManagerConfig()
-	sharded.TotalShards = 4
-	sharded.ShardID = -1
-	if id, err := validateManagerConfig(sharded, "inference-2"); err != nil || id != 2 {
-		t.Fatalf("auto-shard valid case: id=%d err=%v, want 2, nil", id, err)
 	}
 }

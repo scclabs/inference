@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"slices"
-	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -46,6 +45,7 @@ import (
 const (
 	lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 	podServiceIndex             = "metadata.labels.service"
+	podNodeIndex                = "spec.nodeName"
 )
 
 // CacheConfig tunes controller-runtime informer cache scope and memory stripping.
@@ -56,11 +56,6 @@ type CacheConfig struct {
 	// WatchNamespaces restricts informer caches to these namespaces when non-empty
 	// (enabling least-privilege namespace-scoped Role deployments).
 	WatchNamespaces []string
-	// ShardID / TotalShards / EnableShardLabelFilter optionally scope CRD informers
-	// to objects carrying inference.scclabs.dev/shard=<shardID> for 100k+ linear scaling.
-	ShardID                int
-	TotalShards            int
-	EnableShardLabelFilter bool
 }
 
 // CacheOptions restricts the manager's informers to operator-managed workload
@@ -106,14 +101,6 @@ func CacheOptions(cfg CacheConfig) cache.Options {
 	if cfg.EnableNodeCache {
 		byObject[&corev1.Node{}] = cache.ByObject{
 			Transform: transformCachedNode,
-		}
-	}
-	if cfg.EnableShardLabelFilter && cfg.TotalShards > 1 {
-		req, err := labels.NewRequirement(v1.LabelShard, selection.Equals, []string{strconv.Itoa(cfg.ShardID)})
-		if err == nil {
-			shardSel := labels.NewSelector().Add(*req)
-			byObject[&v1.InferenceDeployment{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
-			byObject[&v1.InferenceRoute{}] = cache.ByObject{Label: shardSel, Transform: stripCacheMetadata}
 		}
 	}
 
@@ -369,26 +356,27 @@ func indexPodService(obj client.Object) []string {
 	return []string{pod.Namespace + "/" + svcName}
 }
 
-// workloadPodPredicate keeps PodHealthIndex continuously updated in O(1) (when non-nil)
-// while filtering reconcile wakeups to meaningful Pod health transitions.
-func workloadPodPredicate(idx *PodHealthIndex) predicate.Predicate {
+func indexPodNode(obj client.Object) []string {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod.Spec.NodeName == "" {
+		return nil
+	}
+	if !isWorkloadPod(pod) {
+		return nil
+	}
+	return []string{pod.Spec.NodeName}
+}
+
+// workloadPodPredicate filters reconcile wakeups to meaningful managed Pod health transitions.
+func workloadPodPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			if pod, ok := e.Object.(*corev1.Pod); ok {
-				idx.Upsert(pod)
-			}
 			return isWorkloadPod(e.Object)
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
-			if pod, ok := e.Object.(*corev1.Pod); ok {
-				idx.Delete(pod)
-			}
 			return isWorkloadPod(e.Object)
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			if pod, ok := e.ObjectNew.(*corev1.Pod); ok {
-				idx.Upsert(pod)
-			}
 			return isWorkloadPod(e.ObjectNew) && podHealthChanged(e.ObjectOld, e.ObjectNew)
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -451,13 +439,10 @@ func podUnschedulable(pod *corev1.Pod) (bool, string) {
 }
 
 // servicesForPod maps a Pod back to the InferenceDeployment in its namespace that
-// carries its name in LabelDeployment, filtered by horizontal shard ownership.
+// carries its name in LabelDeployment.
 func (r *InferenceDeploymentReconciler) servicesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	name := obj.GetLabels()[v1.LabelDeployment]
 	if name == "" {
-		return nil
-	}
-	if !OwnsShard(obj.GetNamespace(), name, r.ShardID, r.TotalShards) {
 		return nil
 	}
 	log := logf.FromContext(ctx)

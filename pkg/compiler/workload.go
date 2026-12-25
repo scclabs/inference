@@ -32,8 +32,7 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
-// LeaderWorkerSetName returns the primary MultiNode workload name for svc.
-func LeaderWorkerSetName(svcName string) string {
+func leaderWorkerSetName(svcName string) string {
 	return svcName + "-lws"
 }
 

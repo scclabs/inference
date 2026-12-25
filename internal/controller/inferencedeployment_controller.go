@@ -41,7 +41,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -91,9 +90,6 @@ type InferenceDeploymentReconciler struct {
 	DefaultGatewaySectionName      string
 	DefaultModelHeader             string
 	Fingerprints                   *FingerprintCache
-	PodIndex                       *PodHealthIndex
-	ShardID                        int
-	TotalShards                    int
 	DisableGangIntegration         bool
 	DisableLWSIntegration          bool
 	DisableGatewayIntegration      bool
@@ -148,9 +144,6 @@ type InferenceDeploymentReconciler struct {
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;referencegrants,verbs=get;list;watch
 
 func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if !OwnsShard(req.Namespace, req.Name, r.ShardID, r.TotalShards) {
-		return ctrl.Result{}, nil
-	}
 	log := logf.FromContext(ctx)
 
 	var svc v1.InferenceDeployment
@@ -791,36 +784,6 @@ func (r *InferenceDeploymentReconciler) reconcilePodHealthAndFaults(
 	if effectiveStopped || svc.Spec.Suspend {
 		return PodHealthSummary{}, "", nil
 	}
-
-	if r.PodIndex != nil && r.PodIndex.IsInitialized() {
-		podHealth, hostNodes := r.PodIndex.Summary(svc.Namespace, svc.Name)
-		needsHealing, nodePreempt, err := r.inspectHostNodesFast(ctx, svc, hostNodes)
-		if err != nil {
-			return PodHealthSummary{}, "", err
-		}
-		if nodePreempt {
-			podHealth.Preempting = true
-		}
-		if !needsHealing {
-			return podHealth, "", nil
-		}
-		pods, err := r.listServicePods(ctx, svc)
-		if err != nil {
-			return PodHealthSummary{}, "", err
-		}
-		isolatedCount, hwPreempt, faultSummary, err := r.reconcileHardwareFaultHealing(ctx, svc, pods)
-		if err != nil {
-			return PodHealthSummary{}, "", err
-		}
-		if isolatedCount > podHealth.IsolatedPods {
-			podHealth.IsolatedPods = isolatedCount
-		}
-		if hwPreempt {
-			podHealth.Preempting = true
-		}
-		return podHealth, faultSummary, nil
-	}
-
 	pods, err := r.listServicePods(ctx, svc)
 	if err != nil {
 		return PodHealthSummary{}, "", err
@@ -964,23 +927,35 @@ func (r *InferenceDeploymentReconciler) now() time.Time {
 	return time.Now()
 }
 
-func (r *InferenceDeploymentReconciler) servicesForNode(_ context.Context, obj client.Object) []reconcile.Request {
-	if obj == nil || r.PodIndex == nil {
+func (r *InferenceDeploymentReconciler) servicesForNode(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj == nil {
 		return nil
 	}
-	name := obj.GetName()
-	if name == "" {
+	nodeName := obj.GetName()
+	if nodeName == "" {
 		return nil
 	}
-	svcs := r.PodIndex.ServicesOnNode(name)
-	if len(svcs) == 0 {
-		return nil
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.MatchingFields{podNodeIndex: nodeName}); err != nil {
+		if !isFieldSelectorUnsupported(err) {
+			return nil
+		}
+		if err := r.List(ctx, &pods); err != nil {
+			return nil
+		}
 	}
-	reqs := make([]reconcile.Request, 0, len(svcs))
-	for _, key := range svcs {
-		if !OwnsShard(key.Namespace, key.Name, r.ShardID, r.TotalShards) {
+	seen := make(map[types.NamespacedName]struct{})
+	var reqs []reconcile.Request
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName != nodeName || !isWorkloadPod(pod) {
 			continue
 		}
+		key := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Labels[v1.LabelDeployment]}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		reqs = append(reqs, reconcile.Request{NamespacedName: key})
 	}
 	return reqs
@@ -993,6 +968,9 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podServiceIndex, indexPodService); err != nil {
 		return err
 	}
+	if err := ensureFieldIndex(mgr, &corev1.Pod{}, podNodeIndex, indexPodNode); err != nil {
+		return err
+	}
 
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
@@ -1001,27 +979,6 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 
 	if r.Fingerprints == nil {
 		r.Fingerprints = NewFingerprintCache()
-	}
-	if r.PodIndex == nil {
-		r.PodIndex = NewPodHealthIndex()
-	}
-	// RACE-04: Synchronously seed PodHealthIndex from the synced informer cache BEFORE
-	// calling MarkInitialized so startup/failover reconciles never read an empty index
-	// while initial Add event callbacks are still draining asynchronously.
-	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-		if !mgr.GetCache().WaitForCacheSync(ctx) {
-			return nil
-		}
-		var pods corev1.PodList
-		if err := mgr.GetCache().List(ctx, &pods); err == nil {
-			for i := range pods.Items {
-				r.PodIndex.Upsert(&pods.Items[i])
-			}
-			r.PodIndex.MarkInitialized()
-		}
-		return nil
-	})); err != nil {
-		return err
 	}
 
 	cleanupOnDelete := predicate.Funcs{
@@ -1041,7 +998,6 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.InferenceDeployment{}, builder.WithPredicates(
 			specOrMetaChangedPredicate(),
-			shardPredicate(r.ShardID, r.TotalShards),
 			cleanupOnDelete,
 		)).
 		Owns(&appsv1.Deployment{}, builder.WithPredicates(
@@ -1058,7 +1014,7 @@ func (r *InferenceDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error
 		)).
 		Watches(&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.servicesForPod),
-			builder.WithPredicates(workloadPodPredicate(r.PodIndex)))
+			builder.WithPredicates(workloadPodPredicate()))
 
 	if !r.DisableHardwareFaultHealing {
 		bldr = bldr.Watches(&corev1.Node{},

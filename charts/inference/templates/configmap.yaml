@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "inference.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "inference.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- if or .Values.metrics.enabled .Values.monitoring.serviceMonitor.enabled }}
+    metricsBindAddress: {{ printf ":%v" .Values.metrics.port | quote }}
+    {{- else }}
+    metricsBindAddress: "0"
+    {{- end }}
+    metricsSecure: {{ .Values.metrics.secureServing }}
+    enablePerDeploymentMetrics: {{ .Values.metrics.perDeploymentMetrics }}
+    healthProbeBindAddress: ":8081"
+    leaderElect: {{ or .Values.leaderElection (or .Values.webhook.enabled (gt (int .Values.replicas) 1)) }}
+    enableWebhooks: {{ .Values.webhook.enabled }}
+    kubeAPIQPS: {{ .Values.kubeAPI.qps }}
+    kubeAPIBurst: {{ .Values.kubeAPI.burst }}
+    maxConcurrentReconciles: {{ .Values.concurrency.maxConcurrentReconciles }}
+    prometheusAddress: {{ .Values.prometheusAddress | quote }}
+    defaultEPPMode: {{ .Values.epp.defaultMode | quote }}
+    defaultGatewayName: {{ .Values.gateway.defaultName | quote }}
+    defaultGatewayNamespace: {{ .Values.gateway.defaultNamespace | quote }}
+    defaultGatewaySectionName: {{ .Values.gateway.defaultSectionName | quote }}
+    defaultModelHeader: {{ .Values.gateway.defaultModelHeader | quote }}
+    watchNamespaces: {{ toJson (.Values.watchNamespaces | default list) }}
+    enableGangIntegration: {{ include "inference.integrationEnabled" (dict "root" . "name" "gang" "default" "true") }}
+    enableLWSIntegration: {{ include "inference.integrationEnabled" (dict "root" . "name" "lws" "default" "true") }}
+    enableGatewayIntegration: {{ include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true") }}
+    enableKEDAIntegration: {{ include "inference.integrationEnabled" (dict "root" . "name" "keda" "default" "true") }}
+    preStopHandlerMode: {{ .Values.features.preStopMode | default "sleep" | quote }}
+    enableHardwareFaultHealing: {{ .Values.features.hardwareFaultHealing.enabled }}
+    unhealthyNodeTaints: {{ toJson (.Values.features.hardwareFaultHealing.unhealthyNodeTaints | default list) }}
+    enablePrometheusActivityProbe: {{ .Values.features.activityProbe.prometheusEnabled }}
+    activityProbePromQL: {{ .Values.features.activityProbe.promQL | default "" | quote }}
+    activityProbeWindow: {{ .Values.features.activityProbe.window | default "5m" | quote }}
+    propagateLabelPrefixes: {{ toJson (.Values.propagateLabelPrefixes | default list) }}
+    propagateAnnotationPrefixes: {{ toJson (.Values.propagateAnnotationPrefixes | default list) }}
+    tenantLabelKey: {{ .Values.tenantLabelKey | default "" | quote }}
+    spotTolerationKey: {{ .Values.spotTolerationKey | default "" | quote }}
+    defaultRDMAMode: {{ .Values.defaultRDMAMode | default "IB" | quote }}
+    defaultStorageInitializerImage: {{ .Values.defaultStorageInitializerImage | default "" | quote }}
+    omitDefaultResources: {{ .Values.omitDefaultResources | default false }}
+    defaultWorkerCPU: {{ .Values.defaultWorkerCPU | default "8" | quote }}
+    defaultWorkerMemory: {{ .Values.defaultWorkerMemory | default "32Gi" | quote }}
+    defaultShmSize: {{ .Values.defaultShmSize | default "8Gi" | quote }}
+    allowedEngineImagePrefixes: {{ toJson (.Values.security.allowedEngineImagePrefixes | default list) }}
+    allowedFetcherImagePrefixes: {{ toJson (.Values.security.allowedFetcherImagePrefixes | default list) }}
+    allowedEPPImagePrefixes: {{ toJson (.Values.security.allowedEPPImagePrefixes | default list) }}
+    allowedSidecarImagePrefixes: {{ toJson (.Values.security.allowedSidecarImagePrefixes | default list) }}
+    allowedPrometheusHosts: {{ toJson (.Values.security.allowedPrometheusHosts | default list) }}
+    allowedCSIDrivers: {{ toJson (.Values.security.allowedCSIDrivers | default list) }}
+    enforceCSIDriverAllowlist: {{ .Values.security.enforceCSIDriverAllowlist | default false }}
+    allowCustomPrometheusAddress: {{ .Values.security.allowCustomPrometheusAddress | default false }}
+    allowCustomMetricQueries: {{ .Values.security.allowCustomMetricQueries | default false }}
+    allowTenantHostNetwork: {{ .Values.security.allowTenantHostNetwork | default false }}
+    requireSecretMountLabel: {{ .Values.security.requireSecretMountLabel | default false }}
+    requireNonRoot: {{ .Values.security.requireNonRoot | default false }}

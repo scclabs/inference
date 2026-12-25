@@ -149,8 +149,8 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 		t.Errorf("Volcano PodGroup minMember = %d, want 2", minMember)
 	}
 	queue, _, _ := unstructured.NestedString(pg.Object, "spec", "queue")
-	if queue != EffectiveQueueName(svc) {
-		t.Errorf("Volcano PodGroup queue = %q, want %q", queue, EffectiveQueueName(svc))
+	if queue != effectiveQueueName(svc) {
+		t.Errorf("Volcano PodGroup queue = %q, want %q", queue, effectiveQueueName(svc))
 	}
 
 	sn := baseService()
@@ -184,7 +184,6 @@ func TestGangSchedulingVolcanoAndSchedulerPlugins(t *testing.T) {
 
 func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	svc := baseService()
-	svc.Spec.Autoscaling = nil
 	svc.Spec.KVTransferBackend = "nixl-rdma"
 	svc.Spec.Roles = []v1.RoleSpec{
 		{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 2, Parallelism: &v1.ParallelismSpec{TP: 2}},
@@ -206,15 +205,15 @@ func TestDisaggregatedRouterAndPoolServices(t *testing.T) {
 	if decode.Spec.Template.Labels[v1.LabelServing] != "" {
 		t.Errorf("decode must not carry LabelServing=true when pd-router is enabled")
 	}
-	if router.Name != RoleDeploymentName(svc.Name, "pd-router", false) ||
+	if router.Name != roleDeploymentName(svc.Name, "pd-router", false) ||
 		router.Spec.Template.Labels[v1.LabelServing] != v1.LabelServingValue {
 		t.Errorf("pd-router must carry LabelServing=true: %+v", router.Spec.Template.Labels)
 	}
 
 	pdSvcs := renderRoleInternalServices(svc, BuildRolePlans(svc), RevisionHash(svc), RenderOptions{})
 	if len(pdSvcs) != 2 ||
-		pdSvcs[0].Name != RoleServiceName(svc.Name, "prefill") ||
-		pdSvcs[1].Name != RoleServiceName(svc.Name, "decode") {
+		pdSvcs[0].Name != roleServiceName(svc.Name, "prefill") ||
+		pdSvcs[1].Name != roleServiceName(svc.Name, "decode") {
 		t.Fatalf("unexpected disaggregated pool services: %+v", pdSvcs)
 	}
 }

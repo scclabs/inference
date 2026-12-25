@@ -224,10 +224,7 @@ func normalizeEngineName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
-// ValidateEngineProfileCapabilities ensures that high-level engine/cache fields are not
-// silently ignored when the selected EngineProfile does not support them and the user
-// has not explicitly overridden spec.engine.args or spec.engine.script.
-func ValidateEngineProfileCapabilities(svc *v1.InferenceDeployment, reg *EngineProfileRegistry) error {
+func validateEngineProfileCapabilities(svc *v1.InferenceDeployment, reg *EngineProfileRegistry) error {
 	if svc == nil || len(svc.Spec.Engine.Args) > 0 || strings.TrimSpace(svc.Spec.Engine.Script) != "" {
 		return nil
 	}

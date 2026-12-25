@@ -100,12 +100,20 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 				WorkloadMode: v1.RoleWorkloadSingleNode,
 				Replicas:     2,
 				Parallelism:  &v1.ParallelismSpec{TP: 2},
-			}},
-			Ports: []v1.ContainerPortSpec{{
-				Name:          "metrics",
-				ContainerPort: 9091,
-				AppProtocol:   "http",
-				Expose:        true,
+				Ports: []v1.ContainerPortSpec{{
+					Name:          "metrics",
+					ContainerPort: 9091,
+					AppProtocol:   "http",
+					Expose:        true,
+				}},
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                &minRep,
+					MaxReplicas:                8,
+					ScaleUpQueueDepthThreshold: 12,
+					CronSchedules: []v1.InferCronSchedule{{
+						Name: "overnight-peak", StartHourUTC: 22, EndHourUTC: 6, DaysOfWeek: []int32{1, 3, 5}, MinReplicas: &peakMin,
+					}},
+				},
 			}},
 			Scheduling: v1.InferSchedulingSpec{
 				// Explicit user nodeSelector must win over flavor nodeSelector (ERR-03).
@@ -138,21 +146,13 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 					EmitInferenceModelRewrite: true,
 				},
 			},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:                &minRep,
-				MaxReplicas:                8,
-				ScaleUpQueueDepthThreshold: 12,
-				CronSchedules: []v1.InferCronSchedule{{
-					Name: "overnight-peak", StartHourUTC: 22, EndHourUTC: 6, DaysOfWeek: []int32{1, 3, 5}, MinReplicas: &peakMin,
-				}},
-			},
 		},
 	}
 	if err := sharedSuite.cl.Create(ctx, svc); err != nil {
 		t.Fatalf("create InferenceDeployment: %v", err)
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
-	metricsSvcName := compiler.ExposedPortServiceName(svc.Name, "serving", true, "metrics")
+	metricsSvcName := svc.Name + "-metrics"
 
 	// Verify all rendered Kubernetes objects exist and match contracts.
 	var dep appsv1.Deployment
@@ -174,13 +174,13 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 				return err
 			}
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.PDBName(svc.Name, "serving", true)}, &policyv1.PodDisruptionBudget{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-pdb"}, &policyv1.PodDisruptionBudget{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(svc.Name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.EPPNetworkPolicyName(svc.Name)}, &networkingv1.NetworkPolicy{}); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-epp-netpol"}, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
 		for _, item := range []struct {
@@ -188,9 +188,9 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 			name string
 		}{
 			{compiler.InferencePoolGVK, compiler.InferencePoolName(svc.Name)},
-			{compiler.InferenceObjectiveGVK, compiler.InferenceObjectiveName(svc.Name)},
-			{compiler.HTTPRouteGVK, compiler.ServiceHTTPRouteName(svc.Name)},
-			{compiler.InferenceModelRewriteGVK, compiler.ServiceModelRewriteName(svc.Name)},
+			{compiler.InferenceObjectiveGVK, "iobj-" + svc.Name},
+			{compiler.HTTPRouteGVK, "ideploy-route-" + svc.Name},
+			{compiler.InferenceModelRewriteGVK, "ideploy-rewrite-" + svc.Name},
 			{compiler.VolcanoPodGroupGVK, compiler.PodGroupName(svc.Name)},
 			{compiler.ScaledObjectGVK, svc.Name + "-keda"},
 		} {
@@ -245,10 +245,10 @@ func TestE2E_SingleNodeFullLifecycleAndMetrics(t *testing.T) {
 	if err := sharedSuite.cl.Get(ctx, key, &storedSvc); err != nil {
 		t.Fatal(err)
 	}
-	if len(storedSvc.Spec.Resources) != 0 || len(storedSvc.Spec.Roles[0].Resources) != 0 ||
-		storedSvc.Spec.RDMAMode != "" || storedSvc.Status.Flavor != flavorName {
-		t.Errorf("user spec mutated or status.flavor missing: spec.resources=%+v role.resources=%+v rdmaMode=%q status.flavor=%q",
-			storedSvc.Spec.Resources, storedSvc.Spec.Roles[0].Resources, storedSvc.Spec.RDMAMode, storedSvc.Status.Flavor)
+	if len(storedSvc.Spec.Roles[0].Resources) != 0 ||
+		storedSvc.Spec.Roles[0].RDMAMode != "" || storedSvc.Status.Flavor != flavorName {
+		t.Errorf("user spec mutated or status.flavor missing: role.resources=%+v rdmaMode=%q status.flavor=%q",
+			storedSvc.Spec.Roles[0].Resources, storedSvc.Spec.Roles[0].RDMAMode, storedSvc.Status.Flavor)
 	}
 	wantMetricsURL := fmt.Sprintf("http://%s.%s.svc:9091", metricsSvcName, ns)
 	eventually(t, defaultE2ETimeout, "status.endpoints reports http, epp, and exposed metrics port", func() error {
@@ -568,12 +568,12 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 					corev1.ResourceName("rdma/hca"):       resource.MustParse("1"),
 				},
 				RDMAMode: v1.RDMAModeIB,
-			}},
-			Ports: []v1.ContainerPortSpec{{
-				Name:          "nixl",
-				ContainerPort: 29500,
-				Expose:        true,
-				ExposeTarget:  v1.PortExposeTargetAll,
+				Ports: []v1.ContainerPortSpec{{
+					Name:          "nixl",
+					ContainerPort: 29500,
+					Expose:        true,
+					ExposeTarget:  v1.PortExposeTargetAll,
+				}},
 			}},
 			Discovery: &v1.InferDiscoverySpec{HeadlessService: true, PublishNotReadyAddresses: true},
 			Scheduling: v1.InferSchedulingSpec{
@@ -586,8 +586,8 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 		t.Fatalf("create MultiNode InferenceDeployment: %v", err)
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
-	lwsName := compiler.LeaderWorkerSetName(svc.Name)
-	nixlSvcName := compiler.ExposedPortServiceName(svc.Name, "serving", true, "nixl")
+	lwsName := svc.Name + "-lws"
+	nixlSvcName := svc.Name + "-nixl"
 
 	var lws *unstructured.Unstructured
 	eventually(t, defaultE2ETimeout, "LWS + headless Service + exposed port Service + PodGroup created", func() error {
@@ -597,7 +597,7 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 			return err
 		}
 		var wSvc corev1.Service
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.WorkersHeadlessServiceName(svc.Name)}, &wSvc); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-workers"}, &wSvc); err != nil {
 			return err
 		}
 		if wSvc.Spec.ClusterIP != corev1.ClusterIPNone || !wSvc.Spec.PublishNotReadyAddresses {
@@ -661,7 +661,7 @@ func TestE2E_MultiNodeLWSAndHeadlessDiscovery(t *testing.T) {
 		}
 		var hasWorkers, hasNixl bool
 		for _, ep := range cur.Status.Endpoints {
-			if ep.Name == "workers" && ep.ServiceName == compiler.WorkersHeadlessServiceName(svc.Name) {
+			if ep.Name == "workers" && ep.ServiceName == svc.Name+"-workers" {
 				hasWorkers = true
 			}
 			if ep.Name == "nixl" && ep.ServiceName == nixlSvcName {
@@ -743,9 +743,9 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 		t.Fatalf("create Disaggregated InferenceDeployment: %v", err)
 	}
 	key := types.NamespacedName{Namespace: ns, Name: svc.Name}
-	prefillKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(svc.Name, "prefill", false)}
-	decodeLWSName := compiler.RoleLeaderWorkerSetName(svc.Name, "decode", false)
-	routerKey := types.NamespacedName{Namespace: ns, Name: compiler.RoleDeploymentName(svc.Name, "router", false)}
+	prefillKey := types.NamespacedName{Namespace: ns, Name: svc.Name + "-prefill"}
+	decodeLWSName := svc.Name + "-decode-lws"
+	routerKey := types.NamespacedName{Namespace: ns, Name: svc.Name + "-router"}
 
 	// Wait for heterogeneous workloads, KEDA ScaledObject targeting Decode LWS, and worker+EPP NetworkPolicies.
 	eventually(t, defaultE2ETimeout, "heterogeneous P/D resources created", func() error {
@@ -768,7 +768,7 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 			return fmt.Errorf("decode ScaledObject target=%s/%s", tk, tn)
 		}
 		var workerNP networkingv1.NetworkPolicy
-		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.NetworkPolicyName(svc.Name)}, &workerNP); err != nil {
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-netpol"}, &workerNP); err != nil {
 			return err
 		}
 		hasRayPort := false
@@ -780,7 +780,7 @@ func TestE2E_HeterogeneousDisaggregatedPDAndPerRoleReadiness(t *testing.T) {
 		if !hasRayPort {
 			return fmt.Errorf("disaggregated MultiNode worker NetworkPolicy missing port 6379")
 		}
-		return sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: compiler.EPPNetworkPolicyName(svc.Name)}, &networkingv1.NetworkPolicy{})
+		return sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: svc.Name + "-epp-netpol"}, &networkingv1.NetworkPolicy{})
 	})
 
 	// ERR-01: Prefill=4 (over-ready), Decode LWS=0, Router=1 -> sum=4==desired=4, MUST stay Starting!
@@ -851,14 +851,16 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "keda-race03", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving"}},
+			Engine: v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name: "serving",
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                &minRep,
+					MaxReplicas:                8,
+					ScaleUpQueueDepthThreshold: 10,
+				},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:                &minRep,
-				MaxReplicas:                8,
-				ScaleUpQueueDepthThreshold: 10,
-			},
 		},
 	}
 	if err := sharedSuite.cl.Create(ctx, svc); err != nil {
@@ -955,14 +957,16 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 	s2z := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-svc", Namespace: ns},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: e2eEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving"}},
+			Engine: v1.InferEngineSpec{Image: e2eEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name: "serving",
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:        &zero,
+					MaxReplicas:        4,
+					IdleTimeoutSeconds: 120,
+				},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:        &zero,
-				MaxReplicas:        4,
-				IdleTimeoutSeconds: 120,
-			},
 		},
 	}
 	if err := sharedSuite.cl.Create(ctx, s2z); err != nil {
@@ -970,7 +974,7 @@ func TestE2E_KEDAAutoscalingReplicaPreservationAndScaleToZero(t *testing.T) {
 	}
 	s2zKey := types.NamespacedName{Namespace: ns, Name: s2z.Name}
 	eventually(t, defaultE2ETimeout, "HTTPScaledObject created and ScaledToZero clears ReadySince", func() error {
-		if _, err := getUnstructured(ctx, sharedSuite.cl, compiler.HTTPScaledObjectGVK, ns, compiler.HTTPScaledObjectName(s2z.Name)); err != nil {
+		if _, err := getUnstructured(ctx, sharedSuite.cl, compiler.HTTPScaledObjectGVK, ns, s2z.Name+"-http-keda"); err != nil {
 			return err
 		}
 		var cur v1.InferenceDeployment

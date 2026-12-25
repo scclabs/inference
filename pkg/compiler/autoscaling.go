@@ -31,10 +31,7 @@ import (
 // when neither the manager flag nor spec.autoscaling.prometheusAddress overrides it.
 const DefaultPrometheusAddress = "http://prometheus-operated.monitoring.svc:9090"
 
-// ResolveScalingBounds computes static min/max replica bounds for KEDA ScaledObjects.
-// CronSchedules are compiled natively into KEDA cron triggers rather than mutating
-// ScaledObject bounds on controller ticks, ensuring time-invariant compilation.
-func ResolveScalingBounds(spec *v1.AutoscalingSpec) (int32, int32) {
+func resolveScalingBounds(spec *v1.AutoscalingSpec) (int32, int32) {
 	if spec == nil {
 		return 1, 1
 	}
@@ -100,7 +97,7 @@ func renderScaledObject(
 	if as == nil {
 		return nil
 	}
-	minRep, maxRep := ResolveScalingBounds(as)
+	minRep, maxRep := resolveScalingBounds(as)
 	triggers := buildKEDATriggers(svc, rp, as, defaultPromAddr, reg)
 	if len(triggers) == 0 {
 		return nil
@@ -126,7 +123,7 @@ func renderScaledObject(
 		"ScaledObject",
 		objectName,
 		svc.Namespace,
-		WorkloadLabels(svc, rp.Role),
+		workloadLabels(svc, rp.Role),
 		specMap,
 	)
 }
@@ -137,14 +134,10 @@ func IsScaleToZeroEnabled(svc *v1.InferenceDeployment) bool {
 		return false
 	}
 	as := svc.Spec.Roles[0].Autoscaling
-	if as == nil {
-		as = svc.Spec.Autoscaling
-	}
 	return as != nil && as.MinReplicas != nil && *as.MinReplicas == 0
 }
 
-// HTTPScaledObjectName returns the deterministic KEDA HTTP add-on object name.
-func HTTPScaledObjectName(svcName string) string {
+func httpScaledObjectName(svcName string) string {
 	return svcName + "-http-keda"
 }
 
@@ -161,7 +154,7 @@ func renderHTTPScaledObject(
 	if as == nil {
 		return nil
 	}
-	minRep, maxRep := ResolveScalingBounds(as)
+	minRep, maxRep := resolveScalingBounds(as)
 	if minRep > 0 {
 		return nil
 	}
@@ -205,9 +198,9 @@ func renderHTTPScaledObject(
 	return newNamespacedUnstructured(
 		"http.keda.sh/v1alpha1",
 		"HTTPScaledObject",
-		HTTPScaledObjectName(svc.Name),
+		httpScaledObjectName(svc.Name),
 		svc.Namespace,
-		WorkloadLabels(svc, roleServing),
+		workloadLabels(svc, roleServing),
 		specMap,
 	)
 }

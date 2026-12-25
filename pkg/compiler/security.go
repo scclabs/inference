@@ -102,7 +102,7 @@ func ValidateInferenceDeploymentWithOptions(
 	if err := ValidateInferenceDeployment(svc); err != nil {
 		return err
 	}
-	if err := ValidateEngineProfileCapabilities(svc, reg); err != nil {
+	if err := validateEngineProfileCapabilities(svc, reg); err != nil {
 		return err
 	}
 	if err := validateSecurityImages(svc, policy); err != nil {
@@ -183,48 +183,32 @@ func validateSecurityAutoscaling(
 	policy SecurityPolicy,
 	reg *EngineProfileRegistry,
 ) error {
-	specs := make([]struct {
-		path string
-		spec *v1.AutoscalingSpec
-	}, 0, 1+len(svc.Spec.Roles))
-	specs = append(specs, struct {
-		path string
-		spec *v1.AutoscalingSpec
-	}{"spec.autoscaling", svc.Spec.Autoscaling})
-	for i := range svc.Spec.Roles {
-		if svc.Spec.Roles[i].Autoscaling != nil {
-			specs = append(specs, struct {
-				path string
-				spec *v1.AutoscalingSpec
-			}{fmt.Sprintf("spec.roles[%d].autoscaling", i), svc.Spec.Roles[i].Autoscaling})
-		}
-	}
-
 	profile, hasProfile := resolveEngineProfile(svc, reg)
-	for _, item := range specs {
-		as := item.spec
+	for i := range svc.Spec.Roles {
+		as := svc.Spec.Roles[i].Autoscaling
 		if as == nil {
 			continue
 		}
+		fieldPath := fmt.Sprintf("spec.roles[%d].autoscaling", i)
 		if addr := strings.TrimSpace(as.PrometheusAddress); addr != "" {
 			if policy.DenyCustomPrometheusAddress {
-				return fmt.Errorf("%s.prometheusAddress is disabled by cluster security policy", item.path)
+				return fmt.Errorf("%s.prometheusAddress is disabled by cluster security policy", fieldPath)
 			}
 			if len(policy.AllowedPrometheusHosts) > 0 {
 				u, err := url.Parse(addr)
 				if err != nil || !matchesAnyExact(strings.ToLower(u.Hostname()), policy.AllowedPrometheusHosts) {
 					return fmt.Errorf("%s.prometheusAddress %q host is not in allowed Prometheus hosts",
-						item.path, as.PrometheusAddress)
+						fieldPath, as.PrometheusAddress)
 				}
 			}
 		}
 		if len(as.CustomMetricQueries) > 0 {
 			if policy.DenyCustomMetricQueries {
-				return fmt.Errorf("%s.customMetricQueries is disabled by cluster security policy", item.path)
+				return fmt.Errorf("%s.customMetricQueries is disabled by cluster security policy", fieldPath)
 			}
 			for key, q := range as.CustomMetricQueries {
-				if err := ValidateCustomMetricQuery(svc.Namespace, q); err != nil {
-					return fmt.Errorf("%s.customMetricQueries[%q]: %w", item.path, key, err)
+				if err := validateCustomMetricQuery(svc.Namespace, q); err != nil {
+					return fmt.Errorf("%s.customMetricQueries[%q]: %w", fieldPath, key, err)
 				}
 			}
 		}
@@ -233,7 +217,7 @@ func validateSecurityAutoscaling(
 			(!hasProfile || profile.DefaultKVCachePromQL == nil) {
 			return fmt.Errorf(
 				"%s.scaleUpKVCacheThresholdPercent requires customMetricQueries[\"kvCache\"] for engine %q",
-				item.path, effectiveEngineType(svc))
+				fieldPath, effectiveEngineType(svc))
 		}
 	}
 	return nil
@@ -262,11 +246,6 @@ func validateSecurityVolumes(svc *v1.InferenceDeployment, policy SecurityPolicy)
 func validateSecurityHostNetwork(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
 	if !policy.DenyTenantHostNetwork {
 		return nil
-	}
-	if strings.EqualFold(strings.TrimSpace(svc.Spec.RDMAMode), v1.RDMAModeHostNetwork) {
-		return fmt.Errorf(
-			"spec.rdmaMode=%s is forbidden by cluster security policy; use IB, Multus, or a cluster-scoped flavor",
-			v1.RDMAModeHostNetwork)
 	}
 	for i, r := range svc.Spec.Roles {
 		if strings.EqualFold(strings.TrimSpace(r.RDMAMode), v1.RDMAModeHostNetwork) {
@@ -310,7 +289,7 @@ func ValidateHTTPURLNoSSRF(raw string) error {
 		if addr.Zone() != "" {
 			return fmt.Errorf("IPv6 zone identifier in host %q is forbidden", host)
 		}
-		if IsForbiddenSSRFIP(addr.Unmap().AsSlice()) {
+		if isForbiddenSSRFIP(addr.Unmap().AsSlice()) {
 			return fmt.Errorf("non-routable or metadata IP %q is forbidden", host)
 		}
 		return nil
@@ -340,10 +319,7 @@ func isAmbiguousNumericIPv4Host(host string) bool {
 	return true
 }
 
-// IsForbiddenSSRFIP reports whether ip belongs to a loopback, unspecified, link-local,
-// multicast, CGNAT (cloud metadata), IPv6 ULA (cloud metadata), or IPv6 transition/embedded
-// address range. Used for untrusted tenant URLs (storageUri, per-CR prometheusAddress).
-func IsForbiddenSSRFIP(ip net.IP) bool {
+func isForbiddenSSRFIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
@@ -393,11 +369,7 @@ func IsForbiddenMetadataOrLoopbackIP(ip net.IP) bool {
 		ip.Equal(awsIPv6MetadataIP)
 }
 
-// ValidateCustomMetricQuery checks a PromQL query string for safety and strict namespace
-// isolation, blocking comments, single-quote/backtick/UTF-8-quoted-label bypasses,
-// negated matchers, exported_namespace, unscoped multi-selector expressions, and
-// queries that omit an explicit namespace="<namespace>" exact matcher on every selector.
-func ValidateCustomMetricQuery(namespace, query string) error {
+func validateCustomMetricQuery(namespace, query string) error {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return nil

@@ -1,7 +1,6 @@
-{{- $useStatefulSet := and (gt (int .Values.sharding.totalShards) 1) .Values.sharding.useStatefulSet }}
 inference {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 Check the operator workload and inference resources:
 
-  kubectl -n {{ .Release.Namespace }} get {{ ternary "statefulset" "deployment" $useStatefulSet }} {{ include "inference.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get deployment {{ include "inference.fullname" . }}
   kubectl get inferencedeployments.inference.scclabs.dev,inferenceroutes.inference.scclabs.dev,clusterinferenceflavors.inference.scclabs.dev -A

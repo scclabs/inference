@@ -80,6 +80,7 @@ func TestInferenceDeploymentExposeReconcileAndPrune(t *testing.T) {
 	}
 
 	// 2. Configure DefaultGatewayName -> HTTPRoute created targeting Service.
+	wantHTTPRouteName := "ideploy-route-" + svc.Name
 	r.DefaultGatewayName = "ai-gateway"
 	r.DefaultGatewayNamespace = "gateway-system"
 	r.Fingerprints.Invalidate(got.UID)
@@ -87,8 +88,8 @@ func TestInferenceDeploymentExposeReconcileAndPrune(t *testing.T) {
 		t.Fatalf("Reconcile with default gateway: %v", err)
 	}
 	_ = cl.Get(ctx, req.NamespacedName, &got)
-	if got.Status.HTTPRouteName != compiler.ServiceHTTPRouteName(svc.Name) {
-		t.Fatalf("status.httpRouteName = %q, want %q", got.Status.HTTPRouteName, compiler.ServiceHTTPRouteName(svc.Name))
+	if got.Status.HTTPRouteName != wantHTTPRouteName {
+		t.Fatalf("status.httpRouteName = %q, want %q", got.Status.HTTPRouteName, wantHTTPRouteName)
 	}
 	cond = meta.FindStatusCondition(got.Status.Conditions, condExposeReady)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "HTTPRouteSynced" {
@@ -97,9 +98,9 @@ func TestInferenceDeploymentExposeReconcileAndPrune(t *testing.T) {
 	hr := &unstructured.Unstructured{}
 	hr.SetGroupVersionKind(compiler.HTTPRouteGVK)
 	if err := cl.Get(ctx, types.NamespacedName{
-		Namespace: "ai", Name: compiler.ServiceHTTPRouteName(svc.Name),
+		Namespace: "ai", Name: wantHTTPRouteName,
 	}, hr); err != nil {
-		t.Fatalf("expected HTTPRoute %s to exist: %v", compiler.ServiceHTTPRouteName(svc.Name), err)
+		t.Fatalf("expected HTTPRoute %s to exist: %v", wantHTTPRouteName, err)
 	}
 
 	// 3. Disable spec.expose -> HTTPRoute pruned and status.httpRouteName cleared.
@@ -116,7 +117,7 @@ func TestInferenceDeploymentExposeReconcileAndPrune(t *testing.T) {
 		t.Fatalf("expected empty status.httpRouteName after disabling expose, got %q", got.Status.HTTPRouteName)
 	}
 	err := cl.Get(ctx, types.NamespacedName{
-		Namespace: "ai", Name: compiler.ServiceHTTPRouteName(svc.Name),
+		Namespace: "ai", Name: wantHTTPRouteName,
 	}, hr)
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected HTTPRoute pruned (NotFound), got err=%v", err)

@@ -54,8 +54,8 @@ func TestServiceExposeSinglePoolHTTPRouteAndPruning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Compile: %v", err)
 		}
-		if plan.HTTPRoute == nil || plan.HTTPRoute.GetName() != ServiceHTTPRouteName(svc.Name) {
-			t.Fatalf("expected HTTPRoute %s, got %+v", ServiceHTTPRouteName(svc.Name), plan.HTTPRoute)
+		if plan.HTTPRoute == nil || plan.HTTPRoute.GetName() != serviceHTTPRouteName(svc.Name) {
+			t.Fatalf("expected HTTPRoute %s, got %+v", serviceHTTPRouteName(svc.Name), plan.HTTPRoute)
 		}
 		if plan.HTTPRoute.GetAnnotations()["example.com/tier"] != "gold" {
 			t.Errorf("route annotations = %+v, want example.com/tier=gold", plan.HTTPRoute.GetAnnotations())
@@ -74,9 +74,9 @@ func TestServiceExposeSinglePoolHTTPRouteAndPruning(t *testing.T) {
 		if b0["kind"] != "InferencePool" || b0["name"] != InferencePoolName(svc.Name) {
 			t.Errorf("backendRef = %+v, want InferencePool %s", b0, InferencePoolName(svc.Name))
 		}
-		if plan.InferenceModelRewrite == nil || plan.InferenceModelRewrite.GetName() != ServiceModelRewriteName(svc.Name) {
+		if plan.InferenceModelRewrite == nil || plan.InferenceModelRewrite.GetName() != serviceModelRewriteName(svc.Name) {
 			t.Fatalf("expected InferenceModelRewrite %s, got %+v",
-				ServiceModelRewriteName(svc.Name), plan.InferenceModelRewrite)
+				serviceModelRewriteName(svc.Name), plan.InferenceModelRewrite)
 		}
 	})
 
@@ -141,10 +141,10 @@ func TestServiceExposeSinglePoolHTTPRouteAndPruning(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !slices.Contains(plan2.PruneUnstructured, UnstructuredTarget{
-			GVK: HTTPRouteGVK, Name: ServiceHTTPRouteName(svc.Name),
+			GVK: HTTPRouteGVK, Name: serviceHTTPRouteName(svc.Name),
 		}) {
 			t.Errorf("expected %s in PruneUnstructured, got %+v",
-				ServiceHTTPRouteName(svc.Name), plan2.PruneUnstructured)
+				serviceHTTPRouteName(svc.Name), plan2.PruneUnstructured)
 		}
 	})
 }
@@ -197,7 +197,7 @@ func TestCronSchedulesCompileDeterministicallyAcrossTimestamps(t *testing.T) {
 	svc := baseService()
 	peakMin := int32(4)
 	peakMax := int32(12)
-	svc.Spec.Autoscaling.CronSchedules = []v1.InferCronSchedule{
+	svc.Spec.Roles[0].Autoscaling.CronSchedules = []v1.InferCronSchedule{
 		{
 			Name:         "weekday-peak",
 			StartHourUTC: 9,

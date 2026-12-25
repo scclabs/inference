@@ -7,12 +7,12 @@ cmd/main.go, config.go         独立运行 Manager CLI 入口（支持 --config
 api/v1alpha1/                  3 个 CRD Schema（InferenceDeployment 按 types/spec/status 拆分、InferenceRoute、ClusterInferenceFlavor，内置 CEL XValidation）与 common_types.go
 pkg/spi/                       公开可插拔 SPI 接口（ModelSourceResolver、FlavorResolver、FlavorWatchProvider、FlavorLabelProvider、ActivityProbe）
 pkg/manager/                   公开可嵌入 Manager 装配助手（RegisterControllers、CacheOptions、Options）
-pkg/compiler/                  无 I/O 纯函数编译器（compile、validate、pod_builder、workload、lws_types、flavor、role_plan、resource_bill、engine_profile、llmd、gang、gateway、autoscaling、networkpolicy、pdb、probes、lifecycle、security）
+pkg/compiler/                  无 I/O 纯函数编译器（compile、validate、pod_builder、resources、volumes、scheduling、workload、lws_types、flavor、role_plan、engine_profile、llmd、gang、gateway、autoscaling、networkpolicy、pdb、probes、lifecycle、security）
 internal/adapters/             内置零外部依赖实现（builtin、activity 后台批量探针）
-internal/controller/           2 个控制器调谐器、64 分片 SIEVE 指纹缓存、64 分片 PodHealthIndex、O(1) ReferenceGrantIndex、统一 applier/status 与准入 Webhook
+internal/controller/           2 个控制器调谐器、轻量指纹缓存、原生 FieldIndexer Pod/Node 索引、O(1) ReferenceGrantIndex、统一 applier/status 与准入 Webhook
 internal/metrics/              默认低基数聚合 Prometheus 指标（inference_deployments_by_phase）与可选单实例明细指标
 config/                        Kustomize CRD、RBAC、Webhook（Validating + Mutating CA 注入）与 samples/ 清单
-charts/inference/              Helm Chart（CRD 通过 hack/sync-helm-crd.sh 自动同步，含 values-production.yaml / values-external-webhook.yaml 预设与 watchNamespaces 最小权限 RBAC）
+charts/inference/              Helm Chart（ConfigMap --config 配置化，CRD 通过 hack/sync-helm-crd.sh 自动同步，含 values-production.yaml / values-external-webhook.yaml 预设与 watchNamespaces 最小权限 RBAC）
 test/samples/                  envtest 样例与 CEL Schema 校验测试
 test/e2e/                      envtest 端到端功能、安全负向与自愈回收测试套件
 ```

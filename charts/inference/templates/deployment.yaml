@@ -1,21 +1,3 @@
-{{- $useStatefulSet := and (gt (int .Values.sharding.totalShards) 1) .Values.sharding.useStatefulSet }}
-{{- if $useStatefulSet }}
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: {{ include "inference.fullname" . }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "inference.labels" . | nindent 4 }}
-    control-plane: controller-manager
-spec:
-  serviceName: {{ include "inference.headlessServiceName" . }}
-  replicas: {{ .Values.sharding.totalShards }}
-  podManagementPolicy: Parallel
-  selector:
-    matchLabels:
-      {{- include "inference.selectorLabels" . | nindent 6 }}
-{{- else }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,7 +22,6 @@ spec:
     {{- else }}
     type: Recreate
     {{- end }}
-{{- end }}
   template:
     metadata:
       labels:
@@ -49,10 +30,11 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "inference.serviceAccountName" . }}
       securityContext:
@@ -67,137 +49,8 @@ spec:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
           args:
-            {{- if or .Values.metrics.enabled .Values.monitoring.serviceMonitor.enabled }}
-            - --metrics-bind-address=:{{ .Values.metrics.port }}
-            {{- else }}
-            - --metrics-bind-address=0
-            {{- end }}
-            - --metrics-secure={{ .Values.metrics.secureServing }}
-            - --enable-per-deployment-metrics={{ .Values.metrics.perDeploymentMetrics }}
-            - --health-probe-bind-address=:8081
-            - --leader-elect={{ or .Values.leaderElection (and (not $useStatefulSet) (or .Values.webhook.enabled (gt (int .Values.replicas) 1))) }}
-            {{- with .Values.concurrency }}
-            {{- if .maxConcurrentReconciles }}
-            - --max-concurrent-reconciles={{ .maxConcurrentReconciles }}
-            {{- end }}
-            {{- end }}
-            {{- with .Values.kubeAPI }}
-            {{- if .qps }}
-            - --kube-api-qps={{ .qps }}
-            {{- end }}
-            {{- if .burst }}
-            - --kube-api-burst={{ .burst }}
-            {{- end }}
-            {{- end }}
-            {{- if .Values.prometheusAddress }}
-            - --prometheus-address={{ .Values.prometheusAddress }}
-            {{- end }}
-            {{- if .Values.webhook.enabled }}
-            - --enable-webhooks=true
-            {{- end }}
-            - --default-epp-mode={{ .Values.epp.defaultMode }}
-            {{- with .Values.gateway }}
-            {{- if .defaultName }}
-            - --default-gateway-name={{ .defaultName }}
-            {{- end }}
-            {{- if .defaultNamespace }}
-            - --default-gateway-namespace={{ .defaultNamespace }}
-            {{- end }}
-            {{- if .defaultSectionName }}
-            - --default-gateway-section-name={{ .defaultSectionName }}
-            {{- end }}
-            {{- if .defaultModelHeader }}
-            - --default-model-header={{ .defaultModelHeader }}
-            {{- end }}
-            {{- end }}
-            {{- if $useStatefulSet }}
-            - --shard-id=-1
-            {{- else }}
-            - --shard-id={{ .Values.sharding.shardID }}
-            {{- end }}
-            - --total-shards={{ .Values.sharding.totalShards }}
-            - --enable-shard-label-filter={{ .Values.sharding.enableShardLabelFilter }}
-            {{- if .Values.watchNamespaces }}
-            - --watch-namespaces={{ join "," .Values.watchNamespaces }}
-            {{- end }}
-            - --enable-gang-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "gang" "default" "true") }}
-            - --enable-lws-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "lws" "default" "true") }}
-            - --enable-gateway-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true") }}
-            - --enable-keda-integration={{ include "inference.integrationEnabled" (dict "root" . "name" "keda" "default" "true") }}
-            {{- if .Values.features.preStopMode }}
-            - --prestop-handler-mode={{ .Values.features.preStopMode }}
-            {{- end }}
-            - --enable-hardware-fault-healing={{ .Values.features.hardwareFaultHealing.enabled }}
-            {{- if .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
-            - --unhealthy-node-taints={{ join "," .Values.features.hardwareFaultHealing.unhealthyNodeTaints }}
-            {{- end }}
-            {{- with .Values.features.activityProbe }}
-            - --enable-prometheus-activity-probe={{ .prometheusEnabled }}
-            {{- if .promQL }}
-            - --activity-probe-promql={{ .promQL }}
-            {{- end }}
-            {{- if .window }}
-            - --activity-probe-window={{ .window }}
-            {{- end }}
-            {{- end }}
-            {{- if .Values.propagateLabelPrefixes }}
-            - --propagate-label-prefixes={{ join "," .Values.propagateLabelPrefixes }}
-            {{- end }}
-            {{- if .Values.propagateAnnotationPrefixes }}
-            - --propagate-annotation-prefixes={{ join "," .Values.propagateAnnotationPrefixes }}
-            {{- end }}
-            {{- if .Values.tenantLabelKey }}
-            - --tenant-label-key={{ .Values.tenantLabelKey }}
-            {{- end }}
-            {{- if .Values.spotTolerationKey }}
-            - --spot-toleration-key={{ .Values.spotTolerationKey }}
-            {{- end }}
-            {{- if .Values.defaultRDMAMode }}
-            - --default-rdma-mode={{ .Values.defaultRDMAMode }}
-            {{- end }}
-            {{- if .Values.defaultStorageInitializerImage }}
-            - --default-storage-initializer-image={{ .Values.defaultStorageInitializerImage }}
-            {{- end }}
-            - --omit-default-resources={{ .Values.omitDefaultResources | default false }}
-            {{- if .Values.defaultWorkerCPU }}
-            - --default-worker-cpu={{ .Values.defaultWorkerCPU }}
-            {{- end }}
-            {{- if .Values.defaultWorkerMemory }}
-            - --default-worker-memory={{ .Values.defaultWorkerMemory }}
-            {{- end }}
-            {{- if .Values.defaultShmSize }}
-            - --default-shm-size={{ .Values.defaultShmSize }}
-            {{- end }}
-            {{- if .Values.security.allowedEngineImagePrefixes }}
-            - --allowed-engine-image-prefixes={{ join "," .Values.security.allowedEngineImagePrefixes }}
-            {{- end }}
-            {{- if .Values.security.allowedFetcherImagePrefixes }}
-            - --allowed-fetcher-image-prefixes={{ join "," .Values.security.allowedFetcherImagePrefixes }}
-            {{- end }}
-            {{- if .Values.security.allowedEPPImagePrefixes }}
-            - --allowed-epp-image-prefixes={{ join "," .Values.security.allowedEPPImagePrefixes }}
-            {{- end }}
-            {{- if .Values.security.allowedSidecarImagePrefixes }}
-            - --allowed-sidecar-image-prefixes={{ join "," .Values.security.allowedSidecarImagePrefixes }}
-            {{- end }}
-            {{- if .Values.security.allowedPrometheusHosts }}
-            - --allowed-prometheus-hosts={{ join "," .Values.security.allowedPrometheusHosts }}
-            {{- end }}
-            {{- if .Values.security.allowedCSIDrivers }}
-            - --allowed-csi-drivers={{ join "," .Values.security.allowedCSIDrivers }}
-            {{- end }}
-            - --enforce-csi-driver-allowlist={{ .Values.security.enforceCSIDriverAllowlist }}
-            - --allow-custom-prometheus-address={{ .Values.security.allowCustomPrometheusAddress }}
-            - --allow-custom-metric-queries={{ .Values.security.allowCustomMetricQueries }}
-            - --allow-tenant-host-network={{ .Values.security.allowTenantHostNetwork }}
-            - --require-secret-mount-label={{ .Values.security.requireSecretMountLabel }}
-            - --require-non-root={{ .Values.security.requireNonRoot | default false }}
+            - --config=/etc/inference/config.yaml
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -235,19 +88,25 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- if .Values.webhook.enabled }}
           volumeMounts:
+            - name: manager-config
+              mountPath: /etc/inference
+              readOnly: true
+            {{- if .Values.webhook.enabled }}
             - name: webhook-certs
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
-          {{- end }}
-      {{- if .Values.webhook.enabled }}
+            {{- end }}
       volumes:
+        - name: manager-config
+          configMap:
+            name: {{ include "inference.fullname" . }}-config
+        {{- if .Values.webhook.enabled }}
         - name: webhook-certs
           secret:
             secretName: {{ include "inference.fullname" . }}-webhook-server-cert
             defaultMode: 420
-      {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -260,20 +119,6 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-{{- if $useStatefulSet }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ include "inference.headlessServiceName" . }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "inference.labels" . | nindent 4 }}
-spec:
-  clusterIP: None
-  selector:
-    {{- include "inference.selectorLabels" . | nindent 6 }}
-{{- end }}
 {{- if .Values.pdb.enabled }}
 ---
 apiVersion: policy/v1

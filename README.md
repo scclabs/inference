@@ -15,9 +15,9 @@
 关键特性：
 - **统一 `roles[]` 拓扑与原生 `ResourceList`**：摒弃割裂的 `SingleNode / MultiNode / Disaggregated` 嵌套分支，以统一的 `spec.roles[]` 数组同时覆盖单机、多机分布式、异构 P/D 分离与自定义 Worker 角色；直接使用原生 Kubernetes `resources` map（`cpu`、`memory`、`nvidia.com/gpu`、`amd.com/gpu`、`rdma/hca` 等），天然兼容纯 CPU、异构加速卡及外部 Mutating Webhook 资源/GPU 注入与状态回读。
 - **可扩展引擎、原生 Sidecar 与灵活命令模式**：声明式 `EngineProfile` 注册表内置 `vllm`、`vllm-mp`、`sglang`、`triton`、`custom` 且支持宿主扩展与自省（`ListDescriptors`）；角色与辅助容器均支持 `command` / `args` 与多行 `script`（`sh -c`）互斥执行；`sidecars[]` 编译为 Kubernetes 1.29+ 原生 Sidecar（`initContainers` + `restartPolicy: Always` + `readyCheck` 映射为 `startupProbe`）。
-- **纯机制扩展与训推协同**：支持标准 K8s 子对象风格按角色定向挂载的 `volumes[]`（`persistentVolumeClaim` / `secret` / `configMap` / `emptyDir` / `csi`）、`podLabels` / `podAnnotations` 透传（含保留前缀护栏）、`ports[].expose` 按角色/Leader 直出服务与 `status.endpoints[]` 回报、`discovery.headlessService`（跨全拓扑暴露真实 GPU Worker 端点）以及 `networkPolicy.extraIngressRules`。
+- **纯机制扩展与训推协同**：支持标准 K8s 子对象风格按角色定向挂载的 `volumes[]`（`persistentVolumeClaim` / `secret` / `configMap` / `emptyDir` / `csi`）、角色级 `podLabels` / `podAnnotations` 透传（含保留前缀护栏）、`roles[].ports[].expose` 按角色/Leader 直出服务与 `status.endpoints[]` 回报、`discovery.headlessService`（跨全拓扑暴露真实 GPU Worker 端点）以及 `networkPolicy.extraIngressRules`。
 - **零外部私有耦合与可插拔 SPI**：核心仓库开箱支持 Kubernetes 原生 OCI `ImageVolume`（`modelSource.ociImage`）、直挂 `PVC`（含 `checkpointSubPath` 热切换）、中立契约 `storageUri` 与内置 `ClusterInferenceFlavor`；队列直接复用标准 `metadata.labels["kueue.x-k8s.io/queue-name"]`；外部模型目录或外部机型规格通过 `pkg/spi` 的 `ModelSourceResolver` / `FlavorResolver` 在下游 Go 宿主按需注入。
-- **可观测状态与韧性自愈**：64 分片 SIEVE 无指针 `FingerprintCache`（与心跳注解隔离）、64 分片 O(1) 增量 `PodHealthIndex`、后台批量聚合 `PrometheusActivityProbe`、零反射强类型 `LeaderWorkerSet` 与 O(1) `ReferenceGrantIndex`；输出 `startingStep` 启动细分阶段、`workerSummary` 全量 Pod 计数、分角色实时资源/GPU 回读（`status.roles[]` & `resolvedTotalGPUs`）、`status.endpoints[]` 与坏卡秒级摘流驱逐（发射标准 `SuspectedNodeFault` Warning Event）。
+- **可观测状态与韧性自愈**：带外部漂移自愈的轻量 `FingerprintCache`（与心跳注解隔离）、基于原生 `controller-runtime` `FieldIndexer` 的 Pod/Node 诊断与坏卡映射、后台批量聚合 `PrometheusActivityProbe`、零反射强类型 `LeaderWorkerSet` 与 O(1) `ReferenceGrantIndex`；输出 `startingStep` 启动细分阶段、`workerSummary` 全量 Pod 计数、分角色实时资源/GPU 回读（`status.roles[]` & `resolvedTotalGPUs`）、`status.endpoints[]` 与坏卡秒级摘流驱逐（发射标准 `SuspectedNodeFault` Warning Event）。
 
 ## 快速开始
 
@@ -31,13 +31,13 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 如需使用生产推荐配置或外部 Mutating Webhook 模式，可直接复用内置 Profile（详见 [`charts/inference/`](charts/inference/)）：
 
 ```bash
-# 生产加固配置（Webhook + Dedicated EPP + RequireNonRoot + Prometheus 闲置探测）
+# 生产加固配置（2 副本 HA + LeaderElection + PDB + Webhook Fail-Closed + RequireNonRoot + HTTPS 指标）
 helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
   --namespace inference-system --create-namespace \
   -f charts/inference/values-production.yaml \
   --set gateway.defaultName=ai-gateway --set gateway.defaultNamespace=gateway-system
 
-# 外部机型/GPU 注入 Webhook 模式（省略默认 CPU/Memory/SHM，由 Webhook 注入并回读 status）
+# 外部机型/GPU 注入 Webhook 模式（省略默认 CPU/Memory，由 Webhook 注入并回读 status）
 helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
   --namespace inference-system --create-namespace \
   -f charts/inference/values-external-webhook.yaml

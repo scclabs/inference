@@ -67,15 +67,11 @@ func HTTPRouteName(routeName string) string {
 	return "iroute-" + routeName
 }
 
-// ServiceHTTPRouteName returns the deterministic Gateway API HTTPRoute name for a
-// single-pool InferenceDeployment using spec.expose.
-func ServiceHTTPRouteName(svcName string) string {
+func serviceHTTPRouteName(svcName string) string {
 	return "ideploy-route-" + svcName
 }
 
-// ServiceModelRewriteName returns the deterministic GAIE InferenceModelRewrite name
-// for a single-pool InferenceDeployment using spec.expose.match.emitInferenceModelRewrite.
-func ServiceModelRewriteName(svcName string) string {
+func serviceModelRewriteName(svcName string) string {
 	return "ideploy-rewrite-" + svcName
 }
 
@@ -118,8 +114,7 @@ func EffectiveServiceExposeModelNames(svc *v1.InferenceDeployment) []string {
 	return out
 }
 
-// ValidateRouteMatchSpec validates path prefix and model header settings.
-func ValidateRouteMatchSpec(path string, m *v1.RouteMatchSpec) error {
+func validateRouteMatchSpec(path string, m *v1.RouteMatchSpec) error {
 	if m == nil {
 		return nil
 	}
@@ -158,8 +153,7 @@ func validateRouteAnnotations(fieldPath string, ann map[string]string) error {
 	return nil
 }
 
-// ValidateServiceExposeSpec validates InferenceDeployment.spec.expose.
-func ValidateServiceExposeSpec(expose *v1.InferExposeSpec) error {
+func validateServiceExposeSpec(expose *v1.InferExposeSpec) error {
 	if expose == nil {
 		return nil
 	}
@@ -182,7 +176,7 @@ func ValidateServiceExposeSpec(expose *v1.InferExposeSpec) error {
 	if err := validateRouteAnnotations("spec.expose.routeAnnotations", expose.RouteAnnotations); err != nil {
 		return err
 	}
-	return ValidateRouteMatchSpec("spec.expose.match", expose.Match)
+	return validateRouteMatchSpec("spec.expose.match", expose.Match)
 }
 
 // ValidateInferenceRoute checks semantic validity of an InferenceRoute spec.
@@ -198,7 +192,7 @@ func ValidateInferenceRoute(route *v1.InferenceRoute) error {
 			return fmt.Errorf("spec.modelNames[%d] %q is invalid", i, name)
 		}
 	}
-	if err := ValidateRouteMatchSpec("spec.match", route.Spec.Match); err != nil {
+	if err := validateRouteMatchSpec("spec.match", route.Spec.Match); err != nil {
 		return err
 	}
 	if err := validateRouteHostnames("spec.hostnames", route.Spec.Hostnames); err != nil {
@@ -298,8 +292,7 @@ type HTTPRouteOptions struct {
 	DefaultModelHeader        string
 }
 
-// ServiceExposeOptions configures 1:1 HTTPRoute rendering for InferenceDeployment.spec.expose.
-type ServiceExposeOptions struct {
+type serviceExposeOptions struct {
 	DefaultEPPMode            v1.EPPMode
 	BackendKind               v1.RouteBackendKind
 	DefaultGatewayName        string
@@ -464,7 +457,7 @@ func RenderHTTPRoute(route *v1.InferenceRoute, opts HTTPRouteOptions) *unstructu
 
 func renderServiceHTTPRoute(
 	svc *v1.InferenceDeployment,
-	opts ServiceExposeOptions,
+	opts serviceExposeOptions,
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
 	if svc == nil || svc.Spec.Expose == nil || !svc.Spec.Expose.Enabled ||
@@ -498,7 +491,7 @@ func renderServiceHTTPRoute(
 
 	return renderHTTPRouteObject(
 		svc.Namespace,
-		ServiceHTTPRouteName(svc.Name),
+		serviceHTTPRouteName(svc.Name),
 		map[string]any{
 			v1.LabelManagedBy:  v1.ManagedBy,
 			v1.LabelAppName:    svc.Name,

@@ -190,15 +190,19 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects InferenceDeployment with reserved podLabel prefix", func(t *testing.T) {
+	t.Run("rejects InferenceDeployment with reserved role podLabel prefix", func(t *testing.T) {
 		obj := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
 		obj.SetName("invalid-reserved-label")
-		if err := unstructured.SetNestedStringMap(obj.Object, map[string]string{
-			"inference.scclabs.dev/serving": "true",
-		}, "spec", "podLabels"); err != nil {
-			t.Fatalf("set podLabels: %v", err)
+		roles, _, err := unstructured.NestedSlice(obj.Object, "spec", "roles")
+		if err != nil || len(roles) == 0 {
+			t.Fatalf("read roles: err=%v len=%d", err, len(roles))
 		}
-		err := c.Create(ctx, obj)
+		r0 := roles[0].(map[string]any)
+		r0["podLabels"] = map[string]any{"inference.scclabs.dev/serving": "true"}
+		if err := unstructured.SetNestedSlice(obj.Object, roles, "spec", "roles"); err != nil {
+			t.Fatalf("set roles: %v", err)
+		}
+		err = c.Create(ctx, obj)
 		if !apierrors.IsInvalid(err) {
 			t.Fatalf("expected Invalid error for reserved podLabel prefix, got: %v", err)
 		}

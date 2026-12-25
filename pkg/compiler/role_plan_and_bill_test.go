@@ -126,32 +126,22 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	}
 	origCopy := userSpec.DeepCopy()
 
-	// Verify CalculateResourceBill and Compile do NOT mutate userSpec and expand flavors purely in memory.
+	// Verify BuildRolePlansWithFlavors and Compile do NOT mutate userSpec and expand flavors purely in memory.
 	flavors := map[string]FlavorSpec{
 		"gpu-l20-8x":    pFlavor,
 		"amd-mi300x-8x": dFlavor,
 	}
-	bill, err := CalculateResourceBill(userSpec, flavors)
-	if err != nil {
-		t.Fatalf("CalculateResourceBill: %v", err)
-	}
+	rolePlans := BuildRolePlansWithFlavors(userSpec, flavors, false)
 	if !reflect.DeepEqual(userSpec, origCopy) {
-		t.Fatal("CalculateResourceBill mutated caller's InferenceDeployment")
+		t.Fatal("BuildRolePlansWithFlavors mutated caller's InferenceDeployment")
 	}
-	// Desired engine Pods: 1*1 (prefill) + 2*2 (decode LWS) = 5; DesiredTotalPods includes 2 pd-router = 7.
-	if bill.DesiredPods != 5 || bill.DesiredTotalPods != 7 {
-		t.Fatalf("DesiredPods=%d DesiredTotalPods=%d, want 5 and 7", bill.DesiredPods, bill.DesiredTotalPods)
+	// Desired engine worker Pods: 1*1 (prefill) + 2*2 (decode LWS) = 5; pd-router has 2 non-engine Pods.
+	if got := ComputeDesiredPodsFromPlans(rolePlans); got != 5 {
+		t.Fatalf("ComputeDesiredPodsFromPlans = %d, want 5", got)
 	}
-	if bill.DesiredAccelerators["nvidia.com/gpu"] != 8 || bill.DesiredAccelerators["amd.com/gpu"] != 32 {
-		t.Fatalf("DesiredAccelerators = %+v, want 8 nvidia + 32 amd", bill.DesiredAccelerators)
-	}
-	// Decode maxReplicas=4 * 2 pods/group * 8 GPUs = 64 amd.com/gpu.
-	if bill.MaxAccelerators["amd.com/gpu"] != 64 || bill.MaxAccelerators["nvidia.com/gpu"] != 8 {
-		t.Fatalf("MaxAccelerators = %+v, want 8 nvidia + 64 amd", bill.MaxAccelerators)
-	}
-	// Network devices: 1*1 + 4*2 = 9 rdma/hca.
-	if bill.DesiredNetworkDevices["rdma/hca"] != 9 {
-		t.Fatalf("DesiredNetworkDevices = %+v, want 9 rdma/hca", bill.DesiredNetworkDevices)
+	if len(rolePlans) != 3 || rolePlans[1].PodsPerReplica != 2 || rolePlans[1].MaxReplicas != 4 ||
+		rolePlans[2].IsEngineWorker || rolePlans[2].DesiredReplicas != 2 {
+		t.Fatalf("unexpected RolePlans: %+v", rolePlans)
 	}
 
 	plan, err := Compile(userSpec, CompileInput{
@@ -239,15 +229,12 @@ func TestHeterogeneousDisaggregatedMultiNodeLWSAndRoleOverrides(t *testing.T) {
 	}
 }
 
-func TestCalculateResourceBillStoppedAndEngineDescriptors(t *testing.T) {
+func TestRolePlansStoppedAndEngineDescriptors(t *testing.T) {
 	dep := baseService()
 	dep.Spec.Suspend = true
-	bill, err := CalculateResourceBill(dep, nil)
-	if err != nil {
-		t.Fatalf("CalculateResourceBill stopped: %v", err)
-	}
-	if bill.DesiredPods != 0 || len(bill.DesiredAccelerators) != 0 || !bill.DesiredCPU.IsZero() {
-		t.Fatalf("stopped bill should have zero desired resources, got %+v", bill)
+	stoppedPlans := BuildRolePlans(dep)
+	if got := ComputeDesiredPodsFromPlans(stoppedPlans); got != 0 {
+		t.Fatalf("suspended role plans should have zero desired pods, got %d (%+v)", got, stoppedPlans)
 	}
 
 	reg := DefaultEngineProfileRegistry()
@@ -268,7 +255,6 @@ func TestCalculateResourceBillStoppedAndEngineDescriptors(t *testing.T) {
 	openapiDefaulted := &v1.InferenceDeployment{
 		Spec: v1.InferenceDeploymentSpec{
 			FlavorRef: &v1.TypedObjectRef{Name: "gpu-2x"},
-			Resources: testResourceList("cpu", "8", "memory", "32Gi", "nvidia.com/gpu", "1"),
 			Roles: []v1.RoleSpec{{
 				Name:      "prefill",
 				Kind:      v1.RoleKindPrefill,

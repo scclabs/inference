@@ -35,13 +35,11 @@ const (
 	labelNamespaceMetadataName = "kubernetes.io/metadata.name"
 )
 
-// NetworkPolicyName returns the deterministic worker NetworkPolicy name for svc.
-func NetworkPolicyName(svcName string) string {
+func networkPolicyName(svcName string) string {
 	return svcName + "-netpol"
 }
 
-// EPPNetworkPolicyName returns the deterministic Dedicated EPP NetworkPolicy name for svc.
-func EPPNetworkPolicyName(svcName string) string {
+func eppNetworkPolicyName(svcName string) string {
 	return svcName + "-epp-netpol"
 }
 
@@ -100,9 +98,6 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 			Port:     &p,
 		})
 	}
-	for _, ep := range svc.Spec.Ports {
-		addInternalPort(ep)
-	}
 	for _, rp := range plans {
 		for _, ep := range rp.Ports {
 			addInternalPort(ep)
@@ -137,7 +132,7 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 	}
 	// MultiNode / Disaggregated sibling pods require ephemeral intra-deployment TCP ports
 	// (Ray object-manager/workers, c10d MASTER_PORT 29500, NCCL/ZMQ, NIXL/Mooncake KV transfer).
-	if hasMultiNode || IsDisaggregatedDeployment(svc) || len(plans) > 1 {
+	if hasMultiNode || isDisaggregatedDeployment(svc) || len(plans) > 1 {
 		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
 			From: []networkingv1.NetworkPolicyPeer{intraPeer},
 		})
@@ -190,9 +185,6 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 		}
 		if extra.AllowExtraPorts {
 			addPort(corev1.ProtocolTCP, EffectiveServingPort(svc))
-			for _, ep := range svc.Spec.Ports {
-				addPort(ep.Protocol, ep.ContainerPort)
-			}
 			for _, rp := range plans {
 				for _, ep := range rp.Ports {
 					addPort(ep.Protocol, ep.ContainerPort)
@@ -217,9 +209,9 @@ func renderWorkerNetworkPolicy(svc *v1.InferenceDeployment, plans []RolePlan) *n
 
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      NetworkPolicyName(svc.Name),
+			Name:      networkPolicyName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    WorkloadLabels(svc, roleServing),
+			Labels:    workloadLabels(svc, roleServing),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			// Strictly exclude role=epp so Dedicated EPP gRPC port 9002 is never blocked
@@ -276,9 +268,9 @@ func renderEPPNetworkPolicy(svc *v1.InferenceDeployment) *networkingv1.NetworkPo
 	}
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      EPPNetworkPolicyName(svc.Name),
+			Name:      eppNetworkPolicyName(svc.Name),
 			Namespace: svc.Namespace,
-			Labels:    WorkloadLabels(svc, roleEPP),
+			Labels:    workloadLabels(svc, roleEPP),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{

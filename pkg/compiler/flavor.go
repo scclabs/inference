@@ -87,14 +87,10 @@ func FlavorFromClusterInferenceFlavor(f *v1.ClusterInferenceFlavor) (FlavorSpec,
 }
 
 func mergeRoleResourcesWithFlavor(
-	specRes corev1.ResourceList,
 	roleRes corev1.ResourceList,
 	flavor *FlavorSpec,
 ) corev1.ResourceList {
-	out := make(corev1.ResourceList, len(specRes)+len(roleRes)+4)
-	for k, q := range specRes {
-		out[k] = q.DeepCopy()
-	}
+	out := make(corev1.ResourceList, len(roleRes)+4)
 	for k, q := range roleRes {
 		out[k] = q.DeepCopy()
 	}
@@ -109,9 +105,9 @@ func mergeRoleResourcesWithFlavor(
 				}
 			}
 		}
-		if flavorFabName, _ := PrimaryFabric(flavor.Resources); flavorFabName != "" {
+		if flavorFabName, _ := primaryFabric(flavor.Resources); flavorFabName != "" {
 			for k := range out {
-				if IsFabricResourceName(string(k)) {
+				if isFabricResourceName(string(k)) {
 					delete(out, k)
 				}
 			}

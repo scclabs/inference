@@ -365,7 +365,7 @@ type RoleSpec struct {
 	// +optional
 	WorkingDir string `json:"workingDir,omitempty"`
 
-	// Resources merges per-role Kubernetes ResourceList keys over spec.resources and renders
+	// Resources merges per-role Kubernetes ResourceList keys over flavor resources and renders
 	// symmetrically into container Requests == Limits (Guaranteed QoS).
 	// Omitting accelerator keys creates a CPU-only role unless flavorRef or an external webhook supplies them.
 	// +kubebuilder:validation:MaxProperties=12
@@ -381,11 +381,11 @@ type RoleSpec struct {
 	// +optional
 	ShmRatio string `json:"shmRatio,omitempty"`
 
-	// RDMA explicitly enables or disables high-speed fabric attachment for this role, overriding spec.rdma.
+	// RDMA explicitly enables or disables high-speed fabric attachment for this role.
 	// +optional
 	RDMA *bool `json:"rdma,omitempty"`
 
-	// RDMAMode selects IB (default), Multus, or HostNetwork for this role (overrides spec.rdmaMode).
+	// RDMAMode selects IB (default), Multus, or HostNetwork for this role.
 	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
 	// +optional
 	RDMAMode string `json:"rdmaMode,omitempty"`
@@ -442,40 +442,40 @@ func (r RoleSpec) EffectiveKind() RoleKind {
 	return r.Kind
 }
 
-// InitContainerSpec defines a restricted pre-start container sharing the role's volumes.
+// AuxContainerSpec defines common fields shared by restricted init containers and native sidecars.
 // Non-privileged security context (AllowPrivilegeEscalation=false, RunAsNonRoot=true,
 // Capabilities.Drop=["ALL"], Seccomp=RuntimeDefault) is enforced unconditionally.
-// +kubebuilder:validation:XValidation:rule="!(self.name in ['engine', 'model-fetcher'])",message="initContainer.name collides with a reserved operator container name"
-// +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="initContainer.leaderOnly and initContainer.roles are mutually exclusive"
-// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="initContainer.script is mutually exclusive with initContainer.command and initContainer.args"
-// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="initContainer.resources entries must be > 0 and cannot request hugepages-*"
-// +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each initContainer.envFrom entry must set exactly one of configMapRef or secretRef"
-type InitContainerSpec struct {
-	// Name identifies the init container within the pod.
+// +kubebuilder:validation:XValidation:rule="!(self.name in ['engine', 'model-fetcher'])",message="auxiliary container name collides with a reserved operator container name"
+// +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="leaderOnly and roles are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="script is mutually exclusive with command and args"
+// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="resources entries must be > 0 and cannot request hugepages-*"
+// +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each envFrom entry must set exactly one of configMapRef or secretRef"
+type AuxContainerSpec struct {
+	// Name identifies the auxiliary container within the pod.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
-	// Image is the container image for the init container.
+	// Image is the container image for the auxiliary container.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	Image string `json:"image"`
-	// Command sets Kubernetes-native exec argv for the init container. Mutually exclusive with script.
+	// Command sets Kubernetes-native exec argv. Mutually exclusive with script.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Command []string `json:"command,omitempty"`
-	// Args sets Kubernetes-native exec args for the init container. Mutually exclusive with script.
+	// Args sets Kubernetes-native exec args. Mutually exclusive with script.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=128
 	// +optional
 	Args []string `json:"args,omitempty"`
-	// Script runs a non-login POSIX shell script for the init container. Mutually exclusive with command/args.
+	// Script runs a non-login POSIX shell script. Mutually exclusive with command/args.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
 	// +optional
 	Script string `json:"script,omitempty"`
-	// Env injects extra environment variables into the init container.
+	// Env injects extra environment variables into the container.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
@@ -485,7 +485,7 @@ type InitContainerSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
-	// Resources sets symmetric Requests == Limits for the init container (cannot request accelerators/fabric).
+	// Resources sets symmetric Requests == Limits (cannot request accelerators/fabric).
 	// +kubebuilder:validation:MaxProperties=6
 	// +optional
 	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
@@ -493,84 +493,32 @@ type InitContainerSpec struct {
 	// +kubebuilder:default=true
 	// +optional
 	ShareModelVolume *bool `json:"shareModelVolume,omitempty"`
-	// LeaderOnly runs this init container only on LWS leader Pods (or SingleNode Pods). Mutually exclusive with roles.
+	// LeaderOnly runs this container only on LWS leader Pods (or SingleNode Pods). Mutually exclusive with roles.
 	// +optional
 	LeaderOnly bool `json:"leaderOnly,omitempty"`
-	// Roles restricts this init container to the listed role names in spec.roles[]. Mutually exclusive with leaderOnly.
+	// Roles restricts this container to the listed role names in spec.roles[]. Mutually exclusive with leaderOnly.
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Roles []string `json:"roles,omitempty"`
 }
 
+// InitContainerSpec defines a restricted pre-start container sharing the role's volumes.
+type InitContainerSpec = AuxContainerSpec
+
 // SidecarSpec defines a restricted Kubernetes native sidecar container (initContainer with
 // restartPolicy=Always) running alongside engine workers (e.g. dynamic LoRA syncer, weight streamer).
-// Non-privileged security context is enforced unconditionally.
-// +kubebuilder:validation:XValidation:rule="!(self.name in ['engine', 'model-fetcher'])",message="sidecar.name collides with a reserved operator container name"
-// +kubebuilder:validation:XValidation:rule="!(has(self.leaderOnly) && self.leaderOnly && has(self.roles) && size(self.roles) > 0)",message="sidecar.leaderOnly and sidecar.roles are mutually exclusive"
-// +kubebuilder:validation:XValidation:rule="!(has(self.script) && size(self.script) > 0 && ((has(self.command) && size(self.command) > 0) || (has(self.args) && size(self.args) > 0)))",message="sidecar.script is mutually exclusive with sidecar.command and sidecar.args"
-// +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-') && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity('0')) > 0))",message="sidecar.resources entries must be > 0 and cannot request hugepages-*"
-// +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each sidecar.envFrom entry must set exactly one of configMapRef or secretRef"
 type SidecarSpec struct {
-	// Name identifies the sidecar container within the pod.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Name string `json:"name"`
-	// Image is the container image for the sidecar.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=512
-	Image string `json:"image"`
-	// Command sets Kubernetes-native exec argv for the sidecar. Mutually exclusive with script.
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=64
-	// +optional
-	Command []string `json:"command,omitempty"`
-	// Args sets Kubernetes-native exec args for the sidecar. Mutually exclusive with script.
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=128
-	// +optional
-	Args []string `json:"args,omitempty"`
-	// Script runs a non-login POSIX shell script for the sidecar. Mutually exclusive with command/args.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=65536
-	// +optional
-	Script string `json:"script,omitempty"`
+	AuxContainerSpec `json:",inline"`
 	// Ports optionally exposes ports served by the sidecar.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Ports []ContainerPortSpec `json:"ports,omitempty"`
-	// Env injects extra environment variables into the sidecar container.
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=64
-	// +optional
-	Env []corev1.EnvVar `json:"env,omitempty"`
-	// EnvFrom populates environment variables from ConfigMaps or Secrets.
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	EnvFrom []corev1.EnvFromSource `json:"envFrom,omitempty"`
-	// Resources sets symmetric Requests == Limits for the sidecar (cannot request accelerators/fabric).
-	// +kubebuilder:validation:MaxProperties=6
-	// +optional
-	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
 	// ReadyCheck renders as the native sidecar's startupProbe so the engine container starts only after readiness.
 	// +optional
 	ReadyCheck *ReadyCheckSpec `json:"readyCheck,omitempty"`
-	// ShareModelVolume mounts the resolved /models weight volume (read-only) and role volumes when true (default true).
-	// +kubebuilder:default=true
-	// +optional
-	ShareModelVolume *bool `json:"shareModelVolume,omitempty"`
-	// LeaderOnly runs this sidecar only on LWS leader Pods (or SingleNode Pods). Mutually exclusive with roles.
-	// +optional
-	LeaderOnly bool `json:"leaderOnly,omitempty"`
-	// Roles restricts this sidecar to the listed role names in spec.roles[]. Mutually exclusive with leaderOnly.
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=8
-	// +optional
-	Roles []string `json:"roles,omitempty"`
 }
 
 // InferVolume defines a controlled volume mount attached to all engine roles or scoped to specific roles.
@@ -1056,63 +1004,21 @@ type InferenceDeploymentSpec struct {
 	// Roles defines the workload topology (1-8 roles). Single-node and multi-node deployments
 	// typically declare 1 Serving role; disaggregated P/D or multimodal E/P/D deployments declare
 	// multiple heterogeneous roles (Prefill, Decode, Router, Worker).
+	// Per-role compute resources, RDMA, ports, podLabels/podAnnotations, and autoscaling live on each role.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=8
 	Roles []RoleSpec `json:"roles"`
 
-	// Resources defines default Kubernetes-native ResourceList keys inherited and merged by
-	// engine worker roles (rendered symmetrically Requests == Limits for Guaranteed QoS).
-	// +kubebuilder:validation:MaxProperties=12
-	// +optional
-	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
-
-	// ResourceClaimTemplateName wires a default Kubernetes DRA ResourceClaimTemplate onto engine worker Pods.
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
-
-	// ShmRatio sets default /dev/shm size relative to Memory (default "0.5").
-	// +optional
-	ShmRatio string `json:"shmRatio,omitempty"`
-
-	// RDMA explicitly enables or disables default high-speed fabric attachment for engine worker roles.
-	// +optional
-	RDMA *bool `json:"rdma,omitempty"`
-
-	// RDMAMode selects default IB (default), Multus, or HostNetwork mode for fabric attachment.
-	// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
-	// +optional
-	RDMAMode string `json:"rdmaMode,omitempty"`
-
 	// KVTransferBackend sets the P/D KV-cache transfer backend (e.g. "nixl-rdma" or "mooncake-rdma").
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	KVTransferBackend string `json:"kvTransferBackend,omitempty"`
 
-	// PodLabels attaches shared custom labels to all rendered workload Pods
-	// (e.g. external Mutating Webhook selectors). Reserved prefixes are forbidden.
-	// +kubebuilder:validation:MaxProperties=32
-	// +optional
-	PodLabels map[string]string `json:"podLabels,omitempty"`
-
-	// PodAnnotations attaches shared custom annotations to all rendered workload Pods
-	// (e.g. Multus CNI annotations). Reserved prefixes are forbidden.
-	// +kubebuilder:validation:MaxProperties=32
-	// +optional
-	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
-
 	// SecurityContext configures safe pod-level UID/GID/FSGroup/RunAsNonRoot identity controls.
 	// +optional
 	SecurityContext *PodSecurityContextSpec `json:"securityContext,omitempty"`
-
-	// Ports exposes additional ports on all engine worker roles and optionally creates Services.
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=16
-	// +optional
-	Ports []ContainerPortSpec `json:"ports,omitempty"`
 
 	// Volumes mounts PVCs, Secrets, ConfigMaps, EmptyDir, or inline CSI volumes into all or selected roles.
 	// +listType=map
@@ -1147,11 +1053,6 @@ type InferenceDeploymentSpec struct {
 	// RoutingAndCache configures llm-d EPP, InferenceObjective SLO/priority, and KV caching.
 	// +optional
 	RoutingAndCache RoutingAndCacheSpec `json:"routingAndCache,omitempty"`
-
-	// Autoscaling configures KEDA scaling for single-role deployments (for multi-role deployments,
-	// configure spec.roles[].autoscaling per role).
-	// +optional
-	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
 
 	// Rollout configures declarative Deployment RollingUpdate bounds.
 	// +optional

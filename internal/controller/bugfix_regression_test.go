@@ -52,7 +52,7 @@ func TestUnownedPDRouterCleanupSkipsForeignDeployment(t *testing.T) {
 			Roles:  []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
 		},
 	}
-	foreignRouterName := compiler.RoleDeploymentName("llm", "pd-router", false)
+	foreignRouterName := svc.Name + "-pd-router"
 	foreignRouter := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      foreignRouterName,

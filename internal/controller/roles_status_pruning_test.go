@@ -118,11 +118,11 @@ func TestLiveWebhookResourceReadbackIntoStatusRolesAndTotalGPUs(t *testing.T) {
 			Spec: v1.InferenceDeploymentSpec{
 				Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage},
 				RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-				PodLabels:       map[string]string{"gpu-pool.example.com/profile": "h200-4x"},
 				Roles: []v1.RoleSpec{{
-					Name:     "serving",
-					Kind:     v1.RoleKindServing,
-					Replicas: 2,
+					Name:      "serving",
+					Kind:      v1.RoleKindServing,
+					Replicas:  2,
+					PodLabels: map[string]string{"gpu-pool.example.com/profile": "h200-4x"},
 				}},
 			},
 		}
@@ -212,9 +212,8 @@ func TestLiveWebhookResourceReadbackIntoStatusRolesAndTotalGPUs(t *testing.T) {
 			t.Fatalf("status.roles[0].resources = %+v, want cpu=32 mem=256Gi gpu=4", rs.Resources)
 		}
 		// User spec MUST remain untouched.
-		if len(got.Spec.Resources) != 0 || len(got.Spec.Roles[0].Resources) != 0 {
-			t.Fatalf("user spec was mutated: spec.resources=%+v role.resources=%+v",
-				got.Spec.Resources, got.Spec.Roles[0].Resources)
+		if len(got.Spec.Roles[0].Resources) != 0 {
+			t.Fatalf("user spec was mutated: role.resources=%+v", got.Spec.Roles[0].Resources)
 		}
 	})
 
@@ -259,7 +258,7 @@ func TestLiveWebhookResourceReadbackIntoStatusRolesAndTotalGPUs(t *testing.T) {
 
 		lws := &unstructured.Unstructured{}
 		lws.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
-		lwsKey := types.NamespacedName{Namespace: "ai", Name: compiler.LeaderWorkerSetName(svc.Name)}
+		lwsKey := types.NamespacedName{Namespace: "ai", Name: svc.Name + "-lws"}
 		if err := cl.Get(ctx, lwsKey, lws); err != nil {
 			t.Fatalf("get LWS: %v", err)
 		}
@@ -306,6 +305,12 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 	ctx := context.Background()
 	s := newRolesStatusScheme(t)
 
+	metricsPort := []v1.ContainerPortSpec{{
+		Name:          "metrics",
+		ContainerPort: 9091,
+		AppProtocol:   "http",
+		Expose:        true,
+	}}
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "coldstart-pd",
@@ -317,15 +322,11 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 			Engine:          v1.InferEngineSpec{Type: v1.EngineVLLM, Image: testEngineImage, ServingPort: 8080},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDedicated},
 			Discovery:       &v1.InferDiscoverySpec{HeadlessService: true},
-			Ports: []v1.ContainerPortSpec{{
-				Name:          "metrics",
-				ContainerPort: 9091,
-				AppProtocol:   "http",
-				Expose:        true,
-			}},
 			Sidecars: []v1.SidecarSpec{{
-				Name:  "lora-sync",
-				Image: "ghcr.io/example/lora-sync:v1",
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:  "lora-sync",
+					Image: "ghcr.io/example/lora-sync:v1",
+				},
 				Ports: []v1.ContainerPortSpec{{
 					Name:          "lora-ctl",
 					ContainerPort: 9100,
@@ -334,8 +335,8 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 				}},
 			}},
 			Roles: []v1.RoleSpec{
-				{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1},
-				{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 2},
+				{Name: "prefill", Kind: v1.RoleKindPrefill, Replicas: 1, Ports: metricsPort},
+				{Name: "decode", Kind: v1.RoleKindDecode, Replicas: 2, Ports: metricsPort},
 			},
 		},
 	}
@@ -380,28 +381,27 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(svc, eppPod, termPod, podPrefill, podDecode0, podDecode1).
+		WithIndex(&corev1.Pod{}, podServiceIndex, indexPodService).
 		WithStatusSubresource(svc).
 		Build()
 
-	podIdx := NewPodHealthIndex()
-	upsertTransformed := func(p *corev1.Pod) {
-		out, err := transformCachedPod(p.DeepCopy())
-		if err != nil {
-			t.Fatalf("transformCachedPod(%s): %v", p.Name, err)
+	updatePod := func(p *corev1.Pod) {
+		t.Helper()
+		desiredStatus := p.Status
+		if err := cl.Update(ctx, p); err != nil {
+			t.Fatalf("update pod %s spec: %v", p.Name, err)
 		}
-		podIdx.Upsert(out.(*corev1.Pod))
+		p.Status = desiredStatus
+		if err := cl.Status().Update(ctx, p); err != nil {
+			t.Fatalf("update pod %s status: %v", p.Name, err)
+		}
 	}
-	for _, p := range []*corev1.Pod{eppPod, termPod, podPrefill, podDecode0, podDecode1} {
-		upsertTransformed(p)
-	}
-	podIdx.MarkInitialized()
 
 	r := &InferenceDeploymentReconciler{
 		Client:                      cl,
 		APIReader:                   cl,
 		Scheme:                      s,
 		Fingerprints:                NewFingerprintCache(),
-		PodIndex:                    podIdx,
 		DisableKEDAIntegration:      true,
 		DisableGangIntegration:      true,
 		DisableHardwareFaultHealing: true,
@@ -469,7 +469,7 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 		Name:  "engine",
 		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
 	}}
-	upsertTransformed(podPrefill)
+	updatePod(podPrefill)
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("reconcile step PullingImage: %v", err)
 	}
@@ -481,7 +481,7 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 	// 3. decode-1 moves to Running (not Ready), prefill still ContainerCreating -> MountingStorage wins (rank 3 < rank 4).
 	podDecode1.Status.Phase = corev1.PodRunning
 	podDecode1.Status.ContainerStatuses = nil
-	upsertTransformed(podDecode1)
+	updatePod(podDecode1)
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("reconcile step MountingStorage: %v", err)
 	}
@@ -493,7 +493,7 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 	// 4. prefill becomes Running (not Ready) -> StartingContainers; workerSummary shows Running=3, Ready=1.
 	podPrefill.Status.Phase = corev1.PodRunning
 	podPrefill.Status.ContainerStatuses = nil
-	upsertTransformed(podPrefill)
+	updatePod(podPrefill)
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("reconcile step StartingContainers: %v", err)
 	}
@@ -506,8 +506,16 @@ func TestStatusStartingStepWorkerSummaryAndEndpoints(t *testing.T) {
 		t.Fatalf("workerSummary = %+v, want %+v", got.Status.WorkerSummary, wantWSRunning)
 	}
 
-	// 5. Verify non-indexed DiagnoseServicePods produces identical StartingStep and WorkerSummary.
-	directSummary := DiagnoseServicePods([]corev1.Pod{*eppPod, *termPod, *podPrefill, *podDecode0, *podDecode1})
+	// 5. Verify transformCachedPod-stripped Pods produce identical StartingStep and WorkerSummary.
+	strippedPods := make([]corev1.Pod, 0, 5)
+	for _, p := range []*corev1.Pod{eppPod, termPod, podPrefill, podDecode0, podDecode1} {
+		out, err := transformCachedPod(p.DeepCopy())
+		if err != nil {
+			t.Fatalf("transformCachedPod(%s): %v", p.Name, err)
+		}
+		strippedPods = append(strippedPods, *out.(*corev1.Pod))
+	}
+	directSummary := DiagnoseServicePods(strippedPods)
 	if directSummary.StartingStep != v1.StepStartingContainers || directSummary.WorkerSummary == nil || *directSummary.WorkerSummary != wantWSRunning {
 		t.Fatalf("DiagnoseServicePods mismatch: step=%q ws=%+v", directSummary.StartingStep, directSummary.WorkerSummary)
 	}
@@ -640,7 +648,7 @@ func TestDynamicRoleRemovalRenameOrphanPruning(t *testing.T) {
 		}
 	}
 	for _, role := range []string{"prefill", "decode", "encoder", "multi", "router"} {
-		pdbName := compiler.PDBName(svc.Name, role, false)
+		pdbName := svc.Name + "-" + role + "-pdb"
 		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: pdbName}, &policyv1.PodDisruptionBudget{}); err != nil {
 			t.Fatalf("expected PDB %s: %v", pdbName, err)
 		}
@@ -685,7 +693,7 @@ func TestDynamicRoleRemovalRenameOrphanPruning(t *testing.T) {
 		}
 	}
 	for _, role := range []string{"encoder", "multi", "router"} {
-		pdbName := compiler.PDBName(svc.Name, role, false)
+		pdbName := svc.Name + "-" + role + "-pdb"
 		if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: pdbName}, &policyv1.PodDisruptionBudget{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected orphan PDB %s pruned (NotFound), got err=%v", pdbName, err)
 		}
@@ -706,7 +714,7 @@ func TestDynamicRoleRemovalRenameOrphanPruning(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: "dyn-roles-vision"}, &corev1.Service{}); err != nil {
 		t.Fatalf("expected renamed role Service dyn-roles-vision: %v", err)
 	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: compiler.PDBName(svc.Name, "vision", false)}, &policyv1.PodDisruptionBudget{}); err != nil {
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "ai", Name: svc.Name + "-vision-pdb"}, &policyv1.PodDisruptionBudget{}); err != nil {
 		t.Fatalf("expected renamed role PDB dyn-roles-vision-pdb: %v", err)
 	}
 }

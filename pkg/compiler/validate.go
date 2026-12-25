@@ -61,21 +61,7 @@ func ValidateInferenceDeployment(svc *v1.InferenceDeployment) error {
 	if err := validateEngineSpec(&svc.Spec.Engine); err != nil {
 		return err
 	}
-	if err := validatePodMetadata("spec", svc.Spec.PodLabels, svc.Spec.PodAnnotations); err != nil {
-		return err
-	}
 	if err := validatePodSecurityContext(svc.Spec.SecurityContext); err != nil {
-		return err
-	}
-	if err := validateResourceList("spec.resources", svc.Spec.Resources, false); err != nil {
-		return err
-	}
-	if svc.Spec.ShmRatio != "" {
-		if err := validateShmRatio(svc.Spec.ShmRatio); err != nil {
-			return fmt.Errorf("spec.shmRatio: %w", err)
-		}
-	}
-	if err := validateRDMAMode("spec.rdmaMode", svc.Spec.RDMAMode); err != nil {
 		return err
 	}
 	roleNames, err := validateRoles(svc)
@@ -97,7 +83,7 @@ func ValidateInferenceDeployment(svc *v1.InferenceDeployment) error {
 	if err := validateNetworkPolicySpec(svc.Spec.NetworkPolicy); err != nil {
 		return err
 	}
-	if err := ValidateServiceExposeSpec(svc.Spec.Expose); err != nil {
+	if err := validateServiceExposeSpec(svc.Spec.Expose); err != nil {
 		return err
 	}
 	return validateAutoscaling(svc)
@@ -313,7 +299,7 @@ func validateWorkingDir(fieldPath, dir string) error {
 }
 
 func isRestrictedAuxResourceName(name string) bool {
-	return IsAcceleratorResourceName(name) || IsFabricResourceName(name)
+	return IsAcceleratorResourceName(name) || isFabricResourceName(name)
 }
 
 func validateShmRatio(raw string) error {
@@ -369,9 +355,6 @@ func validatePortList(
 
 func validateDeploymentPorts(svc *v1.InferenceDeployment) error {
 	servingPort := EffectiveServingPort(svc)
-	if err := validatePortList("spec.ports", svc.Spec.Ports, servingPort, true); err != nil {
-		return err
-	}
 	for i := range svc.Spec.Roles {
 		fieldPath := fmt.Sprintf("spec.roles[%d].ports", i)
 		if err := validatePortList(fieldPath, svc.Spec.Roles[i].Ports, servingPort, true); err != nil {
@@ -387,18 +370,15 @@ func validateAuxiliaryContainers(svc *v1.InferenceDeployment, roleNames map[stri
 		"model-fetcher":     {},
 	}
 	for i := range svc.Spec.InitContainers {
-		ic := &svc.Spec.InitContainers[i]
 		p := fmt.Sprintf("spec.initContainers[%d]", i)
-		if err := validateAuxContainerCommon(p, ic.Name, ic.Image, ic.Command, ic.Args, ic.Script,
-			ic.Resources, ic.EnvFrom, ic.LeaderOnly, ic.Roles, roleNames, seenContainers); err != nil {
+		if err := validateAuxContainerCommon(p, &svc.Spec.InitContainers[i], roleNames, seenContainers); err != nil {
 			return err
 		}
 	}
 	for i := range svc.Spec.Sidecars {
 		sc := &svc.Spec.Sidecars[i]
 		p := fmt.Sprintf("spec.sidecars[%d]", i)
-		if err := validateAuxContainerCommon(p, sc.Name, sc.Image, sc.Command, sc.Args, sc.Script,
-			sc.Resources, sc.EnvFrom, sc.LeaderOnly, sc.Roles, roleNames, seenContainers); err != nil {
+		if err := validateAuxContainerCommon(p, &sc.AuxContainerSpec, roleNames, seenContainers); err != nil {
 			return err
 		}
 		if err := validatePortList(p+".ports", sc.Ports, EffectiveServingPort(svc), false); err != nil {
@@ -412,17 +392,12 @@ func validateAuxiliaryContainers(svc *v1.InferenceDeployment, roleNames map[stri
 }
 
 func validateAuxContainerCommon(
-	prefix, name, image string,
-	cmd, args []string,
-	script string,
-	res corev1.ResourceList,
-	envFrom []corev1.EnvFromSource,
-	leaderOnly bool,
-	roles []string,
+	prefix string,
+	aux *v1.AuxContainerSpec,
 	roleNames map[string]struct{},
 	seen map[string]struct{},
 ) error {
-	trimmedName := strings.TrimSpace(name)
+	trimmedName := strings.TrimSpace(aux.Name)
 	if trimmedName == "" {
 		return fmt.Errorf("%s.name must not be empty", prefix)
 	}
@@ -430,24 +405,24 @@ func validateAuxContainerCommon(
 		return fmt.Errorf("%s.name %q collides with an existing container name", prefix, trimmedName)
 	}
 	seen[trimmedName] = struct{}{}
-	if strings.TrimSpace(image) == "" {
+	if strings.TrimSpace(aux.Image) == "" {
 		return fmt.Errorf("%s.image must not be empty", prefix)
 	}
-	if leaderOnly && len(roles) > 0 {
+	if aux.LeaderOnly && len(aux.Roles) > 0 {
 		return fmt.Errorf("%s.leaderOnly and roles are mutually exclusive", prefix)
 	}
-	for j, r := range roles {
+	for j, r := range aux.Roles {
 		if _, ok := roleNames[strings.TrimSpace(r)]; !ok {
 			return fmt.Errorf("%s.roles[%d] %q does not match any defined spec.roles[].name", prefix, j, r)
 		}
 	}
-	if err := validateExecFields(prefix, cmd, args, script); err != nil {
+	if err := validateExecFields(prefix, aux.Command, aux.Args, aux.Script); err != nil {
 		return err
 	}
-	if err := validateResourceList(prefix+".resources", res, true); err != nil {
+	if err := validateResourceList(prefix+".resources", aux.Resources, true); err != nil {
 		return err
 	}
-	return validateEnvFrom(prefix+".envFrom", envFrom)
+	return validateEnvFrom(prefix+".envFrom", aux.EnvFrom)
 }
 
 func validateReadyCheck(prefix string, rc *v1.ReadyCheckSpec) error {
@@ -515,7 +490,7 @@ func validateEngineSpec(eng *v1.InferEngineSpec) error {
 				eng.GPUMemoryUtilization)
 		}
 	}
-	if err := ValidateProbesSpec(eng.Probes); err != nil {
+	if err := validateProbesSpec(eng.Probes); err != nil {
 		return err
 	}
 	if err := validateExecFields("spec.engine", eng.Command, eng.Args, eng.Script); err != nil {
@@ -612,7 +587,7 @@ func volumeRolesOverlap(a, b []string) bool {
 
 func validateAvailabilityAndLifecycle(svc *v1.InferenceDeployment) error {
 	if svc.Spec.Availability != nil {
-		if err := ValidatePDBSpec(svc.Spec.Availability.PDB); err != nil {
+		if err := validatePDBSpec(svc.Spec.Availability.PDB); err != nil {
 			return err
 		}
 		if h := svc.Spec.Availability.HardwareFaultHealing; h != nil {
@@ -623,7 +598,7 @@ func validateAvailabilityAndLifecycle(svc *v1.InferenceDeployment) error {
 			}
 		}
 	}
-	if err := ValidateGangScheduling(svc.Spec.Scheduling.GangScheduling); err != nil {
+	if err := validateGangScheduling(svc.Spec.Scheduling.GangScheduling); err != nil {
 		return err
 	}
 	if lc := svc.Spec.Lifecycle; lc != nil {
@@ -638,14 +613,6 @@ func validateAvailabilityAndLifecycle(svc *v1.InferenceDeployment) error {
 }
 
 func validateAutoscaling(svc *v1.InferenceDeployment) error {
-	if svc.Spec.Autoscaling != nil && len(svc.Spec.Roles) > 1 {
-		return fmt.Errorf(
-			"spec.autoscaling is only supported for single-role deployments; configure spec.roles[].autoscaling",
-		)
-	}
-	if err := validateAutoscalingSpec(svc.Spec.Autoscaling, "spec.autoscaling"); err != nil {
-		return err
-	}
 	for i := range svc.Spec.Roles {
 		fieldPath := fmt.Sprintf("spec.roles[%d].autoscaling", i)
 		if err := validateAutoscalingSpec(svc.Spec.Roles[i].Autoscaling, fieldPath); err != nil {
@@ -678,7 +645,7 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 		return fmt.Errorf("%s.stabilizationWindowSeconds must be >= 0", fieldPath)
 	}
 	if strings.TrimSpace(as.PrometheusAddress) != "" {
-		if err := ValidatePrometheusAddress(as.PrometheusAddress); err != nil {
+		if err := validatePrometheusAddress(as.PrometheusAddress); err != nil {
 			return fmt.Errorf("%s.prometheusAddress: %w", fieldPath, err)
 		}
 	}
@@ -800,9 +767,7 @@ func validateStorageURI(uri string) error {
 	return fmt.Errorf("must use a supported scheme (s3://, gs://, hf://, oci://, http://, https://), got %q", uri)
 }
 
-// ValidatePrometheusAddress rejects SSRF-prone URLs (non-HTTP(S), embedded credentials,
-// loopback, unspecified, CGNAT/IPv6-ULA metadata, and link-local addresses).
-func ValidatePrometheusAddress(raw string) error {
+func validatePrometheusAddress(raw string) error {
 	return ValidateHTTPURLNoSSRF(raw)
 }
 

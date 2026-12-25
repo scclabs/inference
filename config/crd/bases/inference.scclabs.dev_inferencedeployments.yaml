@@ -66,102 +66,6 @@ spec:
             description: InferenceDeploymentSpec defines the desired serving deployment
               roles, engine, model, and policies.
             properties:
-              autoscaling:
-                description: |-
-                  Autoscaling configures KEDA scaling for single-role deployments (for multi-role deployments,
-                  configure spec.roles[].autoscaling per role).
-                properties:
-                  cronSchedules:
-                    items:
-                      description: InferCronSchedule defines a recurring UTC schedule
-                        compiled natively into a KEDA cron trigger.
-                      properties:
-                        daysOfWeek:
-                          description: DaysOfWeek uses Go time.Weekday (0=Sunday ..
-                            6=Saturday). Empty matches every day.
-                          items:
-                            format: int32
-                            type: integer
-                          maxItems: 7
-                          type: array
-                        endHourUTC:
-                          format: int32
-                          maximum: 23
-                          minimum: 0
-                          type: integer
-                        maxReplicas:
-                          format: int32
-                          minimum: 1
-                          type: integer
-                        minReplicas:
-                          format: int32
-                          minimum: 1
-                          type: integer
-                        name:
-                          maxLength: 63
-                          minLength: 1
-                          type: string
-                        startHourUTC:
-                          format: int32
-                          maximum: 23
-                          minimum: 0
-                          type: integer
-                      required:
-                      - endHourUTC
-                      - name
-                      - startHourUTC
-                      type: object
-                    maxItems: 16
-                    type: array
-                  customMetricQueries:
-                    additionalProperties:
-                      type: string
-                    description: CustomMetricQueries overrides default PromQL queries
-                      keyed by "queueDepth" or "kvCache".
-                    maxProperties: 8
-                    type: object
-                  idleTimeoutSeconds:
-                    description: |-
-                      IdleTimeoutSeconds scales the workload to zero after this many seconds of inactivity
-                      when minReplicas is 0.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  maxReplicas:
-                    format: int32
-                    minimum: 1
-                    type: integer
-                  minReplicas:
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  prometheusAddress:
-                    description: PrometheusAddress overrides the cluster default Prometheus
-                      URL used by KEDA triggers.
-                    maxLength: 512
-                    type: string
-                  scaleToZeroActivatorService:
-                    description: |-
-                      ScaleToZeroActivatorService names the activator Service that buffers requests while
-                      waking a scaled-to-zero InferenceDeployment.
-                    maxLength: 253
-                    type: string
-                  scaleUpKVCacheThresholdPercent:
-                    format: int32
-                    maximum: 100
-                    minimum: 0
-                    type: integer
-                  scaleUpQueueDepthThreshold:
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  stabilizationWindowSeconds:
-                    format: int32
-                    minimum: 0
-                    type: integer
-                required:
-                - maxReplicas
-                type: object
               availability:
                 description: Availability configures PodDisruptionBudget, hardware
                   fault healing, and graceful shutdown.
@@ -772,21 +676,21 @@ spec:
                   sharing role volumes.
                 items:
                   description: |-
-                    InitContainerSpec defines a restricted pre-start container sharing the role's volumes.
+                    AuxContainerSpec defines common fields shared by restricted init containers and native sidecars.
                     Non-privileged security context (AllowPrivilegeEscalation=false, RunAsNonRoot=true,
                     Capabilities.Drop=["ALL"], Seccomp=RuntimeDefault) is enforced unconditionally.
                   properties:
                     args:
-                      description: Args sets Kubernetes-native exec args for the init
-                        container. Mutually exclusive with script.
+                      description: Args sets Kubernetes-native exec args. Mutually
+                        exclusive with script.
                       items:
                         type: string
                       maxItems: 128
                       minItems: 1
                       type: array
                     command:
-                      description: Command sets Kubernetes-native exec argv for the
-                        init container. Mutually exclusive with script.
+                      description: Command sets Kubernetes-native exec argv. Mutually
+                        exclusive with script.
                       items:
                         type: string
                       maxItems: 64
@@ -794,7 +698,7 @@ spec:
                       type: array
                     env:
                       description: Env injects extra environment variables into the
-                        init container.
+                        container.
                       items:
                         description: EnvVar represents an environment variable present
                           in a Container.
@@ -1008,17 +912,18 @@ spec:
                       maxItems: 16
                       type: array
                     image:
-                      description: Image is the container image for the init container.
+                      description: Image is the container image for the auxiliary
+                        container.
                       maxLength: 512
                       minLength: 1
                       type: string
                     leaderOnly:
-                      description: LeaderOnly runs this init container only on LWS
-                        leader Pods (or SingleNode Pods). Mutually exclusive with
-                        roles.
+                      description: LeaderOnly runs this container only on LWS leader
+                        Pods (or SingleNode Pods). Mutually exclusive with roles.
                       type: boolean
                     name:
-                      description: Name identifies the init container within the pod.
+                      description: Name identifies the auxiliary container within
+                        the pod.
                       maxLength: 63
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -1030,21 +935,21 @@ spec:
                         - type: string
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
-                      description: Resources sets symmetric Requests == Limits for
-                        the init container (cannot request accelerators/fabric).
+                      description: Resources sets symmetric Requests == Limits (cannot
+                        request accelerators/fabric).
                       maxProperties: 6
                       type: object
                     roles:
-                      description: Roles restricts this init container to the listed
-                        role names in spec.roles[]. Mutually exclusive with leaderOnly.
+                      description: Roles restricts this container to the listed role
+                        names in spec.roles[]. Mutually exclusive with leaderOnly.
                       items:
                         type: string
                       maxItems: 8
                       type: array
                       x-kubernetes-list-type: set
                     script:
-                      description: Script runs a non-login POSIX shell script for
-                        the init container. Mutually exclusive with command/args.
+                      description: Script runs a non-login POSIX shell script. Mutually
+                        exclusive with command/args.
                       maxLength: 65536
                       minLength: 1
                       type: string
@@ -1058,25 +963,22 @@ spec:
                   - name
                   type: object
                   x-kubernetes-validations:
-                  - message: initContainer.name collides with a reserved operator
+                  - message: auxiliary container name collides with a reserved operator
                       container name
                     rule: '!(self.name in [''engine'', ''model-fetcher''])'
-                  - message: initContainer.leaderOnly and initContainer.roles are
-                      mutually exclusive
+                  - message: leaderOnly and roles are mutually exclusive
                     rule: '!(has(self.leaderOnly) && self.leaderOnly && has(self.roles)
                       && size(self.roles) > 0)'
-                  - message: initContainer.script is mutually exclusive with initContainer.command
-                      and initContainer.args
+                  - message: script is mutually exclusive with command and args
                     rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
                       && size(self.command) > 0) || (has(self.args) && size(self.args)
                       > 0)))'
-                  - message: initContainer.resources entries must be > 0 and cannot
-                      request hugepages-*
+                  - message: resources entries must be > 0 and cannot request hugepages-*
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
-                  - message: each initContainer.envFrom entry must set exactly one
-                      of configMapRef or secretRef
+                  - message: each envFrom entry must set exactly one of configMapRef
+                      or secretRef
                     rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
                       != has(s.secretRef))'
                 maxItems: 4
@@ -1333,115 +1235,12 @@ spec:
                     maxLength: 63
                     type: string
                 type: object
-              podAnnotations:
-                additionalProperties:
-                  type: string
-                description: |-
-                  PodAnnotations attaches shared custom annotations to all rendered workload Pods
-                  (e.g. Multus CNI annotations). Reserved prefixes are forbidden.
-                maxProperties: 32
-                type: object
-              podLabels:
-                additionalProperties:
-                  type: string
-                description: |-
-                  PodLabels attaches shared custom labels to all rendered workload Pods
-                  (e.g. external Mutating Webhook selectors). Reserved prefixes are forbidden.
-                maxProperties: 32
-                type: object
-              ports:
-                description: Ports exposes additional ports on all engine worker roles
-                  and optionally creates Services.
-                items:
-                  description: |-
-                    ContainerPortSpec declares a container port and optionally creates a ClusterIP Service
-                    exposing it (e.g. metrics, control plane, profiling, or RL weight sync).
-                  properties:
-                    appProtocol:
-                      description: |-
-                        AppProtocol optionally names the application protocol (e.g. "http", "https", "grpc", "tcp"),
-                        propagated to ServicePort.appProtocol and used as the URL scheme in status.endpoints[].
-                      maxLength: 63
-                      pattern: ^[a-z0-9]([-a-z0-9.+]*[a-z0-9])?$
-                      type: string
-                    containerPort:
-                      description: ContainerPort is the TCP/UDP port number inside
-                        the container (1-65535).
-                      format: int32
-                      maximum: 65535
-                      minimum: 1
-                      type: integer
-                    expose:
-                      description: Expose creates a dedicated ClusterIP Service for
-                        this port and reports it in status.endpoints[].
-                      type: boolean
-                    exposeTarget:
-                      description: ExposeTarget selects Leader (default) or All pods
-                        of the role when Expose is true.
-                      enum:
-                      - Leader
-                      - All
-                      type: string
-                    name:
-                      description: Name uniquely identifies the port (RFC-1123 label,
-                        <=15 chars).
-                      maxLength: 15
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                      type: string
-                    protocol:
-                      description: Protocol defaults to TCP.
-                      enum:
-                      - TCP
-                      - UDP
-                      - SCTP
-                      type: string
-                  required:
-                  - containerPort
-                  - name
-                  type: object
-                  x-kubernetes-validations:
-                  - message: exposeTarget requires expose=true
-                    rule: '!has(self.exposeTarget) || (has(self.expose) && self.expose)'
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              rdma:
-                description: RDMA explicitly enables or disables default high-speed
-                  fabric attachment for engine worker roles.
-                type: boolean
-              rdmaMode:
-                description: RDMAMode selects default IB (default), Multus, or HostNetwork
-                  mode for fabric attachment.
-                enum:
-                - HostNetwork
-                - Multus
-                - IB
-                type: string
-              resourceClaimTemplateName:
-                description: ResourceClaimTemplateName wires a default Kubernetes
-                  DRA ResourceClaimTemplate onto engine worker Pods.
-                maxLength: 253
-                type: string
-              resources:
-                additionalProperties:
-                  anyOf:
-                  - type: integer
-                  - type: string
-                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                  x-kubernetes-int-or-string: true
-                description: |-
-                  Resources defines default Kubernetes-native ResourceList keys inherited and merged by
-                  engine worker roles (rendered symmetrically Requests == Limits for Guaranteed QoS).
-                maxProperties: 12
-                type: object
               roles:
                 description: |-
                   Roles defines the workload topology (1-8 roles). Single-node and multi-node deployments
                   typically declare 1 Serving role; disaggregated P/D or multimodal E/P/D deployments declare
                   multiple heterogeneous roles (Prefill, Decode, Router, Worker).
+                  Per-role compute resources, RDMA, ports, podLabels/podAnnotations, and autoscaling live on each role.
                 items:
                   description: |-
                     RoleSpec defines one workload role inside an InferenceDeployment (single-role or
@@ -1937,11 +1736,11 @@ spec:
                       x-kubernetes-list-type: map
                     rdma:
                       description: RDMA explicitly enables or disables high-speed
-                        fabric attachment for this role, overriding spec.rdma.
+                        fabric attachment for this role.
                       type: boolean
                     rdmaMode:
                       description: RDMAMode selects IB (default), Multus, or HostNetwork
-                        for this role (overrides spec.rdmaMode).
+                        for this role.
                       enum:
                       - HostNetwork
                       - Multus
@@ -1968,7 +1767,7 @@ spec:
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
                       description: |-
-                        Resources merges per-role Kubernetes ResourceList keys over spec.resources and renders
+                        Resources merges per-role Kubernetes ResourceList keys over flavor resources and renders
                         symmetrically into container Requests == Limits (Guaranteed QoS).
                         Omitting accelerator keys creates a CPU-only role unless flavorRef or an external webhook supplies them.
                       maxProperties: 12
@@ -3370,10 +3169,6 @@ spec:
                     minimum: 0
                     type: integer
                 type: object
-              shmRatio:
-                description: ShmRatio sets default /dev/shm size relative to Memory
-                  (default "0.5").
-                type: string
               sidecars:
                 description: Sidecars defines restricted Kubernetes native sidecar
                   containers injected into engine worker Pods.
@@ -3381,19 +3176,18 @@ spec:
                   description: |-
                     SidecarSpec defines a restricted Kubernetes native sidecar container (initContainer with
                     restartPolicy=Always) running alongside engine workers (e.g. dynamic LoRA syncer, weight streamer).
-                    Non-privileged security context is enforced unconditionally.
                   properties:
                     args:
-                      description: Args sets Kubernetes-native exec args for the sidecar.
-                        Mutually exclusive with script.
+                      description: Args sets Kubernetes-native exec args. Mutually
+                        exclusive with script.
                       items:
                         type: string
                       maxItems: 128
                       minItems: 1
                       type: array
                     command:
-                      description: Command sets Kubernetes-native exec argv for the
-                        sidecar. Mutually exclusive with script.
+                      description: Command sets Kubernetes-native exec argv. Mutually
+                        exclusive with script.
                       items:
                         type: string
                       maxItems: 64
@@ -3401,7 +3195,7 @@ spec:
                       type: array
                     env:
                       description: Env injects extra environment variables into the
-                        sidecar container.
+                        container.
                       items:
                         description: EnvVar represents an environment variable present
                           in a Container.
@@ -3615,17 +3409,18 @@ spec:
                       maxItems: 16
                       type: array
                     image:
-                      description: Image is the container image for the sidecar.
+                      description: Image is the container image for the auxiliary
+                        container.
                       maxLength: 512
                       minLength: 1
                       type: string
                     leaderOnly:
-                      description: LeaderOnly runs this sidecar only on LWS leader
+                      description: LeaderOnly runs this container only on LWS leader
                         Pods (or SingleNode Pods). Mutually exclusive with roles.
                       type: boolean
                     name:
-                      description: Name identifies the sidecar container within the
-                        pod.
+                      description: Name identifies the auxiliary container within
+                        the pod.
                       maxLength: 63
                       minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -3777,12 +3572,12 @@ spec:
                         - type: string
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
-                      description: Resources sets symmetric Requests == Limits for
-                        the sidecar (cannot request accelerators/fabric).
+                      description: Resources sets symmetric Requests == Limits (cannot
+                        request accelerators/fabric).
                       maxProperties: 6
                       type: object
                     roles:
-                      description: Roles restricts this sidecar to the listed role
+                      description: Roles restricts this container to the listed role
                         names in spec.roles[]. Mutually exclusive with leaderOnly.
                       items:
                         type: string
@@ -3790,8 +3585,8 @@ spec:
                       type: array
                       x-kubernetes-list-type: set
                     script:
-                      description: Script runs a non-login POSIX shell script for
-                        the sidecar. Mutually exclusive with command/args.
+                      description: Script runs a non-login POSIX shell script. Mutually
+                        exclusive with command/args.
                       maxLength: 65536
                       minLength: 1
                       type: string
@@ -3805,23 +3600,21 @@ spec:
                   - name
                   type: object
                   x-kubernetes-validations:
-                  - message: sidecar.name collides with a reserved operator container
-                      name
+                  - message: auxiliary container name collides with a reserved operator
+                      container name
                     rule: '!(self.name in [''engine'', ''model-fetcher''])'
-                  - message: sidecar.leaderOnly and sidecar.roles are mutually exclusive
+                  - message: leaderOnly and roles are mutually exclusive
                     rule: '!(has(self.leaderOnly) && self.leaderOnly && has(self.roles)
                       && size(self.roles) > 0)'
-                  - message: sidecar.script is mutually exclusive with sidecar.command
-                      and sidecar.args
+                  - message: script is mutually exclusive with command and args
                     rule: '!(has(self.script) && size(self.script) > 0 && ((has(self.command)
                       && size(self.command) > 0) || (has(self.args) && size(self.args)
                       > 0)))'
-                  - message: sidecar.resources entries must be > 0 and cannot request
-                      hugepages-*
+                  - message: resources entries must be > 0 and cannot request hugepages-*
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
                       && (type(self.resources[k]) == int ? self.resources[k] > 0 :
                       quantity(self.resources[k]).compareTo(quantity(''0'')) > 0))'
-                  - message: each sidecar.envFrom entry must set exactly one of configMapRef
+                  - message: each envFrom entry must set exactly one of configMapRef
                       or secretRef
                     rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
                       != has(s.secretRef))'
@@ -4194,10 +3987,6 @@ spec:
             - message: spec.engine.image is required (or set image on every role)
               rule: self.roles.all(r, (has(r.image) && size(r.image) > 0) || (has(self.engine.image)
                 && size(self.engine.image) > 0))
-            - message: spec.resources entries must be > 0 and cannot request hugepages-*
-              rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-'')
-                && (type(self.resources[k]) == int ? self.resources[k] > 0 : quantity(self.resources[k]).compareTo(quantity(''0''))
-                > 0))'
             - message: roles[].resources entries must be > 0
               rule: '[0,1].all(i, i >= size(self.roles) || !has(self.roles[i].resources)
                 || self.roles[i].resources.all(k, type(self.roles[i].resources[k])
@@ -4232,18 +4021,6 @@ spec:
               rule: '!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) ||
                 size(s.roles) == 0 || s.roles.all(rn, self.roles.exists(r, r.name
                 == rn)))'
-            - message: spec.podLabels cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/,
-                app.kubernetes.io/, or leaderworkerset.x-k8s.io/ prefixes
-              rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
-                && !k.startsWith(''inference.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
-                && !k.startsWith(''leaderworkerset.x-k8s.io/''))'
-            - message: spec.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/,
-                or leaderworkerset.x-k8s.io/ prefixes
-              rule: '!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith(''kueue.x-k8s.io/'')
-                && !k.startsWith(''inference.scclabs.dev/'') && !k.startsWith(''leaderworkerset.x-k8s.io/''))'
-            - message: spec.autoscaling is only allowed for single-role deployments;
-                configure spec.roles[].autoscaling for multi-role deployments
-              rule: '!has(self.autoscaling) || size(self.roles) == 1'
           status:
             description: InferenceDeploymentStatus reports O(1) observed compilation,
               endpoints, resolved resources, and runtime diagnosis.

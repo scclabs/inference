@@ -204,10 +204,14 @@ func TestDisaggregatedPerRoleReadinessAndScaledToZeroReadySinceAndPreemptionEven
 	s2z := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "s2z-err04", Namespace: "ai", UID: "uid-s2z", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: testEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 1}},
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name:        "serving",
+				Kind:        v1.RoleKindServing,
+				Replicas:    1,
+				Autoscaling: &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Autoscaling:     &v1.AutoscalingSpec{MinReplicas: &zero, MaxReplicas: 4},
 		},
 		Status: v1.InferenceDeploymentStatus{
 			Phase:      v1.DeploymentPhaseReady,
@@ -368,14 +372,18 @@ func TestKEDAAutoscaledReplicasPreservedAcrossUpdatesAndStopResumeRACE03(t *test
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "keda-svc", Namespace: "ai", UID: "uid-keda", Generation: 1},
 		Spec: v1.InferenceDeploymentSpec{
-			Engine:          v1.InferEngineSpec{Image: testEngineImage},
-			Roles:           []v1.RoleSpec{{Name: "serving", Kind: v1.RoleKindServing, Replicas: 2}},
+			Engine: v1.InferEngineSpec{Image: testEngineImage},
+			Roles: []v1.RoleSpec{{
+				Name:     "serving",
+				Kind:     v1.RoleKindServing,
+				Replicas: 2,
+				Autoscaling: &v1.AutoscalingSpec{
+					MinReplicas:                &minRep,
+					MaxReplicas:                8,
+					ScaleUpQueueDepthThreshold: 10,
+				},
+			}},
 			RoutingAndCache: v1.RoutingAndCacheSpec{EPPMode: v1.EPPModeDisabled},
-			Autoscaling: &v1.AutoscalingSpec{
-				MinReplicas:                &minRep,
-				MaxReplicas:                8,
-				ScaleUpQueueDepthThreshold: 10,
-			},
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(svc).WithStatusSubresource(svc).Build()
@@ -443,20 +451,6 @@ func TestKEDAAutoscaledReplicasPreservedAcrossUpdatesAndStopResumeRACE03(t *test
 	_ = cl.Get(ctx, req.NamespacedName, &dep)
 	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 2 {
 		t.Fatalf("resumed replicas = %v, want 2", dep.Spec.Replicas)
-	}
-}
-
-func TestInferenceRouteDefaulterStampsShardLabel(t *testing.T) {
-	route := &v1.InferenceRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "r-shard", Namespace: "ai"},
-	}
-	d := &InferenceRouteDefaulter{TotalShards: 8, StampShardLabel: true}
-	if err := d.Default(context.Background(), route); err != nil {
-		t.Fatalf("Default: %v", err)
-	}
-	want := fmt.Sprintf("%d", ShardFor("ai", "r-shard", 8))
-	if route.Labels[v1.LabelShard] != want {
-		t.Fatalf("shard label = %q, want %q", route.Labels[v1.LabelShard], want)
 	}
 }
 
@@ -538,11 +532,4 @@ func BenchmarkFingerprintCacheParallel(b *testing.B) {
 			i++
 		}
 	})
-}
-
-func BenchmarkOwnsShard(b *testing.B) {
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = OwnsShard("tenant-alpha", "qwen3-32b-prod", 3, 16)
-	}
 }
