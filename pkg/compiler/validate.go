@@ -84,6 +84,9 @@ func ValidateInferenceDeployment(svc *v1.InferenceDeployment) error {
 	if err := validateAuxiliaryContainers(svc, roleNames); err != nil {
 		return err
 	}
+	if err := validateDerivedTopologyAndPorts(svc); err != nil {
+		return err
+	}
 	if err := validateEPPSpec(svc.Spec.EPP); err != nil {
 		return err
 	}
@@ -373,6 +376,13 @@ func validateAuxiliaryContainers(svc *v1.InferenceDeployment, roleNames map[stri
 		if err := validatePortList(p+".ports", sc.Ports); err != nil {
 			return err
 		}
+		if sc.LeaderOnly {
+			for j, pt := range sc.Ports {
+				if pt.ExposeTarget == v1.PortExposeTargetAll {
+					return fmt.Errorf("%s.ports[%d].exposeTarget cannot be All when leaderOnly=true", p, j)
+				}
+			}
+		}
 		if err := validateProbeSpec(p+".readyCheck", sc.ReadyCheck); err != nil {
 			return err
 		}
@@ -409,6 +419,137 @@ func validateAuxContainerCommon(
 		return err
 	}
 	return validateEnvFrom(prefix+".envFrom", aux.EnvFrom)
+}
+
+func validateDerivedTopologyAndPorts(svc *v1.InferenceDeployment) error {
+	baseName := strings.TrimSpace(svc.Name)
+	checkLen := baseName != ""
+	if baseName == "" {
+		baseName = "ideploy"
+	}
+	isSingle := len(svc.Spec.Roles) == 1
+
+	svcs := map[string]string{
+		baseName:          "primary Service",
+		EPPName(baseName): "EPP Service",
+	}
+	if checkLen && len(EPPName(baseName)) > 63 {
+		return fmt.Errorf(
+			"metadata.name %q is too long: derived EPP Service %q exceeds 63 chars",
+			svc.Name, EPPName(baseName),
+		)
+	}
+	if svc.Spec.HeadlessService {
+		wName := workersHeadlessServiceName(baseName)
+		if checkLen && len(wName) > 63 {
+			return fmt.Errorf(
+				"metadata.name %q is too long: derived headless Service %q exceeds 63 chars",
+				svc.Name, wName,
+			)
+		}
+		svcs[wName] = "headless workers Service"
+	}
+
+	registerSvc := func(name, owner string) error {
+		if checkLen && len(name) > 63 {
+			return fmt.Errorf("%s name %q exceeds 63 characters", owner, name)
+		}
+		if prev, dup := svcs[name]; dup {
+			return fmt.Errorf("%s name %q collides with %s", owner, name, prev)
+		}
+		svcs[name] = owner
+		return nil
+	}
+
+	for i := range svc.Spec.Roles {
+		r := &svc.Spec.Roles[i]
+		wName := roleDeploymentName(baseName, r.Name, isSingle)
+		if r.EffectiveGroupSize() >= 2 {
+			wName = roleLeaderWorkerSetName(baseName, r.Name, isSingle)
+		}
+		if checkLen && len(wName) > 63 {
+			return fmt.Errorf("spec.roles[%d] derived workload name %q exceeds 63 characters", i, wName)
+		}
+		if !isSingle {
+			if err := registerSvc(roleServiceName(baseName, r.Name), fmt.Sprintf("spec.roles[%d] Service", i)); err != nil {
+				return err
+			}
+		}
+		if err := validateRoleExposedAndPodPorts(svc, baseName, isSingle, i, r, registerSvc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRoleExposedAndPodPorts(
+	svc *v1.InferenceDeployment,
+	baseName string,
+	isSingle bool,
+	roleIdx int,
+	r *v1.RoleSpec,
+	registerSvc func(name, owner string) error,
+) error {
+	rawExposedName := func(portName string) string {
+		if isSingle {
+			return baseName + "-" + portName
+		}
+		return baseName + "-" + r.Name + "-" + portName
+	}
+
+	podPortsLeader := make(map[string]string, len(r.Ports)+4)
+	podPortsWorker := make(map[string]string, len(r.Ports)+4)
+	for j, p := range r.Ports {
+		owner := fmt.Sprintf("spec.roles[%d].ports[%d]", roleIdx, j)
+		key := portProtoKey(p)
+		podPortsLeader[key] = owner
+		podPortsWorker[key] = owner
+		if p.Expose {
+			if err := registerSvc(rawExposedName(p.Name), owner+" exposed Service"); err != nil {
+				return err
+			}
+		}
+	}
+
+	hasWorker := r.EffectiveGroupSize() >= 2
+	for si := range svc.Spec.Sidecars {
+		sc := &svc.Spec.Sidecars[si]
+		matchesLeader := auxMatchesRole(sc.Roles, sc.LeaderOnly, r.Name, MultiNodeRoleLeader)
+		matchesWorker := hasWorker && auxMatchesRole(sc.Roles, sc.LeaderOnly, r.Name, MultiNodeRoleWorker)
+		if !matchesLeader && !matchesWorker {
+			continue
+		}
+		for pj, p := range sc.Ports {
+			owner := fmt.Sprintf("spec.sidecars[%d].ports[%d]", si, pj)
+			key := portProtoKey(p)
+			if matchesLeader {
+				if prev, dup := podPortsLeader[key]; dup {
+					return fmt.Errorf("%s (%s) collides on role %q Pod with %s", owner, key, r.Name, prev)
+				}
+				podPortsLeader[key] = owner
+			}
+			if matchesWorker {
+				if prev, dup := podPortsWorker[key]; dup {
+					return fmt.Errorf("%s (%s) collides on role %q worker Pod with %s", owner, key, r.Name, prev)
+				}
+				podPortsWorker[key] = owner
+			}
+			if p.Expose && matchesLeader {
+				if err := registerSvc(rawExposedName(p.Name), owner+" exposed Service"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func portProtoKey(p v1.ContainerPortSpec) string {
+	proto := p.Protocol
+	if proto == "" {
+		proto = corev1.ProtocolTCP
+	}
+	return fmt.Sprintf("%s:%d", proto, p.ContainerPort)
 }
 
 func validateEPPSpec(epp *v1.EPPSpec) error {
@@ -545,8 +686,13 @@ func validateSingleVolume(
 
 func validateAvailabilityAndTTL(svc *v1.InferenceDeployment) error {
 	if av := svc.Spec.Availability; av != nil {
-		if ro := av.Rollout; ro != nil && (ro.MaxSurge < 0 || ro.MaxUnavailable < 0) {
-			return fmt.Errorf("spec.availability.rollout maxSurge and maxUnavailable must be >= 0")
+		if ro := av.Rollout; ro != nil {
+			if ro.MaxSurge < 0 || ro.MaxUnavailable < 0 {
+				return fmt.Errorf("spec.availability.rollout maxSurge and maxUnavailable must be >= 0")
+			}
+			if ro.MaxSurge == 0 && ro.MaxUnavailable == 0 {
+				return fmt.Errorf("spec.availability.rollout must set maxSurge > 0 or maxUnavailable > 0")
+			}
 		}
 		if err := validatePDBSpec(av.PDB); err != nil {
 			return err

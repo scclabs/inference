@@ -489,6 +489,7 @@ type InitContainerSpec = AuxContainerSpec
 
 // SidecarSpec defines a restricted Kubernetes native sidecar container (initContainer with
 // restartPolicy=Always) running alongside workload containers (e.g. P/D routing proxy, LoRA syncer).
+// +kubebuilder:validation:XValidation:rule="!has(self.leaderOnly) || !self.leaderOnly || !has(self.ports) || self.ports.all(p, !has(p.exposeTarget) || p.exposeTarget != 'All')",message="leaderOnly sidecar ports cannot set exposeTarget=All"
 type SidecarSpec struct {
 	AuxContainerSpec `json:",inline"`
 	// Ports optionally exposes ports served by the sidecar.
@@ -656,6 +657,7 @@ type GangSchedulingSpec struct {
 }
 
 // RolloutSpec configures RollingUpdate bounds applied to both Deployments and LeaderWorkerSets.
+// +kubebuilder:validation:XValidation:rule="(has(self.maxSurge) ? self.maxSurge : 0) + (has(self.maxUnavailable) ? self.maxUnavailable : 0) > 0",message="rollout must set maxSurge > 0 or maxUnavailable > 0"
 type RolloutSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
@@ -680,7 +682,7 @@ type PDBSpec struct {
 // (including full LWS replica-group leader isolation) and eviction when non-nil.
 type HardwareFaultHealingSpec struct {
 	// AutoIsolate removes inference.scclabs.dev/serving and sets inference.scclabs.dev/isolated=true
-	// on impacted Pods (and同-group LWS Leader Pods) running on unhealthy nodes (default true).
+	// on impacted Pods (and co-grouped LWS Leader Pods) running on unhealthy nodes (default true).
 	// +optional
 	AutoIsolate *bool `json:"autoIsolate,omitempty"`
 	// AutoEvict deletes isolated Pods on faulty nodes so the workload controller reschedules them.

@@ -118,8 +118,16 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 			if nErr != nil {
 				return nErr
 			}
-			ug, _, _ := unstructured.NestedInt64(cur.Object, "status", "updatedReplicas")
+			ug, hasUpdated, _ := unstructured.NestedInt64(cur.Object, "status", "updatedReplicas")
+			totalGroups, _, _ := unstructured.NestedInt64(cur.Object, "status", "replicas")
+			obsGen, hasObsGen, _ := unstructured.NestedInt64(cur.Object, "status", "observedGeneration")
 			readyGroups, updatedGroups = int32(rg), int32(ug)
+			if isLWSRollingOut(
+				cur.GetGeneration(), obsGen, hasObsGen,
+				desiredGroups, readyGroups, updatedGroups, int32(totalGroups), hasUpdated,
+			) {
+				out.rollingOut = true
+			}
 			observedRes, observedGPUType = extractLWSResourcesAndGPUType(cur)
 		}
 	}
@@ -139,9 +147,6 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	out.resolvedTotalGPUs += gpusPerPod * desiredGroups * rp.PodsPerReplica
 	if desiredGroups > 0 && readyGroups < desiredGroups {
 		out.allRolesReady = false
-	}
-	if desiredGroups > 0 && readyGroups > 0 && updatedGroups > 0 && updatedGroups < desiredGroups {
-		out.rollingOut = true
 	}
 	out.roles = append(out.roles, v1.RoleStatus{
 		Name:            rp.Role,
@@ -177,7 +182,7 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 		depReady = cur.Status.ReadyReplicas
 		depUpdated = cur.Status.UpdatedReplicas
 		out.readyReplicas += depReady
-		if isDeploymentRollingOut(cur) {
+		if isDeploymentRollingOut(cur, desired) {
 			out.rollingOut = true
 		}
 		observedRes = extractDeploymentContainerResources(cur)
@@ -331,15 +336,35 @@ func (r *InferenceDeploymentReconciler) observePodGroupQueuePending(
 	return false, ""
 }
 
-func isDeploymentRollingOut(dep *appsv1.Deployment) bool {
-	if dep == nil || dep.Spec.Replicas == nil || *dep.Spec.Replicas <= 0 {
+func isLWSRollingOut(
+	gen, obsGen int64,
+	hasObsGen bool,
+	desired, ready, updated, total int32,
+	hasUpdated bool,
+) bool {
+	if desired <= 0 || ready <= 0 {
+		return false
+	}
+	if gen > 0 && hasObsGen && obsGen > 0 && obsGen < gen {
+		return true
+	}
+	if hasUpdated && updated < ready {
+		return true
+	}
+	return updated > 0 && (updated < desired || total > updated)
+}
+
+func isDeploymentRollingOut(dep *appsv1.Deployment, desired int32) bool {
+	if dep == nil || desired <= 0 {
 		return false
 	}
 	if dep.Status.ReadyReplicas == 0 {
 		return false
 	}
-	desired := *dep.Spec.Replicas
 	if dep.Generation > 0 && dep.Status.ObservedGeneration > 0 && dep.Status.ObservedGeneration < dep.Generation {
+		return true
+	}
+	if dep.Status.UpdatedReplicas < dep.Status.ReadyReplicas {
 		return true
 	}
 	if dep.Status.UpdatedReplicas > 0 && dep.Status.UpdatedReplicas < desired {
@@ -437,13 +462,14 @@ func defaultString(s, fallback string) string {
 
 func (r *InferenceDeploymentReconciler) updateServiceStatus(
 	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
 	eppEnabled bool,
 	appliedPlan bool,
-	poolApplied bool,
-	poolErr error,
+	applyRes applyPlanResult,
 	w workloadReadiness,
 	desiredPods int32,
 	podHealth PodHealthSummary,
+	hwFaultSummary string,
 	autoStopped bool,
 	autoStopReason, autoStopMsg string,
 	now time.Time,
@@ -480,6 +506,13 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = podHealth.FailureMessage
 		readyCondReason = podHealth.FailureCategory
+	case podHealth.IsolatedPods > 0 && desiredPods > 0 && w.readyReplicas-podHealth.IsolatedPods < desiredPods:
+		svc.Status.Phase = v1.DeploymentPhaseDegraded
+		svc.Status.Message = defaultString(
+			hwFaultSummary,
+			fmt.Sprintf("%d workload Pod(s) isolated due to hardware faults", podHealth.IsolatedPods),
+		)
+		readyCondReason = v1.ReasonHardwareFaultIsolated
 	case w.readyReplicas == 0 && w.queuePending:
 		svc.Status.Phase = v1.DeploymentPhaseQueued
 		svc.Status.Message = w.queueMessage
@@ -519,19 +552,19 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		ObservedGeneration: svc.Generation,
 	})
 
-	syncPoolConditions(svc, eppEnabled, appliedPlan, poolApplied, poolErr)
+	r.syncPoolConditions(svc, origStatus, eppEnabled, appliedPlan, applyRes)
 }
 
-func syncPoolConditions(
+func (r *InferenceDeploymentReconciler) syncPoolConditions(
 	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
 	eppEnabled bool,
 	appliedPlan bool,
-	poolApplied bool,
-	poolErr error,
+	applyRes applyPlanResult,
 ) {
 	if !eppEnabled {
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
-			Type:               "InferencePoolReady",
+			Type:               condInferencePoolReady,
 			Status:             metav1.ConditionTrue,
 			Reason:             v1.ReasonEPPDisabled,
 			Message:            "EPP disabled; serving directly via ClusterIP Service",
@@ -540,13 +573,29 @@ func syncPoolConditions(
 		return
 	}
 	if appliedPlan {
-		setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, poolApplied, poolErr)
+		if applyRes.eppForbiddenErr != nil {
+			msg := fmt.Sprintf("Dedicated EPP forbidden by cluster policy; serving directly via ClusterIP Service: %v",
+				applyRes.eppForbiddenErr)
+			meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+				Type:               condInferencePoolReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             v1.ReasonEPPRBACForbidden,
+				Message:            msg,
+				ObservedGeneration: svc.Generation,
+			})
+			prev := meta.FindStatusCondition(origStatus.Conditions, condInferencePoolReady)
+			if prev == nil || prev.Reason != v1.ReasonEPPRBACForbidden {
+				recordEvent(r.Recorder, svc, corev1.EventTypeWarning, v1.ReasonEPPRBACForbidden, "DedicatedEPP", msg)
+			}
+			return
+		}
+		setInferencePoolCondition(&svc.Status.Conditions, svc.Generation, applyRes.poolApplied, applyRes.poolErr)
 	}
 }
 
 func setInferencePoolCondition(conds *[]metav1.Condition, generation int64, applied bool, applyErr error) {
 	cond := metav1.Condition{
-		Type: "InferencePoolReady", Status: metav1.ConditionTrue,
+		Type: condInferencePoolReady, Status: metav1.ConditionTrue,
 		Reason: "InferencePoolSynced", Message: "llm-d InferencePool and EPP synchronized",
 		ObservedGeneration: generation,
 	}

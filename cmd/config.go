@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/yaml"
 
 	"github.com/scclabs/inference/pkg/compiler"
@@ -309,6 +311,27 @@ func validateManagerConfig(cfg managerConfig) error {
 	}
 	if cfg.EnableWebhooks && (cfg.WebhookPort < 1 || cfg.WebhookPort > 65535) {
 		return fmt.Errorf("invalid --webhook-port %d: must be between 1 and 65535", cfg.WebhookPort)
+	}
+	for _, item := range []struct {
+		flag string
+		val  string
+	}{
+		{"--default-worker-cpu", cfg.DefaultWorkerCPU},
+		{"--default-worker-memory", cfg.DefaultWorkerMemory},
+		{"--default-shm-size", cfg.DefaultShmSize},
+	} {
+		if s := strings.TrimSpace(item.val); s != "" {
+			q, err := resource.ParseQuantity(s)
+			if err != nil || q.Sign() <= 0 {
+				return fmt.Errorf("invalid %s %q: must be a positive Kubernetes quantity", item.flag, item.val)
+			}
+		}
+	}
+	if addr := strings.TrimSpace(cfg.PrometheusAddress); addr != "" {
+		u, err := url.Parse(addr)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("invalid --prometheus-address %q: must be a valid http or https URL", cfg.PrometheusAddress)
+		}
 	}
 	return nil
 }

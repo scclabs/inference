@@ -30,12 +30,9 @@ import (
 )
 
 type effectivePodResources struct {
-	CPUPerPod            resource.Quantity
-	MemoryPerPod         resource.Quantity
-	AcceleratorName      corev1.ResourceName
-	AcceleratorsPerPod   int32
-	NetworkDeviceName    corev1.ResourceName
-	NetworkDevicesPerPod int32
+	CPUPerPod      resource.Quantity
+	MemoryPerPod   resource.Quantity
+	DeviceRequests map[corev1.ResourceName]int64
 }
 
 // IsAcceleratorResourceName reports whether a Kubernetes resource name represents an AI accelerator.
@@ -164,49 +161,62 @@ func buildWorkerResources(
 	return containerRes, podResourceClaims, memQty, hasMem
 }
 
-// roleEffectivePodResources calculates the effective per-Pod compute, accelerator,
-// and fabric footprint of one role (accounting for Kubernetes native sidecar/initContainer
+// roleEffectivePodResourcesWithOptions calculates the effective per-Pod compute,
+// accelerator, and fabric footprint of one role template (accounting for RenderOptions
+// defaults, leaderOnly auxiliary matching, and Kubernetes native sidecar/initContainer
 // sizing rules) for PodGroup minResources reservation.
-func roleEffectivePodResources(svc *v1.InferenceDeployment, rp RolePlan) effectivePodResources {
+func roleEffectivePodResourcesWithOptions(
+	svc *v1.InferenceDeployment,
+	rp RolePlan,
+	mn MultiNodeRole,
+	opts RenderOptions,
+) effectivePodResources {
 	var out effectivePodResources
-	out.CPUPerPod = defaultCPUQty.DeepCopy()
 	if q, ok := rp.Resources[corev1.ResourceCPU]; ok && q.Sign() > 0 {
 		out.CPUPerPod = q.DeepCopy()
+	} else if !opts.OmitDefaultResources {
+		out.CPUPerPod = parseQty(opts.DefaultWorkerCPU, "8")
 	}
-	out.MemoryPerPod = defaultMemQty.DeepCopy()
 	if q, ok := rp.Resources[corev1.ResourceMemory]; ok && q.Sign() > 0 {
 		out.MemoryPerPod = q.DeepCopy()
+	} else if !opts.OmitDefaultResources {
+		out.MemoryPerPod = parseQty(opts.DefaultWorkerMemory, "32Gi")
 	}
-	if rp.ResourceClaimTemplateName == "" {
-		accName, accCount := PrimaryAccelerator(rp.Resources)
-		if accCount > 0 && accName != "" {
-			out.AcceleratorName = accName
-			out.AcceleratorsPerPod = accCount
+
+	for k, q := range rp.Resources {
+		if q.Value() <= 0 {
+			continue
 		}
-	}
-	if fabName, fabCount := primaryFabric(rp.Resources); fabCount > 0 && fabName != "" {
-		out.NetworkDeviceName = fabName
-		out.NetworkDevicesPerPod = fabCount
+		name := string(k)
+		isAcc := rp.ResourceClaimTemplateName == "" && IsAcceleratorResourceName(name)
+		if isAcc || isFabricResourceName(name) {
+			if out.DeviceRequests == nil {
+				out.DeviceRequests = map[corev1.ResourceName]int64{}
+			}
+			out.DeviceRequests[k] += q.Value()
+		}
 	}
 
 	if svc == nil {
 		return out
 	}
-	effectiveCPU := out.CPUPerPod.MilliValue()
-	effectiveMem := out.MemoryPerPod.Value()
+	runningCPU := out.CPUPerPod.MilliValue()
+	runningMem := out.MemoryPerPod.Value()
 	for _, sc := range svc.Spec.Sidecars {
-		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, "") {
+		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, rp.Role, mn) {
 			continue
 		}
-		cCPU, cMem := resourceListCompute(sc.Resources)
-		effectiveCPU += cCPU
-		effectiveMem += cMem
+		cCPU, cMem := auxResourceListCompute(sc.Resources)
+		runningCPU += cCPU
+		runningMem += cMem
 	}
+	effectiveCPU := runningCPU
+	effectiveMem := runningMem
 	for _, ic := range svc.Spec.InitContainers {
-		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, "") {
+		if !auxMatchesRole(ic.Roles, ic.LeaderOnly, rp.Role, mn) {
 			continue
 		}
-		cCPU, cMem := resourceListCompute(ic.Resources)
+		cCPU, cMem := auxResourceListCompute(ic.Resources)
 		if cCPU > effectiveCPU {
 			effectiveCPU = cCPU
 		}
@@ -219,7 +229,10 @@ func roleEffectivePodResources(svc *v1.InferenceDeployment, rp RolePlan) effecti
 	return out
 }
 
-func resourceListCompute(res corev1.ResourceList) (milliCPU, memBytes int64) {
+func auxResourceListCompute(res corev1.ResourceList) (milliCPU, memBytes int64) {
+	if len(res) == 0 {
+		return defaultAuxCPU.MilliValue(), defaultAuxMem.Value()
+	}
 	if q, ok := res[corev1.ResourceCPU]; ok && q.Sign() > 0 {
 		milliCPU = q.MilliValue()
 	}

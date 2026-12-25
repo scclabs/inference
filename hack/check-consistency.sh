@@ -12,9 +12,20 @@ if [ "$WEBHOOK_PATHS" != "$CHART_WEBHOOK_PATHS" ]; then
   exit 1
 fi
 
-if grep -q "MutatingWebhookConfiguration" config/webhook/manifests.yaml charts/inference/templates/webhook.yaml; then
+if grep -q "MutatingWebhookConfiguration" config/webhook/manifests.yaml config/default/kustomization.yaml config/default/webhookcainjection_patch.yaml charts/inference/templates/webhook.yaml; then
   echo "ERROR: obsolete MutatingWebhookConfiguration found in webhook manifests" >&2
   exit 1
+fi
+
+if grep -q -- "--default-rdma-mode" config/manager/manager.yaml config/default/manager_webhook_patch.yaml; then
+  echo "ERROR: obsolete --default-rdma-mode flag found in kustomize manager manifests" >&2
+  exit 1
+fi
+
+if [ -x bin/kustomize ]; then
+  bin/kustomize build config/default >/dev/null
+elif command -v kustomize >/dev/null 2>&1; then
+  kustomize build config/default >/dev/null
 fi
 
 if awk '

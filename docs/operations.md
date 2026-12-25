@@ -39,7 +39,7 @@ kubectl get events --field-selector reason=SuspectedNodeFault -A
 | `HardwareHealth=False` 且 `status.isolatedPods > 0` | 宿主机触发 GPU/RDMA 故障 Condition 或坏卡污点，算子已自动摘除故障 Pod（及同 LWS `group-index` 的 Leader Pod）流量标签并向 `Node` 发射标准 `SuspectedNodeFault` Warning Event（开启 `autoEvict` 时自动驱逐重建） |
 | `phase=Stopped` 且 `LifecycleAutoStopped=True` | 触发 `ttlSecondsAfterReady` 定时停机（或用户主动设置 `spec.suspend=true`） |
 | `status.resolvedTotalGPUs` 或 `status.roles[].gpuType` 与预期不符 | 控制器从实际落盘的 `Deployment`/`LWS` 模板回读 `resources` 与 `nodeSelector`；检查角色 `resources` 或外部 Mutating Webhook 注入结果 |
-| `InferencePoolReady=True`（`EPPDisabled`）或 `InferencePoolReady=False`（`InferencePoolCRDAbsent`） | `epp.enabled=false` 时上报 `EPPDisabled` 并直连主 `Service`；未安装 GAIE CRD 时上报 `InferencePoolCRDAbsent` |
+| `InferencePoolReady=True`（`EPPDisabled`）或 `InferencePoolReady=False`（`InferencePoolCRDAbsent` / `EPPRBACForbidden`） | `epp.enabled=false` 时上报 `EPPDisabled` 并直连主 `Service`；未安装 GAIE CRD 或命名空间策略禁止创建 Dedicated EPP `RoleBinding` 时分别上报 `InferencePoolCRDAbsent` / `EPPRBACForbidden`，自动清理半成品 RBAC 并优雅回退至主 `Service` 直连 |
 | `ExposeReady=False`（`GatewayRefRequired`） | 既未在 `spec.expose.gatewayRef.name` 指定 Gateway，也未在 Manager 配置 `--default-gateway-name` |
 | `GangSchedulingReady=False`（`GangCRDAbsent`） | 集群未安装 Volcano / scheduler-plugins `PodGroup` CRD，已回退默认调度器 |
 | `phase=Degraded` 且 `LeaderWorkerSetReady=False`（`LeaderWorkerSetCRDAbsent`） | 集群未安装 `leaderworkerset.x-k8s.io/v1` CRD 或禁用了 LWS 集成，无法创建 `groupSize >= 2` 多机工作负载 |

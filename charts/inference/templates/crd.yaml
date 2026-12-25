@@ -87,7 +87,7 @@ spec:
                       autoIsolate:
                         description: |-
                           AutoIsolate removes inference.scclabs.dev/serving and sets inference.scclabs.dev/isolated=true
-                          on impacted Pods (and同-group LWS Leader Pods) running on unhealthy nodes (default true).
+                          on impacted Pods (and co-grouped LWS Leader Pods) running on unhealthy nodes (default true).
                         type: boolean
                       unhealthyNodeConditions:
                         description: |-
@@ -135,6 +135,10 @@ spec:
                         minimum: 0
                         type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: rollout must set maxSurge > 0 or maxUnavailable > 0
+                      rule: '(has(self.maxSurge) ? self.maxSurge : 0) + (has(self.maxUnavailable)
+                        ? self.maxUnavailable : 0) > 0'
                   terminationGracePeriodSeconds:
                     description: TerminationGracePeriodSeconds overrides Pod terminationGracePeriodSeconds
                       (default 120).
@@ -2252,6 +2256,10 @@ spec:
                   - name
                   type: object
                   x-kubernetes-validations:
+                  - message: leaderOnly sidecar ports cannot set exposeTarget=All
+                    rule: '!has(self.leaderOnly) || !self.leaderOnly || !has(self.ports)
+                      || self.ports.all(p, !has(p.exposeTarget) || p.exposeTarget
+                      != ''All'')'
                   - message: auxiliary container name 'engine' is reserved
                     rule: self.name != 'engine'
                   - message: script is mutually exclusive with command and args
@@ -2708,6 +2716,10 @@ spec:
               rule: '!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) ||
                 size(s.roles) == 0 || s.roles.all(rn, self.roles.exists(r, r.name
                 == rn)))'
+            - message: multi-role deployments with headlessService=true cannot name
+                a role 'workers'
+              rule: '!has(self.headlessService) || !self.headlessService || size(self.roles)
+                == 1 || self.roles.all(r, r.name != ''workers'')'
           status:
             description: InferenceDeploymentStatus reports O(1) observed compilation,
               endpoints, resolved resources, and runtime diagnosis.

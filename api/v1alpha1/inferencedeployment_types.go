@@ -48,6 +48,7 @@ type InferenceDeployment struct {
 	// +kubebuilder:validation:XValidation:rule="!has(self.volumes) || self.volumes.all(v, !has(v.roles) || v.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="volumes[].roles entries must reference defined spec.roles[].name values"
 	// +kubebuilder:validation:XValidation:rule="!has(self.initContainers) || self.initContainers.all(c, !has(c.roles) || size(c.roles) == 0 || c.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="initContainers[].roles entries must reference defined spec.roles[].name values"
 	// +kubebuilder:validation:XValidation:rule="!has(self.sidecars) || self.sidecars.all(s, !has(s.roles) || size(s.roles) == 0 || s.roles.all(rn, self.roles.exists(r, r.name == rn)))",message="sidecars[].roles entries must reference defined spec.roles[].name values"
+	// +kubebuilder:validation:XValidation:rule="!has(self.headlessService) || !self.headlessService || size(self.roles) == 1 || self.roles.all(r, r.name != 'workers')",message="multi-role deployments with headlessService=true cannot name a role 'workers'"
 	Spec   InferenceDeploymentSpec   `json:"spec,omitempty"`
 	Status InferenceDeploymentStatus `json:"status,omitempty"`
 }

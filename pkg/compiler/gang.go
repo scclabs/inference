@@ -94,7 +94,11 @@ func EffectiveGangMinMemberFromPlans(svc *v1.InferenceDeployment, plans []RolePl
 	return max(total, 1)
 }
 
-func effectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []RolePlan) corev1.ResourceList {
+func effectiveGangMinResourcesFromPlans(
+	svc *v1.InferenceDeployment,
+	plans []RolePlan,
+	opts RenderOptions,
+) corev1.ResourceList {
 	if gs := svc.Spec.GangScheduling; gs != nil && len(gs.MinResources) > 0 {
 		out := make(corev1.ResourceList, len(gs.MinResources))
 		for k, q := range gs.MinResources {
@@ -114,37 +118,82 @@ func effectiveGangMinResourcesFromPlans(svc *v1.InferenceDeployment, plans []Rol
 	}
 
 	if explicitMin > 0 && len(plans) == 1 {
-		accumulateRoleResources(svc, out, plans[0], int64(explicitMin), &totalMilliCPU, &totalMemBytes)
+		accumulateSingleRoleExplicitMembers(svc, out, plans[0], int64(explicitMin), opts, &totalMilliCPU, &totalMemBytes)
 	} else {
 		for _, rp := range plans {
-			members := int64(max(rp.MinReplicas, 1)) * int64(max(rp.PodsPerReplica, 1))
-			accumulateRoleResources(svc, out, rp, members, &totalMilliCPU, &totalMemBytes)
+			accumulateRolePlanResources(svc, out, rp, opts, &totalMilliCPU, &totalMemBytes)
 		}
 	}
-	out[corev1.ResourceCPU] = *resource.NewMilliQuantity(totalMilliCPU, resource.DecimalSI)
-	out[corev1.ResourceMemory] = *resource.NewQuantity(totalMemBytes, resource.BinarySI)
+	if totalMilliCPU > 0 || !opts.OmitDefaultResources {
+		out[corev1.ResourceCPU] = *resource.NewMilliQuantity(totalMilliCPU, resource.DecimalSI)
+	}
+	if totalMemBytes > 0 || !opts.OmitDefaultResources {
+		out[corev1.ResourceMemory] = *resource.NewQuantity(totalMemBytes, resource.BinarySI)
+	}
 	return out
 }
 
-func accumulateRoleResources(
+func accumulateSingleRoleExplicitMembers(
 	svc *v1.InferenceDeployment,
 	out corev1.ResourceList,
 	rp RolePlan,
-	members int64,
+	explicitMembers int64,
+	opts RenderOptions,
 	totalMilliCPU, totalMemBytes *int64,
 ) {
-	rb := roleEffectivePodResources(svc, rp)
+	if rp.WorkloadKind == WorkloadKindLeaderWorkerSet && rp.PodsPerReplica >= 2 {
+		groupSz := int64(rp.PodsPerReplica)
+		leaders := min(max((explicitMembers+groupSz-1)/groupSz, 1), explicitMembers)
+		workers := max(explicitMembers-leaders, 0)
+		accumulateTemplateMembers(svc, out, rp, MultiNodeRoleLeader, leaders, opts, totalMilliCPU, totalMemBytes)
+		if workers > 0 {
+			accumulateTemplateMembers(svc, out, rp, MultiNodeRoleWorker, workers, opts, totalMilliCPU, totalMemBytes)
+		}
+		return
+	}
+	accumulateTemplateMembers(svc, out, rp, "", explicitMembers, opts, totalMilliCPU, totalMemBytes)
+}
+
+func accumulateRolePlanResources(
+	svc *v1.InferenceDeployment,
+	out corev1.ResourceList,
+	rp RolePlan,
+	opts RenderOptions,
+	totalMilliCPU, totalMemBytes *int64,
+) {
+	baseRep := int64(max(rp.MinReplicas, 1))
+	if rp.WorkloadKind == WorkloadKindLeaderWorkerSet && rp.PodsPerReplica >= 2 {
+		workers := baseRep * int64(rp.PodsPerReplica-1)
+		accumulateTemplateMembers(svc, out, rp, MultiNodeRoleLeader, baseRep, opts, totalMilliCPU, totalMemBytes)
+		accumulateTemplateMembers(svc, out, rp, MultiNodeRoleWorker, workers, opts, totalMilliCPU, totalMemBytes)
+		return
+	}
+	members := baseRep * int64(max(rp.PodsPerReplica, 1))
+	accumulateTemplateMembers(svc, out, rp, "", members, opts, totalMilliCPU, totalMemBytes)
+}
+
+func accumulateTemplateMembers(
+	svc *v1.InferenceDeployment,
+	out corev1.ResourceList,
+	rp RolePlan,
+	mn MultiNodeRole,
+	members int64,
+	opts RenderOptions,
+	totalMilliCPU, totalMemBytes *int64,
+) {
+	if members <= 0 {
+		return
+	}
+	rb := roleEffectivePodResourcesWithOptions(svc, rp, mn, opts)
 	*totalMilliCPU += rb.CPUPerPod.MilliValue() * members
 	*totalMemBytes += rb.MemoryPerPod.Value() * members
-	if rb.AcceleratorsPerPod > 0 && rb.AcceleratorName != "" {
-		prev := out[rb.AcceleratorName]
-		prev.Add(*resource.NewQuantity(int64(rb.AcceleratorsPerPod)*members, resource.DecimalSI))
-		out[rb.AcceleratorName] = prev
-	}
-	if rb.NetworkDevicesPerPod > 0 && rb.NetworkDeviceName != "" {
-		prev := out[rb.NetworkDeviceName]
-		prev.Add(*resource.NewQuantity(int64(rb.NetworkDevicesPerPod)*members, resource.DecimalSI))
-		out[rb.NetworkDeviceName] = prev
+	for devName, perPod := range rb.DeviceRequests {
+		if perPod <= 0 {
+			continue
+		}
+		prev := out[devName]
+		prev.Add(*resource.NewQuantity(perPod*members, resource.DecimalSI))
+		out[devName] = prev
 	}
 }
 
@@ -179,16 +228,18 @@ func validateGangScheduling(svc *v1.InferenceDeployment) error {
 func renderPodGroupFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
-	detectedProvider string,
+	rev string,
+	opts RenderOptions,
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
 	if effectiveStopped || !IsGangSchedulingEnabled(svc) {
 		return nil
 	}
-	provider := EffectiveGangProvider(svc, detectedProvider)
+	provider := EffectiveGangProvider(svc, opts.GangProvider)
 	minMember := int64(EffectiveGangMinMemberFromPlans(svc, plans))
-	minRes := resourceListToMap(effectiveGangMinResourcesFromPlans(svc, plans))
+	minRes := resourceListToMap(effectiveGangMinResourcesFromPlans(svc, plans, opts))
 	primaryRole := primaryRoleLabel(svc)
+	labels := workloadLabelsWithOptions(svc, primaryRole, rev, opts)
 
 	switch provider {
 	case GangProviderSchedulerPlugins:
@@ -201,7 +252,7 @@ func renderPodGroupFromPlans(
 			SchedulerPluginsPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			workloadLabels(svc, primaryRole),
+			labels,
 			specMap,
 		)
 	default:
@@ -225,7 +276,7 @@ func renderPodGroupFromPlans(
 			VolcanoPodGroupGVK.Kind,
 			PodGroupName(svc.Name),
 			svc.Namespace,
-			workloadLabels(svc, primaryRole),
+			labels,
 			specMap,
 		)
 	}

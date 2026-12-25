@@ -58,6 +58,8 @@ func validatePDBSpec(pdb *v1.PDBSpec) error {
 func renderPodDisruptionBudgetsFromPlans(
 	svc *v1.InferenceDeployment,
 	plans []RolePlan,
+	rev string,
+	opts RenderOptions,
 ) []*policyv1.PodDisruptionBudget {
 	if svc == nil || svc.Spec.Suspend || svc.Spec.Availability == nil || svc.Spec.Availability.PDB == nil {
 		return nil
@@ -66,7 +68,7 @@ func renderPodDisruptionBudgetsFromPlans(
 
 	out := make([]*policyv1.PodDisruptionBudget, 0, len(plans))
 	for _, rp := range plans {
-		out = append(out, buildPDB(svc, rp.Role, rp.IsPrimarySingle, minAvail, maxUnavail))
+		out = append(out, buildPDB(svc, rp.Role, rp.IsPrimarySingle, rev, opts, minAvail, maxUnavail))
 	}
 	return out
 }
@@ -75,13 +77,15 @@ func buildPDB(
 	svc *v1.InferenceDeployment,
 	role string,
 	isPrimarySingle bool,
+	rev string,
+	opts RenderOptions,
 	minAvail, maxUnavail *intstr.IntOrString,
 ) *policyv1.PodDisruptionBudget {
 	return &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      pdbName(svc.Name, role, isPrimarySingle),
 			Namespace: svc.Namespace,
-			Labels:    workloadLabels(svc, role),
+			Labels:    workloadLabelsWithOptions(svc, role, rev, opts),
 		},
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			MinAvailable:   minAvail,

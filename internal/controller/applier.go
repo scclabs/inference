@@ -40,6 +40,7 @@ import (
 type applyPlanResult struct {
 	poolApplied          bool
 	poolErr              error
+	eppForbiddenErr      error
 	exposeGatewayMissing bool
 	exposeRouteApplied   bool
 	exposeRouteName      string
@@ -50,6 +51,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	plan *compiler.CompiledPlan,
+	compileIn compiler.CompileInput,
 	forceReapply bool,
 	effectiveStopped bool,
 ) (applyPlanResult, error) {
@@ -60,7 +62,23 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 		return applyPlanResult{}, err
 	}
 
+	eppForbiddenErr, err := r.applyPlanEPPObjects(ctx, svc, plan, forceReapply)
+	if err != nil {
+		return applyPlanResult{}, err
+	}
+	if eppForbiddenErr != nil {
+		fbIn := compileIn
+		fbIn.ForceDisableEPP = true
+		fbIn.IncludeWorkloads = false
+		fbPlan, fbErr := compiler.Compile(svc, fbIn)
+		if fbErr != nil {
+			return applyPlanResult{}, fbErr
+		}
+		plan = fbPlan
+	}
+
 	res := applyPlanResult{
+		eppForbiddenErr:      eppForbiddenErr,
 		exposeGatewayMissing: plan.ExposeGatewayMissing,
 		endpoints:            plan.Endpoints,
 	}
@@ -68,7 +86,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 		res.poolApplied, res.poolErr = inferencePoolApplyResult(
 			applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
 	} else {
-		res.poolApplied = !r.DisableGatewayIntegration
+		res.poolApplied = !r.DisableGatewayIntegration && eppForbiddenErr == nil
 	}
 	if plan.InferenceObjective != nil {
 		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
@@ -205,14 +223,28 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 			return err
 		}
 	}
+	return nil
+}
+
+func (r *InferenceDeploymentReconciler) applyPlanEPPObjects(
+	ctx context.Context,
+	svc *v1.InferenceDeployment,
+	plan *compiler.CompiledPlan,
+	forceReapply bool,
+) (error, error) {
 	for _, obj := range plan.EPPObjects {
-		if clientObj, ok := obj.(client.Object); ok {
-			if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, clientObj, forceReapply); err != nil {
-				return err
+		clientObj, ok := obj.(client.Object)
+		if !ok {
+			continue
+		}
+		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, clientObj, forceReapply); err != nil {
+			if apierrors.IsForbidden(err) {
+				return err, nil
 			}
+			return nil, err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (r *InferenceDeploymentReconciler) syncLeaderWorkerSetCondition(

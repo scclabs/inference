@@ -54,11 +54,11 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 | `webhook.enabled` / `timeoutSeconds` | `enableWebhooks` / `--enable-webhooks` | `false` / `10` | 启用单一 Fail-Closed `InferenceDeployment` Validating Webhook |
 | `concurrency.maxConcurrentReconciles` | `maxConcurrentReconciles` / `--max-concurrent-reconciles` | `8` | 控制器最大并发调谐协程数 |
 | `kubeAPI.qps` / `kubeAPI.burst` | `kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | Kubernetes API Server 客户端速率限制 |
-| `epp.defaultEnabled` | `defaultEPPEnabled` / `--default-epp-enabled` | `true` | `spec.epp.enabled` 省略时是否默认创建 `InferencePool` 与 Dedicated EPP；设为 `false` 时自动裁剪 `roles`/`rolebindings`/`serviceaccounts` RBAC |
+| `epp.defaultEnabled` | `defaultEPPEnabled` / `--default-epp-enabled` | `true` | `spec.epp.enabled` 省略时是否默认创建 `InferencePool` 与 Dedicated EPP（单实例仍可通过 `spec.epp.enabled` 显式覆盖） |
 | `gateway.default{Name,Namespace,SectionName}` | `defaultGateway{Name,Namespace,SectionName}` | `""` | `spec.expose` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
 | `gateway.defaultModelHeader` | `defaultModelHeader` / `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `watchNamespaces` | `watchNamespaces` / `--watch-namespaces` | `[]` | 非空时创建每命名空间 `Role` + `RoleBinding` |
-| `integrations.{gang,lws,gateway,keda}.enabled` | `enable{Gang,LWS,Gateway,KEDA}Integration` | `true` | 同时控制 Helm RBAC 与 Manager 运行时集成开关 |
+| `integrations.{gang,lws,gateway,keda}.enabled` | `enable{Gang,LWS,Gateway,KEDA}Integration` | `true` | 同时控制 Helm RBAC 与 Manager 运行时集成开关（`gateway.enabled=false` 时自动裁剪 GAIE/`HTTPRoute` 及 EPP `roles`/`rolebindings`/`serviceaccounts` RBAC） |
 | `features.preStopMode` | `preStopHandlerMode` / `--prestop-handler-mode` | `sleep` | `sleep`（原生 `Lifecycle.Sleep`）或 `exec`（`/bin/sh -c "sleep N"`） |
 | `omitDefaultResources` | `omitDefaultResources` / `--omit-default-resources` | `false` | 设为 `true` 时不自动注入默认 CPU/Memory，适用于外部 Mutating Webhook 注入机型与 GPU 资源 |
 | `defaultWorkerCPU` / `defaultWorkerMemory` / `defaultShmSize` | `defaultWorker{CPU,Memory}` / `defaultShmSize` | `"8"` / `"32Gi"` / `"8Gi"` | 角色未指定资源时的默认 CPU、内存与 `/dev/shm` 回退大小 |

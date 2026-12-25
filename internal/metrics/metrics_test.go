@@ -29,6 +29,14 @@ func TestAggregatedPhaseMetricsAndZeroLeakDeletion(t *testing.T) {
 	SetPerDeploymentMetricsEnabled(false)
 	defer SetPerDeploymentMetricsEnabled(false)
 
+	// Empty phase must be ignored without creating a dirty phase="" time series.
+	ObserveDeploymentStatus(&v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "uninit", Namespace: "ns-metrics"},
+	})
+	if got := testutil.ToFloat64(DeploymentsByPhase.WithLabelValues("ns-metrics", "")); got != 0 {
+		t.Fatalf("empty phase count = %v, want 0", got)
+	}
+
 	svc := &v1.InferenceDeployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "m-svc-1", Namespace: "ns-metrics"},
 		Status:     v1.InferenceDeploymentStatus{Phase: v1.DeploymentPhaseStarting},

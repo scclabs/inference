@@ -13,7 +13,6 @@ spec:
         args:
         - --leader-elect=true
         - --health-probe-bind-address=:8081
-        - --default-rdma-mode=IB
         - --allow-tenant-host-network=false
         - --enable-webhooks=true
         ports:

@@ -71,6 +71,8 @@ func inferenceObjectiveName(svcName string) string {
 
 func renderInferenceObjective(
 	svc *v1.InferenceDeployment,
+	rev string,
+	opts RenderOptions,
 	eppEnabled bool,
 	effectiveStopped bool,
 ) *unstructured.Unstructured {
@@ -88,7 +90,7 @@ func renderInferenceObjective(
 		"InferenceObjective",
 		inferenceObjectiveName(svc.Name),
 		svc.Namespace,
-		workloadLabels(svc, primaryRoleLabel(svc)),
+		workloadLabelsWithOptions(svc, primaryRoleLabel(svc), rev, opts),
 		specMap,
 	)
 }
@@ -141,8 +143,27 @@ func collectRoleAndServingPorts(svc *v1.InferenceDeployment, plans []RolePlan) [
 	}
 	for _, rp := range plans {
 		appendContainerServicePorts(&ports, rp.Ports, seenNames, seenNums)
+		appendMatchingSidecarServicePorts(&ports, svc, rp.Role, seenNames, seenNums)
 	}
 	return ports
+}
+
+func appendMatchingSidecarServicePorts(
+	dst *[]corev1.ServicePort,
+	svc *v1.InferenceDeployment,
+	roleName string,
+	seenNames, seenNums map[string]struct{},
+) {
+	if svc == nil {
+		return
+	}
+	for i := range svc.Spec.Sidecars {
+		sc := &svc.Spec.Sidecars[i]
+		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, roleName, MultiNodeRoleLeader) {
+			continue
+		}
+		appendContainerServicePorts(dst, sc.Ports, seenNames, seenNums)
+	}
 }
 
 func appendContainerServicePorts(
@@ -254,6 +275,7 @@ func renderRoleInternalServices(
 			seenNums[fmt.Sprintf("%s:%d", sp.Protocol, sp.Port)] = struct{}{}
 		}
 		appendContainerServicePorts(&svcPorts, rp.Ports, seenNames, seenNums)
+		appendMatchingSidecarServicePorts(&svcPorts, svc, rp.Role, seenNames, seenNums)
 
 		out = append(out, &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
@@ -280,7 +302,7 @@ func renderExposedPortServices(
 	var endpoints []v1.ServiceEndpoint
 	seenSvcNames := map[string]struct{}{}
 
-	emit := func(rp RolePlan, p v1.ContainerPortSpec) {
+	emit := func(rp RolePlan, p v1.ContainerPortSpec, forceLeader bool) {
 		if !p.Expose {
 			return
 		}
@@ -297,7 +319,8 @@ func renderExposedPortServices(
 			v1.LabelDeployment: svc.Name,
 			v1.LabelRole:       rp.Role,
 		}
-		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet && p.EffectiveExposeTarget() == v1.PortExposeTargetLeader {
+		targetLeader := forceLeader || p.EffectiveExposeTarget() == v1.PortExposeTargetLeader
+		if rp.WorkloadKind == WorkloadKindLeaderWorkerSet && targetLeader {
 			sel[v1.LabelLWSNode] = v1.LabelLWSNodeLeader
 		}
 		sp := corev1.ServicePort{
@@ -338,7 +361,7 @@ func renderExposedPortServices(
 
 	for _, rp := range plans {
 		for _, p := range rp.Ports {
-			emit(rp, p)
+			emit(rp, p, false)
 		}
 		for i := range svc.Spec.Sidecars {
 			sc := &svc.Spec.Sidecars[i]
@@ -346,7 +369,7 @@ func renderExposedPortServices(
 				continue
 			}
 			for _, p := range sc.Ports {
-				emit(rp, p)
+				emit(rp, p, sc.LeaderOnly)
 			}
 		}
 	}
@@ -622,7 +645,12 @@ func renderEPPService(svc *v1.InferenceDeployment, rev string, opts RenderOption
 	}
 }
 
-func renderInferencePool(svc *v1.InferenceDeployment, eppEnabled bool) *unstructured.Unstructured {
+func renderInferencePool(
+	svc *v1.InferenceDeployment,
+	rev string,
+	opts RenderOptions,
+	eppEnabled bool,
+) *unstructured.Unstructured {
 	if !eppEnabled {
 		return nil
 	}
@@ -648,7 +676,7 @@ func renderInferencePool(svc *v1.InferenceDeployment, eppEnabled bool) *unstruct
 		kindInferencePool,
 		InferencePoolName(svc.Name),
 		svc.Namespace,
-		workloadLabels(svc, primaryRoleLabel(svc)),
+		workloadLabelsWithOptions(svc, primaryRoleLabel(svc), rev, opts),
 		map[string]any{
 			"selector": map[string]any{
 				"matchLabels": map[string]any{

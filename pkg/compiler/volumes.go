@@ -60,6 +60,7 @@ func buildWorkerVolumesAndInits(
 	}}
 	mounts := []corev1.VolumeMount{{Name: DefaultShmVolumeName, MountPath: "/dev/shm"}}
 
+	var sharedMounts []corev1.VolumeMount
 	for _, ev := range svc.Spec.Volumes {
 		if len(ev.Roles) > 0 && !slices.Contains(ev.Roles, rp.Role) {
 			continue
@@ -67,8 +68,10 @@ func buildWorkerVolumesAndInits(
 		vol, vm := buildVolumeAndMount(ev)
 		volumes = append(volumes, vol)
 		mounts = append(mounts, vm)
+		if ev.Secret == nil {
+			sharedMounts = append(sharedMounts, vm)
+		}
 	}
-	sharedMounts := sharedAuxiliaryVolumeMounts(mounts)
 
 	var initContainers []corev1.Container
 	for i := range svc.Spec.InitContainers {
@@ -238,15 +241,4 @@ func auxMatchesRole(roles []string, leaderOnly bool, roleName string, mn MultiNo
 		}
 	}
 	return false
-}
-
-func sharedAuxiliaryVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
-	out := make([]corev1.VolumeMount, 0, len(mounts))
-	for _, vm := range mounts {
-		if vm.Name == DefaultShmVolumeName {
-			continue
-		}
-		out = append(out, vm)
-	}
-	return out
 }

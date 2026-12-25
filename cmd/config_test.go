@@ -173,6 +173,21 @@ func TestValidateManagerConfig(t *testing.T) {
 			mutate:  func(c *managerConfig) { c.KubeAPIQPS = 0 },
 			wantErr: "kube-api-qps",
 		},
+		{
+			name:    "invalid default-worker-cpu quantity",
+			mutate:  func(c *managerConfig) { c.DefaultWorkerCPU = "not-a-qty" },
+			wantErr: "default-worker-cpu",
+		},
+		{
+			name:    "non-positive default-shm-size quantity",
+			mutate:  func(c *managerConfig) { c.DefaultShmSize = "0" },
+			wantErr: "default-shm-size",
+		},
+		{
+			name:    "invalid prometheus-address URL",
+			mutate:  func(c *managerConfig) { c.PrometheusAddress = "ftp://bad" },
+			wantErr: "prometheus-address",
+		},
 	}
 
 	for _, tc := range cases {
