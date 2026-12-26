@@ -18,11 +18,51 @@ package compiler
 
 import (
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
+
+const (
+	defaultDeploymentProgressDeadlineSeconds  = int32(600)
+	deploymentProgressDeadlineHeadroomSeconds = int64(120)
+	maxDeploymentProgressDeadlineSeconds      = int32(86400)
+)
+
+// deploymentProgressDeadlineSeconds derives Deployment.spec.progressDeadlineSeconds from
+// rendered StartupProbes (native sidecars in initContainers run sequentially before
+// regular containers, which run in parallel). Returns nil when the computed deadline does
+// not exceed Kubernetes' 600s default so existing Deployments keep zero spec diff.
+func deploymentProgressDeadlineSeconds(podSpec corev1.PodSpec) *int32 {
+	var initBudget int64
+	for i := range podSpec.InitContainers {
+		initBudget += probeStartupBudgetSeconds(podSpec.InitContainers[i].StartupProbe)
+		if initBudget >= int64(maxDeploymentProgressDeadlineSeconds) {
+			return new(maxDeploymentProgressDeadlineSeconds)
+		}
+	}
+
+	var containerBudget int64
+	for i := range podSpec.Containers {
+		b := probeStartupBudgetSeconds(podSpec.Containers[i].StartupProbe)
+		containerBudget = max(containerBudget, b)
+	}
+
+	totalBudget := initBudget + containerBudget
+	if totalBudget <= 0 {
+		return nil
+	}
+	deadline := totalBudget + deploymentProgressDeadlineHeadroomSeconds
+	if deadline <= int64(defaultDeploymentProgressDeadlineSeconds) {
+		return nil
+	}
+	if deadline > int64(maxDeploymentProgressDeadlineSeconds) {
+		return new(maxDeploymentProgressDeadlineSeconds)
+	}
+	return new(int32(deadline))
+}
 
 func leaderWorkerSetName(svcName string) string {
 	return svcName + "-lws"
@@ -99,7 +139,8 @@ func renderRoleDeployment(
 			Labels:    labels,
 		},
 		Spec: appsv1.DeploymentSpec{
-			Replicas: replicasPtr,
+			Replicas:                replicasPtr,
+			ProgressDeadlineSeconds: deploymentProgressDeadlineSeconds(podTemplate.Spec),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					v1.LabelDeployment: svc.Name,

@@ -795,3 +795,178 @@ func TestGangMinResourcesAndCustomLabelPropagation(t *testing.T) {
 		t.Fatalf("sidecar port 9099 missing: decodeSvc=%v workersSvc=%v", foundOnDecodeSvc, foundOnWorkersSvc)
 	}
 }
+
+func TestDeploymentProgressDeadlineSeconds(t *testing.T) {
+	httpProbe := func(initialDelay, period, timeout, failureThreshold int32) *v1.ProbeSpec {
+		return &v1.ProbeSpec{
+			HTTPGet:             &v1.HTTPGetProbeSpec{Path: "/health", Port: 8000},
+			InitialDelaySeconds: initialDelay,
+			PeriodSeconds:       period,
+			TimeoutSeconds:      timeout,
+			FailureThreshold:    failureThreshold,
+		}
+	}
+
+	cases := []struct {
+		name     string
+		startup  *v1.ProbeSpec
+		sidecars []v1.SidecarSpec
+		want     *int32
+	}{
+		{
+			name: "no startupProbe preserves K8s 600s default",
+			want: nil,
+		},
+		{
+			name:    "default startupProbe timing (30s) preserves K8s 600s default",
+			startup: httpProbe(0, 0, 0, 0),
+			want:    nil,
+		},
+		{
+			name:    "short startupProbe at 480s boundary (480+120=600) preserves nil",
+			startup: httpProbe(0, 10, 0, 48),
+			want:    nil,
+		},
+		{
+			name:    "startupProbe just above boundary (490+120=610) sets progressDeadlineSeconds",
+			startup: httpProbe(0, 10, 0, 49),
+			want:    new(int32(610)),
+		},
+		{
+			name:    "122B cold-start startupProbe (30+240*10=2430 -> 2550)",
+			startup: httpProbe(30, 10, 0, 240),
+			want:    new(int32(2550)),
+		},
+		{
+			name:    "default periodSeconds (10s) applied when omitted (100*10=1000 -> 1120)",
+			startup: httpProbe(0, 0, 0, 100),
+			want:    new(int32(1120)),
+		},
+		{
+			name:    "timeoutSeconds exceeding periodSeconds uses max(period, timeout) (60*15=900 -> 1020)",
+			startup: httpProbe(0, 5, 15, 60),
+			want:    new(int32(1020)),
+		},
+		{
+			name: "sidecar readyCheck with long startupProbe (10+90*10=910 -> 1030)",
+			sidecars: []v1.SidecarSpec{{
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:  "weight-loader",
+					Image: "ghcr.io/example/loader:v1",
+				},
+				ReadyCheck: httpProbe(10, 10, 0, 90),
+			}},
+			want: new(int32(1030)),
+		},
+		{
+			name:    "sequential sidecar readyCheck (300s) plus engine startupProbe (300s) -> 720",
+			startup: httpProbe(0, 10, 0, 30),
+			sidecars: []v1.SidecarSpec{{
+				AuxContainerSpec: v1.AuxContainerSpec{
+					Name:  "proxy",
+					Image: "ghcr.io/example/proxy:v1",
+				},
+				ReadyCheck: httpProbe(0, 10, 0, 30),
+			}},
+			want: new(int32(720)),
+		},
+		{
+			name:    "extreme startupProbe capped at 86400s",
+			startup: httpProbe(600, 300, 0, 360),
+			want:    new(int32(86400)),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &v1.InferenceDeployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "qwen-122b", Namespace: "ai-ns"},
+				Spec: v1.InferenceDeploymentSpec{
+					Sidecars: tc.sidecars,
+					Roles: []v1.RoleSpec{{
+						Name:         "serving",
+						Image:        "vllm/vllm-openai:v0.9.2",
+						StartupProbe: tc.startup,
+						ReadinessProbe: &v1.ProbeSpec{
+							HTTPGet:       &v1.HTTPGetProbeSpec{Path: "/health", Port: 8000},
+							PeriodSeconds: 5,
+						},
+					}},
+				},
+			}
+			if err := ValidateInferenceDeployment(svc); err != nil {
+				t.Fatalf("ValidateInferenceDeployment: %v", err)
+			}
+			plan, err := Compile(svc, baseCompileInput())
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if len(plan.Deployments) != 1 {
+				t.Fatalf("Deployments len = %d, want 1", len(plan.Deployments))
+			}
+			got := plan.Deployments[0].Spec.ProgressDeadlineSeconds
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("ProgressDeadlineSeconds = %d, want nil", *got)
+				}
+				return
+			}
+			if got == nil || *got != *tc.want {
+				var gotVal int32
+				if got != nil {
+					gotVal = *got
+				}
+				t.Fatalf("ProgressDeadlineSeconds = %v (val %d), want %d", got, gotVal, *tc.want)
+			}
+		})
+	}
+
+	t.Run("role-scoped sidecar readyCheck only affects matching role Deployment", func(t *testing.T) {
+		tr := true
+		svc := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "pd-deadline", Namespace: "ai-ns"},
+			Spec: v1.InferenceDeploymentSpec{
+				Sidecars: []v1.SidecarSpec{{
+					AuxContainerSpec: v1.AuxContainerSpec{
+						Name:  "decode-init-proxy",
+						Image: "ghcr.io/example/proxy:v1",
+						Roles: []string{"decode"},
+					},
+					ReadyCheck: httpProbe(10, 10, 0, 90),
+				}},
+				Roles: []v1.RoleSpec{
+					{
+						Name:    "prefill",
+						Ingress: &tr,
+						Image:   "vllm/vllm-openai:v0.9.2",
+					},
+					{
+						Name:    "decode",
+						Ingress: &tr,
+						Image:   "vllm/vllm-openai:v0.9.2",
+					},
+				},
+			},
+		}
+		if err := ValidateInferenceDeployment(svc); err != nil {
+			t.Fatalf("ValidateInferenceDeployment: %v", err)
+		}
+		plan, err := Compile(svc, baseCompileInput())
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if len(plan.Deployments) != 2 {
+			t.Fatalf("Deployments len = %d, want 2", len(plan.Deployments))
+		}
+		deadlines := map[string]*int32{}
+		for _, dep := range plan.Deployments {
+			deadlines[dep.Name] = dep.Spec.ProgressDeadlineSeconds
+		}
+		if deadlines["pd-deadline-prefill"] != nil {
+			t.Fatalf("prefill ProgressDeadlineSeconds = %d, want nil", *deadlines["pd-deadline-prefill"])
+		}
+		if got := deadlines["pd-deadline-decode"]; got == nil || *got != 1030 {
+			t.Fatalf("decode ProgressDeadlineSeconds = %v, want 1030", got)
+		}
+	})
+}
