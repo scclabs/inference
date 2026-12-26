@@ -22,6 +22,9 @@ data:
     maxConcurrentReconciles: {{ .Values.concurrency.maxConcurrentReconciles }}
     prometheusAddress: {{ .Values.prometheusAddress | quote }}
     defaultEPPEnabled: {{ .Values.epp.defaultEnabled }}
+    {{- if .Values.epp.defaultImage }}
+    defaultEPPImage: {{ .Values.epp.defaultImage | quote }}
+    {{- end }}
     defaultGatewayName: {{ .Values.gateway.defaultName | quote }}
     defaultGatewayNamespace: {{ .Values.gateway.defaultNamespace | quote }}
     defaultGatewaySectionName: {{ .Values.gateway.defaultSectionName | quote }}

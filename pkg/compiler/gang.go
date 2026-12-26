@@ -258,9 +258,6 @@ func renderPodGroupFromPlans(
 	default:
 		queue := strings.TrimSpace(svc.Spec.GangScheduling.Queue)
 		if queue == "" {
-			queue = effectiveQueueName(svc)
-		}
-		if queue == "" {
 			queue = "default"
 		}
 		specMap := map[string]any{

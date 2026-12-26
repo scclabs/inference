@@ -638,7 +638,7 @@ type GangSchedulingSpec struct {
 	// +kubebuilder:validation:Enum=auto;volcano;scheduler-plugins
 	// +optional
 	Provider string `json:"provider,omitempty"`
-	// Queue specifies the Volcano queue name (defaults to metadata.labels["kueue.x-k8s.io/queue-name"], then "default").
+	// Queue specifies the Volcano queue name (defaults to "default").
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	Queue string `json:"queue,omitempty"`

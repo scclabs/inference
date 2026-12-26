@@ -176,6 +176,7 @@ type deploymentFingerprintInput struct {
 	CRDPresenceMask       uint8
 	AutoStopped           bool
 	DefaultPromAddr       string
+	DefaultEPPImage       string
 	DefaultGateway        string
 	DefaultModelHeader    string
 }
@@ -207,6 +208,7 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	writeStr(in.GangProvider)
 	writeInt(int64(in.CRDPresenceMask))
 	writeStr(in.DefaultPromAddr)
+	writeStr(in.DefaultEPPImage)
 	writeStr(in.DefaultGateway)
 	writeStr(in.DefaultModelHeader)
 	writeBool(in.AutoStopped)

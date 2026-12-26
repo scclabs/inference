@@ -491,6 +491,9 @@ func renderEPPDeployment(
 ) *appsv1.Deployment {
 	eppName := EPPName(svc.Name)
 	eppImg := DefaultEPPImage
+	if strings.TrimSpace(opts.DefaultEPPImage) != "" {
+		eppImg = strings.TrimSpace(opts.DefaultEPPImage)
+	}
 	replicas := int32(1)
 	var extraArgs []string
 	var env []corev1.EnvVar

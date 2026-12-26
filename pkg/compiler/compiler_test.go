@@ -335,6 +335,10 @@ func TestMultiRoleLLMDNativePDDoesNotCollidePortsAndSupportsLWSWorkerOverride(t 
 	if minRes["nvidia.com/gpu"] != "24" {
 		t.Fatalf("PodGroup minResources[nvidia.com/gpu] = %q, want 24", minRes["nvidia.com/gpu"])
 	}
+	pgQueue, _, _ := unstructured.NestedString(plan.PodGroup.Object, "spec", "queue")
+	if pgQueue != "default" {
+		t.Fatalf("PodGroup queue = %q, want default (must not conflate Kueue LocalQueue label)", pgQueue)
+	}
 }
 
 func TestEvaluateLifecycleTTL(t *testing.T) {

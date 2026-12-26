@@ -105,6 +105,7 @@ type managerConfig struct {
 	MaxConcurrentReconciles     int        `json:"maxConcurrentReconciles"`
 	PrometheusAddress           string     `json:"prometheusAddress"`
 	DefaultEPPEnabled           bool       `json:"defaultEPPEnabled"`
+	DefaultEPPImage             string     `json:"defaultEPPImage"`
 	DefaultGatewayName          string     `json:"defaultGatewayName"`
 	DefaultGatewayNamespace     string     `json:"defaultGatewayNamespace"`
 	DefaultGatewaySectionName   string     `json:"defaultGatewaySectionName"`
@@ -150,6 +151,7 @@ func defaultManagerConfig() managerConfig {
 		MaxConcurrentReconciles:     8,
 		PrometheusAddress:           compiler.DefaultPrometheusAddress,
 		DefaultEPPEnabled:           true,
+		DefaultEPPImage:             compiler.DefaultEPPImage,
 		DefaultModelHeader:          compiler.DefaultModelHeaderName,
 		EnableGangIntegration:       true,
 		EnableLWSIntegration:        true,
@@ -205,6 +207,8 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Default Prometheus server address injected into KEDA prometheus triggers.")
 	fs.BoolVar(&cfg.DefaultEPPEnabled, "default-epp-enabled", cfg.DefaultEPPEnabled,
 		"Enable InferencePool and Dedicated EPP by default when spec.epp.enabled is omitted.")
+	fs.StringVar(&cfg.DefaultEPPImage, "default-epp-image", cfg.DefaultEPPImage,
+		"Default Endpoint Picker container image used when spec.epp.image is omitted.")
 	fs.StringVar(&cfg.DefaultGatewayName, "default-gateway-name", cfg.DefaultGatewayName,
 		"Default Gateway name for HTTPRoutes when spec.expose.gatewayRef.name is omitted.")
 	fs.StringVar(&cfg.DefaultGatewayNamespace, "default-gateway-namespace", cfg.DefaultGatewayNamespace,

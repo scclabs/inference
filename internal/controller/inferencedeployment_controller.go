@@ -80,6 +80,7 @@ type InferenceDeploymentReconciler struct {
 	MaxConcurrentReconciles     int
 	DefaultPrometheusAddress    string
 	DefaultEPPEnabled           bool
+	DefaultEPPImage             string
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
@@ -174,6 +175,10 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		ctx, &svc, origStatus, rolePlans, rev, autoStopped, effectiveStopped, eppEnabled,
 	)
 	if err != nil {
+		if !isTransientAPIError(err) && !apierrors.IsConflict(err) {
+			r.markApplyFailed(&svc, origStatus, err)
+			_ = patchDeploymentStatus(ctx, r.Client, origObj, &svc)
+		}
 		return ctrl.Result{}, err
 	}
 	rollbackFingerprint := func() {
@@ -305,6 +310,7 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultWorkerCPU:            r.DefaultWorkerCPU,
 		DefaultWorkerMemory:         r.DefaultWorkerMemory,
 		DefaultShmSize:              r.DefaultShmSize,
+		DefaultEPPImage:             r.DefaultEPPImage,
 		RequireNonRoot:              r.SecurityPolicy.RequireNonRoot,
 	}
 
@@ -521,6 +527,42 @@ func (r *InferenceDeploymentReconciler) markValidationFailed(svc *v1.InferenceDe
 	metrics.ObserveDeploymentStatus(svc)
 }
 
+func (r *InferenceDeploymentReconciler) markApplyFailed(
+	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
+	err error,
+) {
+	msg := err.Error()
+	svc.Status.Phase = v1.DeploymentPhaseDegraded
+	svc.Status.Message = msg
+	svc.Status.ObservedGeneration = svc.Generation
+	if strings.Contains(msg, "HTTPRoute") {
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condExposeReady, Status: metav1.ConditionFalse, Reason: "HTTPRouteApplyFailed",
+			Message: msg, ObservedGeneration: svc.Generation,
+		})
+	}
+	if strings.Contains(msg, "PodGroup") {
+		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+			Type: condGangSchedulingReady, Status: metav1.ConditionFalse, Reason: "PodGroupApplyFailed",
+			Message: msg, ObservedGeneration: svc.Generation,
+		})
+	}
+	var prevReady *metav1.Condition
+	if origStatus != nil {
+		prevReady = meta.FindStatusCondition(origStatus.Conditions, condReady)
+	}
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type: condReady, Status: metav1.ConditionFalse, Reason: "ReconcileFailed",
+		Message: msg, ObservedGeneration: svc.Generation,
+	})
+	if prevReady == nil || prevReady.Reason != "ReconcileFailed" || prevReady.Message != msg || prevReady.ObservedGeneration != svc.Generation {
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "ReconcileFailed", "ApplyPlan", msg)
+	}
+	metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "ReconcileFailed").Inc()
+	metrics.ObserveDeploymentStatus(svc)
+}
+
 func (r *InferenceDeploymentReconciler) populateBaseStatus(
 	svc *v1.InferenceDeployment,
 	rev string,
@@ -556,6 +598,7 @@ func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 		CRDPresenceMask:       r.installedOptionalCRDMask(),
 		AutoStopped:           autoStopped,
 		DefaultPromAddr:       r.DefaultPrometheusAddress,
+		DefaultEPPImage:       r.DefaultEPPImage,
 		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
 		DefaultModelHeader:    r.DefaultModelHeader,
 	})

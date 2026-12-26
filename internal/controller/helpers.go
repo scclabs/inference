@@ -299,10 +299,24 @@ func markOwnerDrift(obj client.Object, fp *FingerprintCache) {
 }
 
 func childSpecOrMetaDrifted(oldObj, newObj client.Object) bool {
-	return newObj.GetGeneration() != oldObj.GetGeneration() ||
-		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+	if !maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
 		!maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
-		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
+		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences()) {
+		return true
+	}
+	oldU, ok1 := oldObj.(*unstructured.Unstructured)
+	newU, ok2 := newObj.(*unstructured.Unstructured)
+	if ok1 && ok2 {
+		return !equality.Semantic.DeepEqual(oldU.Object["spec"], newU.Object["spec"])
+	}
+	return newObj.GetGeneration() != oldObj.GetGeneration()
+}
+
+func markOwnerDriftOnExternalCreate(obj client.Object, fp *FingerprintCache) {
+	if obj != nil && obj.GetAnnotations()[v1.AnnotationSpecHash] != "" {
+		return
+	}
+	markOwnerDrift(obj, fp)
 }
 
 func specOrMetaChangedPredicate() predicate.Predicate {
@@ -335,7 +349,7 @@ func serviceChangedPredicate() predicate.Predicate {
 func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			markOwnerDrift(e.Object, fp)
+			markOwnerDriftOnExternalCreate(e.Object, fp)
 			return true
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
@@ -365,7 +379,7 @@ func deploymentChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			markOwnerDrift(e.Object, fp)
+			markOwnerDriftOnExternalCreate(e.Object, fp)
 			return true
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {
@@ -399,7 +413,7 @@ func lwsChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 func podGroupChangedPredicate(fp *FingerprintCache) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			markOwnerDrift(e.Object, fp)
+			markOwnerDriftOnExternalCreate(e.Object, fp)
 			return true
 		},
 		DeleteFunc: func(e event.DeleteEvent) bool {

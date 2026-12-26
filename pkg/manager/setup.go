@@ -53,6 +53,7 @@ type Options struct {
 	MaxConcurrentReconciles     int
 	DefaultPrometheusAddress    string
 	DefaultEPPEnabled           bool
+	DefaultEPPImage             string
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
@@ -88,6 +89,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles:     opts.MaxConcurrentReconciles,
 		DefaultPrometheusAddress:    opts.DefaultPrometheusAddress,
 		DefaultEPPEnabled:           opts.DefaultEPPEnabled,
+		DefaultEPPImage:             opts.DefaultEPPImage,
 		DefaultGatewayName:          opts.DefaultGatewayName,
 		DefaultGatewayNamespace:     opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:   opts.DefaultGatewaySectionName,

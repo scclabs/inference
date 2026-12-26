@@ -488,7 +488,7 @@ spec:
                     type: string
                   queue:
                     description: Queue specifies the Volcano queue name (defaults
-                      to metadata.labels["kueue.x-k8s.io/queue-name"], then "default").
+                      to "default").
                     maxLength: 63
                     type: string
                   schedulerName:

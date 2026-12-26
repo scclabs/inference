@@ -385,6 +385,7 @@ func hashRenderOptions(hw *revisionHasher, opts RenderOptions) {
 	hw.flag(opts.OmitDefaultResources)
 	hw.flag(opts.RequireNonRoot)
 	hw.pipe(opts.DefaultWorkerCPU + ":" + opts.DefaultWorkerMemory + ":" + opts.DefaultShmSize)
+	hw.pipe(opts.DefaultEPPImage)
 }
 
 func hashNonTemplateSpec(hw *revisionHasher, svc *v1.InferenceDeployment, autoscaled map[string]bool) {

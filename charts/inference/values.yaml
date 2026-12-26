@@ -37,6 +37,7 @@ webhook:
 # Disabling integrations.gateway.enabled omits Dedicated EPP roles/rolebindings/serviceaccounts RBAC.
 epp:
   defaultEnabled: true
+  defaultImage: ""
 
 # Default Gateway API parentRef & model header settings for spec.expose HTTPRoutes.
 gateway:

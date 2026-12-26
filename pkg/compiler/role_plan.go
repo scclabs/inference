@@ -110,17 +110,6 @@ func roleServiceName(svcName, roleName string) string {
 	return svcName + "-" + roleName
 }
 
-func effectiveQueueName(svc *v1.InferenceDeployment) string {
-	if svc == nil || len(svc.Labels) == 0 {
-		return ""
-	}
-	q := strings.TrimSpace(svc.Labels[v1.LabelQueueName])
-	if q == "" || strings.EqualFold(q, "none") {
-		return ""
-	}
-	return q
-}
-
 // BuildRolePlans normalizes svc.Spec.Roles into an ordered slice of RolePlans.
 func BuildRolePlans(svc *v1.InferenceDeployment) []RolePlan {
 	return BuildRolePlansWithState(svc, false)
