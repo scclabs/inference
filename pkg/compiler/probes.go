@@ -26,6 +26,34 @@ import (
 	v1 "github.com/scclabs/inference/api/v1alpha1"
 )
 
+const (
+	defaultProbePeriodSeconds    = int64(10)
+	defaultProbeTimeoutSeconds   = int64(1)
+	defaultProbeFailureThreshold = int64(3)
+)
+
+// probeStartupBudgetSeconds returns the worst-case startup duration budget (in seconds)
+// allowed by p, applying Kubernetes kubelet defaults for unset timing fields.
+func probeStartupBudgetSeconds(p *corev1.Probe) int64 {
+	if p == nil {
+		return 0
+	}
+	initialDelay := max(int64(p.InitialDelaySeconds), 0)
+	period := int64(p.PeriodSeconds)
+	if period <= 0 {
+		period = defaultProbePeriodSeconds
+	}
+	timeout := int64(p.TimeoutSeconds)
+	if timeout <= 0 {
+		timeout = defaultProbeTimeoutSeconds
+	}
+	failureThreshold := int64(p.FailureThreshold)
+	if failureThreshold <= 0 {
+		failureThreshold = defaultProbeFailureThreshold
+	}
+	return initialDelay + failureThreshold*max(period, timeout)
+}
+
 func buildProbe(p *v1.ProbeSpec) *corev1.Probe {
 	if p == nil {
 		return nil
