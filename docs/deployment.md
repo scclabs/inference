@@ -55,6 +55,7 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 | `concurrency.maxConcurrentReconciles` | `maxConcurrentReconciles` / `--max-concurrent-reconciles` | `8` | 控制器最大并发调谐协程数 |
 | `kubeAPI.qps` / `kubeAPI.burst` | `kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | Kubernetes API Server 客户端速率限制 |
 | `epp.defaultEnabled` | `defaultEPPEnabled` / `--default-epp-enabled` | `true` | `spec.epp.enabled` 省略时是否默认创建 `InferencePool` 与 Dedicated EPP（单实例仍可通过 `spec.epp.enabled` 显式覆盖） |
+| `epp.defaultImage` | `defaultEPPImage` / `--default-epp-image` | `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0` | `spec.epp.image` 省略时的默认 Dedicated EPP 镜像（适用于私有镜像仓库代理环境） |
 | `gateway.default{Name,Namespace,SectionName}` | `defaultGateway{Name,Namespace,SectionName}` | `""` | `spec.expose` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
 | `gateway.defaultModelHeader` | `defaultModelHeader` / `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `watchNamespaces` | `watchNamespaces` / `--watch-namespaces` | `[]` | 非空时创建每命名空间 `Role` + `RoleBinding` |

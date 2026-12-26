@@ -108,6 +108,8 @@ type RenderOptions struct {
 	DefaultWorkerMemory string
 	// DefaultShmSize sets fallback /dev/shm sizeLimit when memory is omitted (default "8Gi").
 	DefaultShmSize string
+	// DefaultEPPImage optionally overrides DefaultEPPImage when spec.epp.image is omitted.
+	DefaultEPPImage string
 	// RequireNonRoot enforces PodSecurityContext.RunAsNonRoot=true on workload Pods
 	// when cluster security policy mandates non-root execution.
 	RequireNonRoot bool

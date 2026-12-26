@@ -130,6 +130,7 @@ func main() {
 		MaxConcurrentReconciles:    cfg.MaxConcurrentReconciles,
 		DefaultPrometheusAddress:   cfg.PrometheusAddress,
 		DefaultEPPEnabled:          cfg.DefaultEPPEnabled,
+		DefaultEPPImage:            cfg.DefaultEPPImage,
 		DefaultGatewayName:         cfg.DefaultGatewayName,
 		DefaultGatewayNamespace:    cfg.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:  cfg.DefaultGatewaySectionName,
