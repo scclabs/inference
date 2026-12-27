@@ -173,9 +173,11 @@ func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPol
 			if len(policy.AllowedKEDATriggerTypes) > 0 && !matchesAnyExact(tr.Type, policy.AllowedKEDATriggerTypes) {
 				return fmt.Errorf("%s.type %q is not in allowed KEDA trigger types", tp, tr.Type)
 			}
-			if tr.Type == KEDATriggerTypePrometheus && policy.DenyCustomPrometheusAddress {
-				if strings.TrimSpace(tr.Metadata["serverAddress"]) != "" {
-					return fmt.Errorf("%s.metadata.serverAddress override is disabled by cluster security policy", tp)
+			if isPrometheusTriggerType(tr.Type) && policy.DenyCustomPrometheusAddress {
+				for k, v := range tr.Metadata {
+					if isPrometheusServerAddressKey(k) && strings.TrimSpace(v) != "" {
+						return fmt.Errorf("%s.metadata.serverAddress override is disabled by cluster security policy", tp)
+					}
 				}
 			}
 		}
@@ -184,7 +186,7 @@ func validateSecurityAutoscaling(svc *v1.InferenceDeployment, policy SecurityPol
 }
 
 func validateSecurityVolumes(svc *v1.InferenceDeployment, policy SecurityPolicy) error {
-	if !policy.EnforceCSIDriverAllowlist {
+	if !policy.EnforceCSIDriverAllowlist && len(policy.AllowedCSIDrivers) == 0 {
 		return nil
 	}
 	for i, vol := range svc.Spec.Volumes {

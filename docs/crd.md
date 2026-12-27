@@ -4,7 +4,7 @@ API 组为 `inference.scclabs.dev/v1alpha1`，全仓仅包含 **1 个核心 CRD*
 
 ## InferenceDeployment
 
-采用正交 `spec.roles[]`（1–8 个角色，`groupSize=1` 编译为 `Deployment`，`groupSize>=2` 编译为 `LeaderWorkerSet`）与原生六选一 `spec.volumes[]` 声明单机、多机及异构 P/D 分离推理工作负载；使用标准 `metadata.labels["kueue.x-k8s.io/queue-name"]` 接入 Kueue / Volcano 队列，使用 `spec.suspend` 控制启停：
+采用正交 `spec.roles[]`（1–8 个角色，`groupSize=1` 编译为 `Deployment`，`groupSize>=2` 编译为 `LeaderWorkerSet`）与原生六选一 `spec.volumes[]` 声明单机、多机及异构 P/D 分离推理工作负载；使用标准 `metadata.labels["kueue.x-k8s.io/queue-name"]` 接入 Kueue LocalQueue（Volcano `PodGroup.spec.queue` 由 `spec.gangScheduling.queue` 独立控制，默认 `"default"`），使用 `spec.suspend` 控制启停：
 
 ```yaml
 apiVersion: inference.scclabs.dev/v1alpha1
@@ -13,7 +13,7 @@ metadata:
   name: qwen3-32b
   namespace: default
   labels:
-    kueue.x-k8s.io/queue-name: prod-gpu       # 标准队列标签（自动透传至 PodGroup 与工作负载）
+    kueue.x-k8s.io/queue-name: prod-gpu       # Kueue LocalQueue 标签（自动透传至 PodGroup 与工作负载 metadata.labels）
 spec:
   suspend: false                              # true 时工作负载与 EPP 缩容至 0，清理 ScaledObject/HTTPRoute，Phase=Stopped
   servingPorts: [8000]                        # 主服务端口列表（严格用于主 Service 与 InferencePool.spec.targetPorts[]）
@@ -115,6 +115,7 @@ spec:
 
   gangScheduling:                             # 非空时启用跨全角色聚合 PodGroup（与 minReplicas=0 互斥）
     provider: auto                            # auto | volcano | scheduler-plugins
+    # queue: default                          # 可选：Volcano PodGroup.spec.queue（省略时默认 "default"）
 
   availability:
     rollout:                                  # 同时作用于 Deployment 与 LeaderWorkerSet

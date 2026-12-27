@@ -159,6 +159,14 @@ func renderScaledObject(
 	)
 }
 
+func isPrometheusTriggerType(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), KEDATriggerTypePrometheus)
+}
+
+func isPrometheusServerAddressKey(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(key), "serverAddress")
+}
+
 func buildKEDATriggers(specs []v1.KEDATriggerSpec, defaultPromAddr string) []any {
 	promAddr := strings.TrimSpace(defaultPromAddr)
 	if promAddr == "" {
@@ -167,10 +175,20 @@ func buildKEDATriggers(specs []v1.KEDATriggerSpec, defaultPromAddr string) []any
 	out := make([]any, 0, len(specs))
 	for _, tr := range specs {
 		metaMap := make(map[string]any, len(tr.Metadata)+1)
+		isProm := isPrometheusTriggerType(tr.Type)
+		hasServerAddr := false
 		for k, v := range tr.Metadata {
+			if isProm && isPrometheusServerAddressKey(k) {
+				if strings.TrimSpace(v) == "" {
+					continue
+				}
+				hasServerAddr = true
+				metaMap["serverAddress"] = strings.TrimSpace(v)
+				continue
+			}
 			metaMap[k] = v
 		}
-		if tr.Type == KEDATriggerTypePrometheus && strings.TrimSpace(tr.Metadata["serverAddress"]) == "" {
+		if isProm && !hasServerAddr {
 			metaMap["serverAddress"] = promAddr
 		}
 		item := map[string]any{

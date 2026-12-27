@@ -285,4 +285,36 @@ func TestSamplesAdmittedByAPIServer(t *testing.T) {
 			t.Fatalf("expected Invalid error for multi-role 'workers' with headlessService=true, got: %v", err)
 		}
 	})
+
+	t.Run("rejects gang PodGroup label/annotation hijacking and invalid probe successThreshold", func(t *testing.T) {
+		obj1 := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj1.SetName("invalid-pg-label")
+		roles1, _, _ := unstructured.NestedSlice(obj1.Object, "spec", "roles")
+		roles1[0].(map[string]any)["podLabels"] = map[string]any{"pod-group.scheduling.sigs.k8s.io": "victim-pg"}
+		_ = unstructured.SetNestedSlice(obj1.Object, roles1, "spec", "roles")
+		if err := c.Create(ctx, obj1); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for pod-group label hijack, got: %v", err)
+		}
+
+		obj2 := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj2.SetName("invalid-pg-ann")
+		roles2, _, _ := unstructured.NestedSlice(obj2.Object, "spec", "roles")
+		roles2[0].(map[string]any)["podAnnotations"] = map[string]any{"scheduling.k8s.io/group-name": "victim-pg"}
+		_ = unstructured.SetNestedSlice(obj2.Object, roles2, "spec", "roles")
+		if err := c.Create(ctx, obj2); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for volcano group annotation hijack, got: %v", err)
+		}
+
+		obj3 := decodeFile(t, filepath.Join(samplesDir, "inference_v1alpha1_inferencedeployment.yaml"))
+		obj3.SetName("invalid-liveness-success")
+		roles3, _, _ := unstructured.NestedSlice(obj3.Object, "spec", "roles")
+		roles3[0].(map[string]any)["livenessProbe"] = map[string]any{
+			"tcpSocket":        map[string]any{"port": int64(8000)},
+			"successThreshold": int64(2),
+		}
+		_ = unstructured.SetNestedSlice(obj3.Object, roles3, "spec", "roles")
+		if err := c.Create(ctx, obj3); !apierrors.IsInvalid(err) {
+			t.Fatalf("expected Invalid error for livenessProbe.successThreshold=2, got: %v", err)
+		}
+	})
 }

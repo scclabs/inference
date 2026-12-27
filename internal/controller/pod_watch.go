@@ -166,7 +166,8 @@ func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus
 	}
 	out := make([]corev1.ContainerStatus, 0, len(in))
 	for _, cs := range in {
-		if cs.State.Waiting == nil && cs.State.Terminated == nil && cs.LastTerminationState.Terminated == nil {
+		if cs.State.Waiting == nil && cs.State.Terminated == nil && cs.LastTerminationState.Terminated == nil &&
+			(cs.State.Running == nil || cs.Ready) {
 			continue
 		}
 		out = append(out, corev1.ContainerStatus{

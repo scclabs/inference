@@ -110,6 +110,58 @@ func TestSecurityPolicyEnforcement(t *testing.T) {
 			wantErr: "serverAddress override is disabled",
 		},
 		{
+			name: "blocks case-variant prometheus ServerAddress bypass",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MaxReplicas: 4,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type: "prometheus",
+						Metadata: map[string]string{
+							"ServerAddress": "http://169.254.169.254/latest/meta-data",
+							"query":         "up",
+							"threshold":     "1",
+						},
+					}},
+				}
+			},
+			wantErr: `canonical key name "serverAddress"`,
+		},
+		{
+			name: "blocks uppercase Prometheus trigger type serverAddress bypass",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MaxReplicas: 4,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type: "Prometheus",
+						Metadata: map[string]string{
+							"serverAddress": "http://prom.other.svc:9090",
+							"query":         "up",
+							"threshold":     "1",
+						},
+					}},
+				}
+			},
+			wantErr: "serverAddress override is disabled",
+		},
+		{
+			name: "blocks gang PodGroup hijack via podLabels",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].PodLabels = map[string]string{
+					SchedulerPluginsGroupLabel: "victim-pg",
+				}
+			},
+			wantErr: "reserved gang scheduling label",
+		},
+		{
+			name: "blocks gang PodGroup hijack via podAnnotations",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].PodAnnotations = map[string]string{
+					VolcanoGroupAnnotation: "victim-pg",
+				}
+			},
+			wantErr: "reserved gang scheduling annotation",
+		},
+		{
 			name: "blocks tenant hostNetwork",
 			mutate: func(s *v1.InferenceDeployment) {
 				s.Spec.Roles[0].HostNetwork = true
@@ -174,6 +226,21 @@ func TestSecurityPolicyEnforcement(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("enforces AllowedCSIDrivers even when EnforceCSIDriverAllowlist is false", func(t *testing.T) {
+		svc := validBaseDeployment()
+		svc.Spec.Volumes = []v1.VolumeSpec{{
+			Name:      "data",
+			MountPath: "/data",
+			CSI:       &corev1.CSIVolumeSource{Driver: "evil.csi.io"},
+		}}
+		err := ValidateInferenceDeploymentWithOptions(svc, SecurityPolicy{
+			AllowedCSIDrivers: []string{"juicefs.csi.io"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "not in allowed CSI drivers") {
+			t.Fatalf("err = %v, want CSI driver allowlist rejection", err)
+		}
+	})
 }
 
 func TestValidateHTTPURLNoSSRF(t *testing.T) {

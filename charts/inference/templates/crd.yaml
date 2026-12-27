@@ -1749,15 +1749,23 @@ spec:
                   - message: role.resources cannot request hugepages-*
                     rule: '!has(self.resources) || self.resources.all(k, !k.startsWith(''hugepages-''))'
                   - message: role.podLabels cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/,
-                      app.kubernetes.io/, or leaderworkerset.x-k8s.io/ prefixes
+                      app.kubernetes.io/, leaderworkerset.x-k8s.io/, or pod-group.scheduling.sigs.k8s.io
+                      keys
                     rule: '!has(self.podLabels) || self.podLabels.all(k, !k.startsWith(''kueue.x-k8s.io/'')
                       && !k.startsWith(''inference.scclabs.dev/'') && !k.startsWith(''app.kubernetes.io/'')
-                      && !k.startsWith(''leaderworkerset.x-k8s.io/''))'
+                      && !k.startsWith(''leaderworkerset.x-k8s.io/'') && k != ''pod-group.scheduling.sigs.k8s.io'')'
                   - message: role.podAnnotations cannot use reserved kueue.x-k8s.io/,
-                      inference.scclabs.dev/, or leaderworkerset.x-k8s.io/ prefixes
+                      inference.scclabs.dev/, leaderworkerset.x-k8s.io/, or scheduling.k8s.io/group-name
+                      keys
                     rule: '!has(self.podAnnotations) || self.podAnnotations.all(k,
                       !k.startsWith(''kueue.x-k8s.io/'') && !k.startsWith(''inference.scclabs.dev/'')
-                      && !k.startsWith(''leaderworkerset.x-k8s.io/''))'
+                      && !k.startsWith(''leaderworkerset.x-k8s.io/'') && k != ''scheduling.k8s.io/group-name'')'
+                  - message: role.startupProbe.successThreshold must be 1
+                    rule: '!has(self.startupProbe) || !has(self.startupProbe.successThreshold)
+                      || self.startupProbe.successThreshold == 1'
+                  - message: role.livenessProbe.successThreshold must be 1
+                    rule: '!has(self.livenessProbe) || !has(self.livenessProbe.successThreshold)
+                      || self.livenessProbe.successThreshold == 1'
                   - message: each role.envFrom entry must set exactly one of configMapRef
                       or secretRef
                     rule: '!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef)
@@ -2260,6 +2268,9 @@ spec:
                     rule: '!has(self.leaderOnly) || !self.leaderOnly || !has(self.ports)
                       || self.ports.all(p, !has(p.exposeTarget) || p.exposeTarget
                       != ''All'')'
+                  - message: sidecar.readyCheck.successThreshold must be 1
+                    rule: '!has(self.readyCheck) || !has(self.readyCheck.successThreshold)
+                      || self.readyCheck.successThreshold == 1'
                   - message: auxiliary container name 'engine' is reserved
                     rule: self.name != 'engine'
                   - message: script is mutually exclusive with command and args
@@ -2917,8 +2928,6 @@ spec:
                   total:
                     format: int32
                     type: integer
-                required:
-                - total
                 type: object
             type: object
         type: object

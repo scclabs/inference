@@ -99,6 +99,15 @@ func serverSideApply(ctx context.Context, c client.Client, obj client.Object) er
 	return nil
 }
 
+func typedReplicasMatch(existing, desired client.Object) bool {
+	wantDep, ok1 := desired.(*appsv1.Deployment)
+	gotDep, ok2 := existing.(*appsv1.Deployment)
+	if !ok1 || !ok2 || wantDep.Spec.Replicas == nil {
+		return true
+	}
+	return gotDep.Spec.Replicas != nil && *gotDep.Spec.Replicas == *wantDep.Spec.Replicas
+}
+
 func applyOwnedTyped(
 	ctx context.Context,
 	c client.Client,
@@ -114,7 +123,8 @@ func applyOwnedTyped(
 			if existing, ok := newEmptyTypedObject(obj); ok {
 				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
 					if metav1.IsControlledBy(existing, owner) &&
-						existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
+						existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash &&
+						typedReplicasMatch(existing, obj) {
 						return nil
 					}
 				}
@@ -122,6 +132,14 @@ func applyOwnedTyped(
 		}
 	}
 	return serverSideApply(ctx, c, obj)
+}
+
+func lwsReplicasMatch(existing *unstructured.Unstructured, desired *compiler.LeaderWorkerSet) bool {
+	if desired.Spec.Replicas == nil {
+		return true
+	}
+	curRep, found, _ := unstructured.NestedInt64(existing.Object, "spec", "replicas")
+	return found && curRep == int64(*desired.Spec.Replicas)
 }
 
 func applyOwnedLWS(
@@ -141,7 +159,8 @@ func applyOwnedLWS(
 			existing.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
 			if err := c.Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name}, existing); err == nil {
 				if metav1.IsControlledBy(existing, owner) &&
-					existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash {
+					existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash &&
+					lwsReplicasMatch(existing, lws) {
 					return true, nil
 				}
 			}

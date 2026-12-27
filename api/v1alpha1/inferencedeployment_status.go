@@ -64,6 +64,7 @@ const (
 
 // WorkerSummary provides a compact count summary of workload pod states across all roles.
 type WorkerSummary struct {
+	// +optional
 	Total   int32 `json:"total"`
 	Pending int32 `json:"pending,omitempty"`
 	Running int32 `json:"running,omitempty"`

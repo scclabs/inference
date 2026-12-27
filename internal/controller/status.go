@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,7 +72,9 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 			}
 			continue
 		}
-		r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, &out)
+		if err := r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, &out); err != nil {
+			return out, err
+		}
 	}
 	if !out.hasPositiveRole {
 		out.allRolesReady = false
@@ -80,14 +83,6 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 		out.queuePending, out.queueMessage = r.observePodGroupQueuePending(ctx, svc)
 	}
 	return out, nil
-}
-
-func (r *InferenceDeploymentReconciler) readOwnedDeployment(ctx context.Context, ns, name string) (*appsv1.Deployment, bool) {
-	var cur appsv1.Deployment
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &cur); err == nil {
-		return &cur, true
-	}
-	return nil, false
 }
 
 func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
@@ -169,23 +164,28 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 	namespace string,
 	rp compiler.RolePlan,
 	out *workloadReadiness,
-) {
+) error {
 	desired := rp.DesiredReplicas
 	var depReady, depUpdated int32
 	var observedRes corev1.ResourceList
 	var observedGPUType string
 
-	if cur, ok := r.readOwnedDeployment(ctx, namespace, rp.WorkloadName); ok {
+	var cur appsv1.Deployment
+	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: rp.WorkloadName}, &cur)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil {
 		if rp.Autoscaling != nil && cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 0 {
 			desired = *cur.Spec.Replicas
 		}
 		depReady = cur.Status.ReadyReplicas
 		depUpdated = cur.Status.UpdatedReplicas
 		out.readyReplicas += depReady
-		if isDeploymentRollingOut(cur, desired) {
+		if isDeploymentRollingOut(&cur, desired) {
 			out.rollingOut = true
 		}
-		observedRes = extractDeploymentContainerResources(cur)
+		observedRes = extractDeploymentContainerResources(&cur)
 		observedGPUType = extractGPUTypeFromNodeSelector(cur.Spec.Template.Spec.NodeSelector)
 	}
 	if len(observedRes) == 0 && len(rp.Resources) > 0 {
@@ -217,6 +217,7 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 		ReadyReplicas:   depReady,
 		UpdatedReplicas: depUpdated,
 	})
+	return nil
 }
 
 const primaryEngineContainerName = "engine"
@@ -279,12 +280,17 @@ func extractLWSResourcesAndGPUType(lws *unstructured.Unstructured) (corev1.Resou
 	}
 	out := make(corev1.ResourceList, len(resMap))
 	for k, v := range resMap {
-		if s, ok := v.(string); ok {
-			if q, err := resource.ParseQuantity(s); err == nil {
+		switch val := v.(type) {
+		case string:
+			if q, err := resource.ParseQuantity(val); err == nil {
 				out[corev1.ResourceName(k)] = q
 			}
-		} else if n, ok := v.(int64); ok {
-			out[corev1.ResourceName(k)] = *resource.NewQuantity(n, resource.DecimalSI)
+		case int64:
+			out[corev1.ResourceName(k)] = *resource.NewQuantity(val, resource.DecimalSI)
+		case float64:
+			if q, err := resource.ParseQuantity(strconv.FormatFloat(val, 'f', -1, 64)); err == nil {
+				out[corev1.ResourceName(k)] = q
+			}
 		}
 	}
 	return out, gpuType
@@ -305,13 +311,18 @@ func extractGPUTypeFromNodeSelector(sel map[string]string) string {
 			return v
 		}
 	}
+	var fallbackKeys []string
 	for k, v := range sel {
 		lower := strings.ToLower(k)
 		if (strings.HasSuffix(lower, "/gpu-model") || strings.HasSuffix(lower, "/gpu.product")) && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+			fallbackKeys = append(fallbackKeys, k)
 		}
 	}
-	return ""
+	if len(fallbackKeys) == 0 {
+		return ""
+	}
+	slices.Sort(fallbackKeys)
+	return strings.TrimSpace(sel[fallbackKeys[0]])
 }
 
 func (r *InferenceDeploymentReconciler) observePodGroupQueuePending(
@@ -671,9 +682,21 @@ func patchDeploymentStatus(
 	c client.Client,
 	orig *v1.InferenceDeployment,
 	cur *v1.InferenceDeployment,
-) error {
+) (bool, error) {
 	if equalServiceStatus(&orig.Status, &cur.Status) {
-		return nil
+		return false, nil
 	}
-	return client.IgnoreNotFound(c.Status().Patch(ctx, cur, client.MergeFrom(orig)))
+	var patch client.Patch
+	if orig.ResourceVersion != "" {
+		patch = client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
+	} else {
+		patch = client.MergeFrom(orig)
+	}
+	if err := c.Status().Patch(ctx, cur, patch); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
 }

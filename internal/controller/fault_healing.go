@@ -122,6 +122,7 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 
 	autoIsolate, autoEvict, customConds := resolveHealingOptions(healCfg)
 	nodeCache := make(map[string]*corev1.Node)
+	isolatedPods := make(map[string]struct{})
 
 	for i := range pods {
 		pod := &pods[i]
@@ -130,7 +131,7 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 		}
 		node, ok, getErr := r.lookupNodeCached(ctx, pod.Spec.NodeName, nodeCache)
 		if getErr != nil {
-			return isolatedCount, faultSummary, getErr
+			return int32(len(isolatedPods)), faultSummary, getErr
 		}
 		if !ok || node == nil {
 			continue
@@ -145,24 +146,22 @@ func (r *InferenceDeploymentReconciler) reconcileHardwareFaultHealing(
 		}
 		isolated, actErr := r.healFaultyPod(ctx, svc, pod, node.Name, faultReason, autoIsolate, autoEvict)
 		if actErr != nil {
-			return isolatedCount, faultSummary, actErr
+			return int32(len(isolatedPods)), faultSummary, actErr
 		}
 		if isolated {
-			isolatedCount++
+			isolatedPods[pod.Name] = struct{}{}
 		}
 
 		// When a faulty node impacts an LWS Pod (especially a headless Worker), synchronously
 		// isolate the co-grouped LWS Leader Pod so InferencePool/Service stops routing traffic
 		// to the degraded multi-node replica group immediately.
 		if autoIsolate {
-			extraIsolated, grpErr := r.isolateLWSGroupSiblings(ctx, svc, pod, pods, node.Name, faultReason)
-			if grpErr != nil {
-				return isolatedCount, faultSummary, grpErr
+			if grpErr := r.isolateLWSGroupSiblings(ctx, svc, pod, pods, node.Name, faultReason, isolatedPods); grpErr != nil {
+				return int32(len(isolatedPods)), faultSummary, grpErr
 			}
-			isolatedCount += extraIsolated
 		}
 	}
-	return isolatedCount, faultSummary, nil
+	return int32(len(isolatedPods)), faultSummary, nil
 }
 
 func (r *InferenceDeploymentReconciler) isolateLWSGroupSiblings(
@@ -171,13 +170,13 @@ func (r *InferenceDeploymentReconciler) isolateLWSGroupSiblings(
 	faultyPod *corev1.Pod,
 	pods []corev1.Pod,
 	faultyNodeName, faultReason string,
-) (int32, error) {
+	isolatedPods map[string]struct{},
+) error {
 	lwsName := faultyPod.Labels[lwsNameLabel]
 	groupIdx := faultyPod.Labels[lwsGroupIndexLabel]
 	if lwsName == "" || groupIdx == "" {
-		return 0, nil
+		return nil
 	}
-	var count int32
 	for i := range pods {
 		sib := &pods[i]
 		if sib.UID == faultyPod.UID || !sib.DeletionTimestamp.IsZero() {
@@ -186,22 +185,22 @@ func (r *InferenceDeploymentReconciler) isolateLWSGroupSiblings(
 		if sib.Labels[lwsNameLabel] != lwsName || sib.Labels[lwsGroupIndexLabel] != groupIdx {
 			continue
 		}
-		if sib.Labels[v1.LabelServing] != v1.LabelServingValue && sib.Labels[v1.LabelIsolate] == labelTrue {
-			continue
-		}
 		if sib.Labels[v1.LabelServing] != v1.LabelServingValue {
+			if sib.Labels[v1.LabelIsolate] == labelTrue {
+				isolatedPods[sib.Name] = struct{}{}
+			}
 			continue
 		}
 		changed, err := r.isolateSinglePodLabels(ctx, svc, sib,
 			fmt.Sprintf("co-grouped LWS Pod %s on faulty node %s (%s)", faultyPod.Name, faultyNodeName, faultReason))
 		if err != nil {
-			return count, err
+			return err
 		}
-		if changed {
-			count++
+		if changed || sib.Labels[v1.LabelIsolate] == labelTrue {
+			isolatedPods[sib.Name] = struct{}{}
 		}
 	}
-	return count, nil
+	return nil
 }
 
 func hardwareHealingConfig(svc *v1.InferenceDeployment) *v1.HardwareFaultHealingSpec {
@@ -223,7 +222,7 @@ func resolveHealingOptions(cfg *v1.HardwareFaultHealingSpec) (autoIsolate, autoE
 }
 
 func isActiveWorkloadPod(pod *corev1.Pod) bool {
-	if !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) || pod.Spec.NodeName == "" {
+	if !pod.DeletionTimestamp.IsZero() || !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) || pod.Spec.NodeName == "" {
 		return false
 	}
 	return pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending

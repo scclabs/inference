@@ -60,11 +60,11 @@ func DiagnoseServicePods(pods []corev1.Pod) PodHealthSummary {
 		if !compiler.IsWorkloadRole(pod.Labels[v1.LabelRole]) {
 			continue
 		}
-		if pod.Labels[v1.LabelIsolate] == labelTrue {
-			summary.IsolatedPods++
-		}
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
+		}
+		if pod.Labels[v1.LabelIsolate] == labelTrue {
+			summary.IsolatedPods++
 		}
 		ws.Total++
 		switch pod.Status.Phase {
