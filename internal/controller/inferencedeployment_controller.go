@@ -58,6 +58,7 @@ const (
 	condExposeReady              = "ExposeReady"
 	condInferencePoolReady       = "InferencePoolReady"
 	condReasonGatewayRefRequired = "GatewayRefRequired"
+	statusConflictRequeueDelay   = 50 * time.Millisecond
 	secretValidationTTL          = 30 * time.Second
 	secretValidationMaxEntries   = 10_000
 )
@@ -143,9 +144,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !svc.DeletionTimestamp.IsZero() {
-		metrics.DeleteDeploymentMetrics(svc.Namespace, svc.Name)
-		r.Fingerprints.ClearAll(svc.UID)
-		r.deleteSecretValidation(svc.UID)
+		r.cleanupDeletedDeployment(&svc)
 		return ctrl.Result{}, nil
 	}
 
@@ -158,7 +157,13 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 			return ctrl.Result{}, err
 		}
 		r.markValidationFailed(&svc, err)
-		return ctrl.Result{}, patchDeploymentStatus(ctx, r.Client, origObj, &svc)
+		if patchErr := r.persistFailedStatus(ctx, origObj, &svc); patchErr != nil {
+			if apierrors.IsConflict(patchErr) {
+				return ctrl.Result{RequeueAfter: statusConflictRequeueDelay}, nil
+			}
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, nil
 	}
 
 	autoStopped, autoStopReason, autoStopMsg, lifecycleRequeue := r.evaluateAutoStop(&svc, now)
@@ -177,7 +182,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	if err != nil {
 		if !isTransientAPIError(err) && !apierrors.IsConflict(err) {
 			r.markApplyFailed(&svc, origStatus, err)
-			_ = patchDeploymentStatus(ctx, r.Client, origObj, &svc)
+			_ = r.persistFailedStatus(ctx, origObj, &svc)
 		}
 		return ctrl.Result{}, err
 	}
@@ -226,12 +231,20 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 	}
 
-	r.emitPhaseChangeObservability(&svc, origStatus, now)
-
-	if err := patchDeploymentStatus(ctx, r.Client, origObj, &svc); err != nil {
+	notFound, err := patchDeploymentStatus(ctx, r.Client, origObj, &svc)
+	if notFound {
+		r.cleanupDeletedDeployment(&svc)
+		return ctrl.Result{}, nil
+	}
+	if err != nil {
 		rollbackFingerprint()
+		if apierrors.IsConflict(err) {
+			log.V(1).Info("Requeueing InferenceDeployment after status conflict", "inferencedeployment", svc.Name)
+			return ctrl.Result{RequeueAfter: statusConflictRequeueDelay}, nil
+		}
 		return ctrl.Result{}, err
 	}
+	r.emitPhaseChangeObservability(&svc, origStatus, now)
 	if !fingerprintHit && applyRes.poolErr == nil && r.Fingerprints != nil {
 		r.Fingerprints.Set(svc.UID, fp)
 	}
@@ -283,6 +296,9 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	}
 	if !applyRes.poolApplied {
 		svc.Status.InferencePoolName = ""
+		if applyRes.poolErr == nil {
+			svc.Status.EPPServiceEndpoint = ""
+		}
 	}
 	if applyRes.eppForbiddenErr != nil {
 		svc.Status.EPPServiceEndpoint = ""
@@ -514,8 +530,34 @@ func (r *InferenceDeploymentReconciler) validateServicePolicy(ctx context.Contex
 	return nil
 }
 
+func (r *InferenceDeploymentReconciler) persistFailedStatus(
+	ctx context.Context,
+	origObj, svc *v1.InferenceDeployment,
+) error {
+	notFound, patchErr := patchDeploymentStatus(ctx, r.Client, origObj, svc)
+	if notFound {
+		r.cleanupDeletedDeployment(svc)
+		return nil
+	}
+	if patchErr != nil {
+		return patchErr
+	}
+	metrics.ObserveDeploymentStatus(svc)
+	return nil
+}
+
+func (r *InferenceDeploymentReconciler) cleanupDeletedDeployment(svc *v1.InferenceDeployment) {
+	if svc == nil {
+		return
+	}
+	metrics.DeleteDeploymentMetrics(svc.Namespace, svc.Name)
+	r.Fingerprints.ClearAll(svc.UID)
+	r.deleteSecretValidation(svc.UID)
+}
+
 func (r *InferenceDeploymentReconciler) markValidationFailed(svc *v1.InferenceDeployment, err error) {
 	svc.Status.Phase = v1.DeploymentPhaseDegraded
+	svc.Status.StartingStep = ""
 	svc.Status.Message = err.Error()
 	svc.Status.ObservedGeneration = svc.Generation
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
@@ -524,7 +566,6 @@ func (r *InferenceDeploymentReconciler) markValidationFailed(svc *v1.InferenceDe
 	})
 	recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
 	metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "InvalidSpec").Inc()
-	metrics.ObserveDeploymentStatus(svc)
 }
 
 func (r *InferenceDeploymentReconciler) markApplyFailed(
@@ -534,8 +575,16 @@ func (r *InferenceDeploymentReconciler) markApplyFailed(
 ) {
 	msg := err.Error()
 	svc.Status.Phase = v1.DeploymentPhaseDegraded
+	svc.Status.StartingStep = ""
 	svc.Status.Message = msg
 	svc.Status.ObservedGeneration = svc.Generation
+	if origStatus != nil {
+		svc.Status.InferencePoolName = origStatus.InferencePoolName
+		svc.Status.EPPServiceEndpoint = origStatus.EPPServiceEndpoint
+	} else {
+		svc.Status.InferencePoolName = ""
+		svc.Status.EPPServiceEndpoint = ""
+	}
 	if strings.Contains(msg, "HTTPRoute") {
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condExposeReady, Status: metav1.ConditionFalse, Reason: "HTTPRouteApplyFailed",
@@ -560,7 +609,6 @@ func (r *InferenceDeploymentReconciler) markApplyFailed(
 		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "ReconcileFailed", "ApplyPlan", msg)
 	}
 	metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "ReconcileFailed").Inc()
-	metrics.ObserveDeploymentStatus(svc)
 }
 
 func (r *InferenceDeploymentReconciler) populateBaseStatus(
@@ -634,9 +682,7 @@ func (r *InferenceDeploymentReconciler) preserveFingerprintHitStatus(
 	if origStatus != nil {
 		if c := meta.FindStatusCondition(origStatus.Conditions, condInferencePoolReady); c != nil {
 			switch c.Reason {
-			case "InferencePoolCRDAbsent":
-				svc.Status.InferencePoolName = ""
-			case v1.ReasonEPPRBACForbidden:
+			case "InferencePoolCRDAbsent", v1.ReasonEPPRBACForbidden:
 				svc.Status.InferencePoolName = ""
 				svc.Status.EPPServiceEndpoint = ""
 			}

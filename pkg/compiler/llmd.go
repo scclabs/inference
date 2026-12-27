@@ -177,16 +177,17 @@ func appendContainerServicePorts(
 			proto = corev1.ProtocolTCP
 		}
 		key := fmt.Sprintf("%s:%d", proto, ep.ContainerPort)
-		if _, dupN := seenNames[ep.Name]; dupN {
-			continue
-		}
 		if _, dupP := seenNums[key]; dupP {
 			continue
 		}
-		seenNames[ep.Name] = struct{}{}
+		name := ep.Name
+		if _, dupN := seenNames[name]; dupN {
+			name = disambiguateServicePortName(ep.ContainerPort, seenNames)
+		}
+		seenNames[name] = struct{}{}
 		seenNums[key] = struct{}{}
 		sp := corev1.ServicePort{
-			Name:       ep.Name,
+			Name:       name,
 			Port:       ep.ContainerPort,
 			TargetPort: intstr.FromInt32(ep.ContainerPort),
 			Protocol:   proto,
@@ -196,6 +197,19 @@ func appendContainerServicePorts(
 			sp.AppProtocol = &ap
 		}
 		*dst = append(*dst, sp)
+	}
+}
+
+func disambiguateServicePortName(port int32, seen map[string]struct{}) string {
+	candidate := fmt.Sprintf("p-%d", port)
+	if _, dup := seen[candidate]; !dup {
+		return candidate
+	}
+	for seq := 1; ; seq++ {
+		candidate = fmt.Sprintf("p%d-%d", seq, port)
+		if _, dup := seen[candidate]; !dup {
+			return candidate
+		}
 	}
 }
 

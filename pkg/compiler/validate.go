@@ -125,6 +125,9 @@ func validateServingPorts(ports []v1.PortNumber) error {
 
 func validatePodMetadata(prefix string, lbls, anns map[string]string) error {
 	for k := range lbls {
+		if k == SchedulerPluginsGroupLabel {
+			return fmt.Errorf("%s.podLabels[%q] uses reserved gang scheduling label", prefix, k)
+		}
 		for _, p := range reservedPodLabelPrefixes {
 			if strings.HasPrefix(k, p) {
 				return fmt.Errorf("%s.podLabels[%q] uses reserved prefix %q", prefix, k, p)
@@ -132,6 +135,9 @@ func validatePodMetadata(prefix string, lbls, anns map[string]string) error {
 		}
 	}
 	for k := range anns {
+		if k == VolcanoGroupAnnotation {
+			return fmt.Errorf("%s.podAnnotations[%q] uses reserved gang scheduling annotation", prefix, k)
+		}
 		for _, p := range reservedPodAnnotationPrefixes {
 			if strings.HasPrefix(k, p) {
 				return fmt.Errorf("%s.podAnnotations[%q] uses reserved prefix %q", prefix, k, p)
@@ -257,13 +263,13 @@ func validateSingleRole(p string, r *v1.RoleSpec) error {
 			return fmt.Errorf("%s.shmRatio: %w", p, err)
 		}
 	}
-	if err := validateProbeSpec(p+".startupProbe", r.StartupProbe); err != nil {
+	if err := validateProbeSpec(p+".startupProbe", r.StartupProbe, true); err != nil {
 		return err
 	}
-	if err := validateProbeSpec(p+".readinessProbe", r.ReadinessProbe); err != nil {
+	if err := validateProbeSpec(p+".readinessProbe", r.ReadinessProbe, false); err != nil {
 		return err
 	}
-	if err := validateProbeSpec(p+".livenessProbe", r.LivenessProbe); err != nil {
+	if err := validateProbeSpec(p+".livenessProbe", r.LivenessProbe, true); err != nil {
 		return err
 	}
 	if err := validatePodMetadata(p, r.PodLabels, r.PodAnnotations); err != nil {
@@ -273,7 +279,10 @@ func validateSingleRole(p string, r *v1.RoleSpec) error {
 }
 
 func validateExecFields(prefix string, cmd, args []string, script string) error {
-	if strings.TrimSpace(script) != "" && (len(cmd) > 0 || len(args) > 0) {
+	if script != "" && strings.TrimSpace(script) == "" {
+		return fmt.Errorf("%s.script must not be whitespace-only", prefix)
+	}
+	if script != "" && (len(cmd) > 0 || len(args) > 0) {
 		return fmt.Errorf("%s.script is mutually exclusive with command and args", prefix)
 	}
 	if strings.ContainsRune(script, '\x00') {
@@ -345,6 +354,9 @@ func validatePortList(prefix string, ports []v1.ContainerPortSpec) error {
 		if proto != corev1.ProtocolTCP && proto != corev1.ProtocolUDP && proto != corev1.ProtocolSCTP {
 			return fmt.Errorf("%s[%d].protocol %q is invalid", prefix, i, proto)
 		}
+		if p.AppProtocol != "" && !isValidAppProtocol(p.AppProtocol) {
+			return fmt.Errorf("%s[%d].appProtocol %q is invalid", prefix, i, p.AppProtocol)
+		}
 		if p.ExposeTarget != "" && !p.Expose {
 			return fmt.Errorf("%s[%d].exposeTarget requires expose=true", prefix, i)
 		}
@@ -355,6 +367,26 @@ func validatePortList(prefix string, ports []v1.ContainerPortSpec) error {
 		seenPorts[key] = struct{}{}
 	}
 	return nil
+}
+
+func isValidAppProtocol(raw string) bool {
+	if len(raw) == 0 || len(raw) > 63 {
+		return false
+	}
+	for i := range len(raw) {
+		c := raw[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(raw)-1 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '-' && c != '.' && c != '+' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateAuxiliaryContainers(svc *v1.InferenceDeployment, roleNames map[string]struct{}) error {
@@ -383,7 +415,7 @@ func validateAuxiliaryContainers(svc *v1.InferenceDeployment, roleNames map[stri
 				}
 			}
 		}
-		if err := validateProbeSpec(p+".readyCheck", sc.ReadyCheck); err != nil {
+		if err := validateProbeSpec(p+".readyCheck", sc.ReadyCheck, true); err != nil {
 			return err
 		}
 	}
@@ -769,10 +801,18 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 				return fmt.Errorf("%s.metadata[%q] contains invalid characters", tp, k)
 			}
 		}
-		if tr.Type == KEDATriggerTypePrometheus {
-			if addr := strings.TrimSpace(tr.Metadata["serverAddress"]); addr != "" {
-				if err := ValidateHTTPURLNoSSRF(addr); err != nil {
-					return fmt.Errorf("%s.metadata.serverAddress: %w", tp, err)
+		if isPrometheusTriggerType(tr.Type) {
+			for k, v := range tr.Metadata {
+				if !isPrometheusServerAddressKey(k) {
+					continue
+				}
+				if k != "serverAddress" {
+					return fmt.Errorf("%s.metadata[%q] must use canonical key name \"serverAddress\"", tp, k)
+				}
+				if addr := strings.TrimSpace(v); addr != "" {
+					if err := ValidateHTTPURLNoSSRF(addr); err != nil {
+						return fmt.Errorf("%s.metadata.serverAddress: %w", tp, err)
+					}
 				}
 			}
 		}

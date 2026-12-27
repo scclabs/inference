@@ -17,7 +17,9 @@ limitations under the License.
 package compiler
 
 import (
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -971,6 +973,152 @@ func TestDeploymentProgressDeadlineSeconds(t *testing.T) {
 		}
 		if got := deadlines["pd-deadline-decode"]; got == nil || *got != 1030 {
 			t.Fatalf("decode ProgressDeadlineSeconds = %v, want 1030", got)
+		}
+	})
+}
+
+func TestValidationEdgeCasesPortDisambiguationAndLifecycleOverflow(t *testing.T) {
+	t.Run("startupProbe, livenessProbe, and readyCheck require successThreshold <= 1", func(t *testing.T) {
+		probe2 := &v1.ProbeSpec{
+			HTTPGet:          &v1.HTTPGetProbeSpec{Path: "/health", Port: 8000},
+			SuccessThreshold: 2,
+		}
+		for _, tc := range []struct {
+			name    string
+			mutate  func(*v1.InferenceDeployment)
+			wantErr bool
+		}{
+			{
+				name:    "startupProbe successThreshold=2 rejected",
+				mutate:  func(s *v1.InferenceDeployment) { s.Spec.Roles[0].StartupProbe = probe2 },
+				wantErr: true,
+			},
+			{
+				name:    "livenessProbe successThreshold=2 rejected",
+				mutate:  func(s *v1.InferenceDeployment) { s.Spec.Roles[0].LivenessProbe = probe2 },
+				wantErr: true,
+			},
+			{
+				name: "sidecar readyCheck successThreshold=2 rejected",
+				mutate: func(s *v1.InferenceDeployment) {
+					s.Spec.Sidecars = []v1.SidecarSpec{{
+						AuxContainerSpec: v1.AuxContainerSpec{Name: "proxy", Image: "ghcr.io/example/proxy:v1"},
+						ReadyCheck:       probe2,
+					}}
+				},
+				wantErr: true,
+			},
+			{
+				name:    "readinessProbe successThreshold=2 allowed",
+				mutate:  func(s *v1.InferenceDeployment) { s.Spec.Roles[0].ReadinessProbe = probe2 },
+				wantErr: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := validBaseDeployment()
+				tc.mutate(svc)
+				err := ValidateInferenceDeployment(svc)
+				if tc.wantErr && (err == nil || !strings.Contains(err.Error(), "successThreshold must be 1")) {
+					t.Fatalf("err = %v, want successThreshold error", err)
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects whitespace-only script and invalid appProtocol", func(t *testing.T) {
+		svc := validBaseDeployment()
+		svc.Spec.Roles[0].Script = "   "
+		svc.Spec.Roles[0].Command = []string{"vllm", "serve"}
+		if err := ValidateInferenceDeployment(svc); err == nil || !strings.Contains(err.Error(), "whitespace-only") {
+			t.Fatalf("err = %v, want whitespace-only script error", err)
+		}
+
+		svc2 := validBaseDeployment()
+		svc2.Spec.Roles[0].Ports = []v1.ContainerPortSpec{{
+			Name:          "metrics",
+			ContainerPort: 9090,
+			AppProtocol:   "http://evil",
+		}}
+		if err := ValidateInferenceDeployment(svc2); err == nil || !strings.Contains(err.Error(), "appProtocol") {
+			t.Fatalf("err = %v, want appProtocol error", err)
+		}
+	})
+
+	t.Run("disambiguates colliding ServicePort names without dropping ports", func(t *testing.T) {
+		tr := true
+		svc := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "port-collide", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				ServingPorts:    []v1.PortNumber{8000},
+				HeadlessService: true,
+				Roles: []v1.RoleSpec{
+					{
+						Name:    "prefill",
+						Ingress: &tr,
+						Image:   "vllm/vllm-openai:v0.9.2",
+						Ports: []v1.ContainerPortSpec{
+							{Name: "http", ContainerPort: 9090},
+							{Name: "metrics", ContainerPort: 9101},
+						},
+					},
+					{
+						Name:    "decode",
+						Ingress: &tr,
+						Image:   "vllm/vllm-openai:v0.9.2",
+						Ports: []v1.ContainerPortSpec{
+							{Name: "metrics", ContainerPort: 9102},
+						},
+					},
+				},
+			},
+		}
+		plan, err := Compile(svc, baseCompileInput())
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		var workersPorts []int32
+		var prefillPorts []int32
+		for _, s := range plan.Services {
+			switch s.Name {
+			case "port-collide-workers":
+				for _, p := range s.Spec.Ports {
+					workersPorts = append(workersPorts, p.Port)
+				}
+			case "port-collide-prefill":
+				for _, p := range s.Spec.Ports {
+					prefillPorts = append(prefillPorts, p.Port)
+				}
+			}
+		}
+		for _, want := range []int32{8000, 9090, 9101, 9102} {
+			if !slices.Contains(workersPorts, want) {
+				t.Fatalf("workers headless service missing port %d; got %v", want, workersPorts)
+			}
+		}
+		for _, want := range []int32{8000, 9090, 9101} {
+			if !slices.Contains(prefillPorts, want) {
+				t.Fatalf("prefill internal service missing port %d; got %v", want, prefillPorts)
+			}
+		}
+	})
+
+	t.Run("EvaluateLifecycle handles negative clock skew with MaxInt64 TTL without overflow", func(t *testing.T) {
+		now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		futureReady := metav1.NewTime(now.Add(5 * time.Second))
+		hugeTTL := int64(math.MaxInt64)
+		svc := &v1.InferenceDeployment{
+			Spec:   v1.InferenceDeploymentSpec{TTLSecondsAfterReady: &hugeTTL},
+			Status: v1.InferenceDeploymentStatus{ReadySince: &futureReady},
+		}
+		ev := EvaluateLifecycle(svc, now)
+		if ev.ShouldStop {
+			t.Fatalf("expected ShouldStop=false, got true")
+		}
+		if ev.RequeueAfter <= time.Hour {
+			t.Fatalf("expected large bounded RequeueAfter without overflow, got %v", ev.RequeueAfter)
 		}
 	})
 }

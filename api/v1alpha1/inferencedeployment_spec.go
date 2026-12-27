@@ -269,8 +269,10 @@ type AutoscalingSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.worker) || (has(self.groupSize) && self.groupSize >= 2)",message="role.worker requires role.groupSize >= 2"
 // +kubebuilder:validation:XValidation:rule="!has(self.workingDir) || size(self.workingDir) == 0 || (self.workingDir.startsWith('/') && !self.workingDir.split('/').exists(seg, seg == '..'))",message="role.workingDir must be an absolute path without '..'"
 // +kubebuilder:validation:XValidation:rule="!has(self.resources) || self.resources.all(k, !k.startsWith('hugepages-'))",message="role.resources cannot request hugepages-*"
-// +kubebuilder:validation:XValidation:rule="!has(self.podLabels) || self.podLabels.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('app.kubernetes.io/') && !k.startsWith('leaderworkerset.x-k8s.io/'))",message="role.podLabels cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, app.kubernetes.io/, or leaderworkerset.x-k8s.io/ prefixes"
-// +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('leaderworkerset.x-k8s.io/'))",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, or leaderworkerset.x-k8s.io/ prefixes"
+// +kubebuilder:validation:XValidation:rule="!has(self.podLabels) || self.podLabels.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('app.kubernetes.io/') && !k.startsWith('leaderworkerset.x-k8s.io/') && k != 'pod-group.scheduling.sigs.k8s.io')",message="role.podLabels cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, app.kubernetes.io/, leaderworkerset.x-k8s.io/, or pod-group.scheduling.sigs.k8s.io keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.podAnnotations) || self.podAnnotations.all(k, !k.startsWith('kueue.x-k8s.io/') && !k.startsWith('inference.scclabs.dev/') && !k.startsWith('leaderworkerset.x-k8s.io/') && k != 'scheduling.k8s.io/group-name')",message="role.podAnnotations cannot use reserved kueue.x-k8s.io/, inference.scclabs.dev/, leaderworkerset.x-k8s.io/, or scheduling.k8s.io/group-name keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.startupProbe) || !has(self.startupProbe.successThreshold) || self.startupProbe.successThreshold == 1",message="role.startupProbe.successThreshold must be 1"
+// +kubebuilder:validation:XValidation:rule="!has(self.livenessProbe) || !has(self.livenessProbe.successThreshold) || self.livenessProbe.successThreshold == 1",message="role.livenessProbe.successThreshold must be 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.envFrom) || self.envFrom.all(s, has(s.configMapRef) != has(s.secretRef))",message="each role.envFrom entry must set exactly one of configMapRef or secretRef"
 type RoleSpec struct {
 	// Name uniquely identifies the role (DNS-1123 label, <=24 chars).
@@ -490,6 +492,7 @@ type InitContainerSpec = AuxContainerSpec
 // SidecarSpec defines a restricted Kubernetes native sidecar container (initContainer with
 // restartPolicy=Always) running alongside workload containers (e.g. P/D routing proxy, LoRA syncer).
 // +kubebuilder:validation:XValidation:rule="!has(self.leaderOnly) || !self.leaderOnly || !has(self.ports) || self.ports.all(p, !has(p.exposeTarget) || p.exposeTarget != 'All')",message="leaderOnly sidecar ports cannot set exposeTarget=All"
+// +kubebuilder:validation:XValidation:rule="!has(self.readyCheck) || !has(self.readyCheck.successThreshold) || self.readyCheck.successThreshold == 1",message="sidecar.readyCheck.successThreshold must be 1"
 type SidecarSpec struct {
 	AuxContainerSpec `json:",inline"`
 	// Ports optionally exposes ports served by the sidecar.

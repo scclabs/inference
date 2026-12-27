@@ -47,6 +47,13 @@ type applyPlanResult struct {
 	endpoints            []v1.ServiceEndpoint
 }
 
+func recompileWithoutEPP(svc *v1.InferenceDeployment, compileIn compiler.CompileInput) (*compiler.CompiledPlan, error) {
+	fbIn := compileIn
+	fbIn.ForceDisableEPP = true
+	fbIn.IncludeWorkloads = false
+	return compiler.Compile(svc, fbIn)
+}
+
 func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
@@ -62,19 +69,27 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 		return applyPlanResult{}, err
 	}
 
-	eppForbiddenErr, err := r.applyPlanEPPObjects(ctx, svc, plan, forceReapply)
-	if err != nil {
-		return applyPlanResult{}, err
-	}
-	if eppForbiddenErr != nil {
-		fbIn := compileIn
-		fbIn.ForceDisableEPP = true
-		fbIn.IncludeWorkloads = false
-		fbPlan, fbErr := compiler.Compile(svc, fbIn)
+	poolCRDAbsent := plan.InferencePool != nil && r.RESTMapper != nil && !r.hasGVKInstalled(compiler.InferencePoolGVK)
+	var eppForbiddenErr error
+	if poolCRDAbsent {
+		fbPlan, fbErr := recompileWithoutEPP(svc, compileIn)
 		if fbErr != nil {
 			return applyPlanResult{}, fbErr
 		}
 		plan = fbPlan
+	} else {
+		var err error
+		eppForbiddenErr, err = r.applyPlanEPPObjects(ctx, svc, plan, forceReapply)
+		if err != nil {
+			return applyPlanResult{}, err
+		}
+		if eppForbiddenErr != nil {
+			fbPlan, fbErr := recompileWithoutEPP(svc, compileIn)
+			if fbErr != nil {
+				return applyPlanResult{}, fbErr
+			}
+			plan = fbPlan
+		}
 	}
 
 	res := applyPlanResult{
@@ -85,8 +100,17 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 	if plan.InferencePool != nil {
 		res.poolApplied, res.poolErr = inferencePoolApplyResult(
 			applyOwned(ctx, r.Client, r.Scheme, svc, plan.InferencePool))
+		if !res.poolApplied && res.poolErr == nil {
+			fbPlan, fbErr := recompileWithoutEPP(svc, compileIn)
+			if fbErr != nil {
+				return res, fbErr
+			}
+			plan = fbPlan
+			res.exposeGatewayMissing = plan.ExposeGatewayMissing
+			res.endpoints = plan.Endpoints
+		}
 	} else {
-		res.poolApplied = !r.DisableGatewayIntegration && eppForbiddenErr == nil
+		res.poolApplied = !r.DisableGatewayIntegration && eppForbiddenErr == nil && !poolCRDAbsent
 	}
 	if plan.InferenceObjective != nil {
 		if _, objErr := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceObjective); objErr != nil {
@@ -294,7 +318,9 @@ func autoscaledReplicaPatchTarget(
 	switch {
 	case prevReplicas != nil && *prevReplicas > 1 && curVal == 1:
 		return *prevReplicas, true
-	case rp.MinReplicas > 0 && curVal == 0:
+	case prevReplicas != nil && *prevReplicas == 0 && rp.MinReplicas == 0 && curVal == 1:
+		return 0, true
+	case rp.MinReplicas > 0 && curVal < int64(rp.MinReplicas):
 		return int64(max(rp.DesiredReplicas, rp.MinReplicas)), true
 	default:
 		return 0, false
@@ -329,7 +355,18 @@ func (r *InferenceDeploymentReconciler) prepareAutoscaledDeploymentReplicas(
 		if err := controllerutil.SetControllerReference(svc, initDep, r.Scheme); err != nil {
 			return nil, err
 		}
-		if err := r.Create(ctx, initDep); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := r.Create(ctx, initDep); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				var live appsv1.Deployment
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &live); getErr != nil {
+					return nil, getErr
+				}
+				if live.Spec.Replicas != nil {
+					v := int64(*live.Spec.Replicas)
+					return &v, nil
+				}
+				return nil, nil
+			}
 			return nil, fmt.Errorf("create autoscaled Deployment %s: %w", dep.Name, err)
 		}
 		v := int64(replicas)
@@ -386,7 +423,24 @@ func (r *InferenceDeploymentReconciler) prepareAutoscaledLWSReplicas(
 		if uErr != nil {
 			return nil, uErr
 		}
-		if err := r.Create(ctx, u); err != nil && !apierrors.IsAlreadyExists(err) && !isCRDNotInstalled(err) {
+		if err := r.Create(ctx, u); err != nil {
+			if isCRDNotInstalled(err) {
+				return nil, nil
+			}
+			if apierrors.IsAlreadyExists(err) {
+				live := &unstructured.Unstructured{}
+				live.SetGroupVersionKind(compiler.LeaderWorkerSetGVK)
+				if getErr := r.reader().Get(ctx, types.NamespacedName{Namespace: lws.Namespace, Name: lws.Name}, live); getErr != nil {
+					if isCRDNotInstalled(getErr) {
+						return nil, nil
+					}
+					return nil, getErr
+				}
+				if curRep, found, _ := unstructured.NestedInt64(live.Object, "spec", "replicas"); found {
+					return &curRep, nil
+				}
+				return nil, nil
+			}
 			return nil, fmt.Errorf("create autoscaled LeaderWorkerSet %s: %w", lws.Name, err)
 		}
 		v := int64(replicas)

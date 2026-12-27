@@ -47,7 +47,7 @@ func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEval
 		return LifecycleEvaluation{}
 	}
 	limitSec := *svc.Spec.TTLSecondsAfterReady
-	elapsed := now.Sub(svc.Status.ReadySince.Time)
+	elapsed := max(now.Sub(svc.Status.ReadySince.Time), 0)
 	const maxDurationSec = (1<<63 - 1) / int64(time.Second)
 	elapsedSec := int64(elapsed / time.Second)
 	if elapsedSec >= limitSec {
@@ -57,7 +57,10 @@ func EvaluateLifecycle(svc *v1.InferenceDeployment, now time.Time) LifecycleEval
 			Message:    fmt.Sprintf("Automatically stopped after reaching ttlSecondsAfterReady (%ds)", limitSec),
 		}
 	}
-	remSec := min(limitSec-elapsedSec, maxDurationSec)
+	remSec := limitSec - elapsedSec
+	if remSec >= maxDurationSec {
+		return LifecycleEvaluation{RequeueAfter: time.Duration(maxDurationSec) * time.Second}
+	}
 	rem := max(time.Duration(remSec)*time.Second-(elapsed%time.Second), time.Second)
 	return LifecycleEvaluation{RequeueAfter: rem}
 }

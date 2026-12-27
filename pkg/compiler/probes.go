@@ -101,7 +101,7 @@ func buildProbe(p *v1.ProbeSpec) *corev1.Probe {
 	}
 }
 
-func validateProbeSpec(prefix string, p *v1.ProbeSpec) error {
+func validateProbeSpec(prefix string, p *v1.ProbeSpec, singleSuccess bool) error {
 	if p == nil {
 		return nil
 	}
@@ -148,9 +148,16 @@ func validateProbeSpec(prefix string, p *v1.ProbeSpec) error {
 	if count != 1 {
 		return fmt.Errorf("%s must specify exactly one of httpGet, tcpSocket, grpc, or exec", prefix)
 	}
+	return validateProbeTiming(prefix, p, singleSuccess)
+}
+
+func validateProbeTiming(prefix string, p *v1.ProbeSpec, singleSuccess bool) error {
 	if p.InitialDelaySeconds < 0 || p.PeriodSeconds < 0 || p.TimeoutSeconds < 0 ||
 		p.SuccessThreshold < 0 || p.FailureThreshold < 0 {
 		return fmt.Errorf("%s timing fields must be non-negative", prefix)
+	}
+	if singleSuccess && p.SuccessThreshold > 1 {
+		return fmt.Errorf("%s.successThreshold must be 1", prefix)
 	}
 	return nil
 }

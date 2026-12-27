@@ -152,4 +152,49 @@ var _ = Describe("InferenceDeployment Controller & Validating Webhook", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("hostNetwork=true is forbidden"))
 	})
+
+	It("rejects stale status MergePatch with 409 Conflict instead of 422 Invalid on workerSummary transitions", func() {
+		fa := false
+		svc := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "stale-ws-patch", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+				EPP:   &v1.EPPSpec{Enabled: &fa},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, svc)
+		})
+
+		key := types.NamespacedName{Namespace: "default", Name: svc.Name}
+		var withWS v1.InferenceDeployment
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, key, &withWS)).To(Succeed())
+			orig := withWS.DeepCopy()
+			withWS.Status.WorkerSummary = &v1.WorkerSummary{Total: 1, Pending: 1}
+			notFound, err := patchDeploymentStatus(ctx, k8sClient, orig, &withWS)
+			g.Expect(notFound).To(BeFalse())
+			g.Expect(err).NotTo(HaveOccurred())
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		// Capture a stale snapshot that still sees workerSummary={total:1, pending:1}.
+		var staleOrig v1.InferenceDeployment
+		Expect(k8sClient.Get(ctx, key, &staleOrig)).To(Succeed())
+
+		// Concurrently clear workerSummary on the apiserver (simulating suspend/pod deletion).
+		cleared := staleOrig.DeepCopy()
+		cleared.Status.WorkerSummary = nil
+		notFound, err := patchDeploymentStatus(ctx, k8sClient, &staleOrig, cleared)
+		Expect(notFound).To(BeFalse())
+		Expect(err).NotTo(HaveOccurred())
+
+		// Now attempt a stale status patch changing pending->running while keeping total=1.
+		// With optimistic locking this must return 409 Conflict (cleanly retried), never 422 Invalid.
+		staleCur := staleOrig.DeepCopy()
+		staleCur.Status.WorkerSummary = &v1.WorkerSummary{Total: 1, Running: 1}
+		notFound, err = patchDeploymentStatus(ctx, k8sClient, &staleOrig, staleCur)
+		Expect(notFound).To(BeFalse())
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected 409 Conflict on stale status patch, got: %v", err)
+	})
 })

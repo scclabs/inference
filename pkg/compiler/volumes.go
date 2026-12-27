@@ -136,7 +136,7 @@ func renderNativeSidecar(
 }
 
 func resolveExecSpec(command, args []string, script string) ([]string, []string) {
-	if script != "" {
+	if strings.TrimSpace(script) != "" {
 		return []string{defaultShellBin, "-c"}, []string{script}
 	}
 	return slices.Clone(command), slices.Clone(args)

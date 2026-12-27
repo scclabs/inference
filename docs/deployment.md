@@ -8,7 +8,7 @@
 | Gateway API | 可选，`gateway.networking.k8s.io/v1`（`HTTPRoute`） | `spec.expose` 跳过 `HTTPRoute` 应用（`GatewayAPIAbsent`） |
 | Gateway API Inference Extension | 可选，`inference.networking.k8s.io/v1`（`InferencePool`） | 上报 `InferencePoolReady=False / InferencePoolCRDAbsent` 并通过主 Service 直连 |
 | Volcano / scheduler-plugins | 可选，`PodGroup` CRD | 启用 `gangScheduling` 时上报 `GangSchedulingReady=False / GangCRDAbsent` 并回退默认调度器 |
-| LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `groupSize >= 2` 角色无法创建 `LeaderWorkerSet` |
+| LeaderWorkerSet | 可选，`leaderworkerset.x-k8s.io/v1` | `groupSize >= 2` 角色无法创建 `LeaderWorkerSet`，上报 `phase=Degraded` 及 `LeaderWorkerSetReady=False / LeaderWorkerSetCRDAbsent` |
 | KEDA | 可选，`keda.sh/v1alpha1`（`ScaledObject`） | 启用 `autoscaling` 时上报 `AutoscalingReady=False / KEDACRDAbsent` |
 | cert-manager | 可选，`webhook.enabled=true` 时需要 | 签发准入 Webhook TLS 证书并自动注入 `ValidatingWebhookConfiguration` CA |
 

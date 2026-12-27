@@ -20,13 +20,17 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/internal/metrics"
 	"github.com/scclabs/inference/pkg/compiler"
 )
 
@@ -577,5 +582,373 @@ func TestDedicatedEPPRBACForbiddenFallsBackToDirectServiceAndPrunesPartialRBAC(t
 	if got.Status.InferencePoolName != "" || got.Status.EPPServiceEndpoint != "" {
 		t.Fatalf("fingerprintHit restored stale EPP endpoints: pool=%q epp=%q",
 			got.Status.InferencePoolName, got.Status.EPPServiceEndpoint)
+	}
+}
+
+func TestInferencePoolCRDAbsentFallsBackHTTPRouteToServiceAndPrunesEPP(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	s.AddKnownTypeWithName(compiler.HTTPRouteGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: compiler.HTTPRouteGVK.Group, Version: compiler.HTTPRouteGVK.Version, Kind: "HTTPRouteList"},
+		&unstructured.UnstructuredList{},
+	)
+
+	tr := true
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "pool-absent-expose",
+			Namespace:  "ns-absent",
+			UID:        "uid-pool-absent",
+			Generation: 1,
+		},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles:  []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			EPP:    &v1.EPPSpec{Enabled: &tr},
+			Expose: &v1.ExposeSpec{ModelNames: []string{"demo"}},
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(svc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Apply: func(
+				ctx context.Context,
+				c client.WithWatch,
+				obj runtime.ApplyConfiguration,
+				opts ...client.ApplyOption,
+			) error {
+				if u, ok := obj.(interface{ GetKind() string }); ok && u.GetKind() == compiler.InferencePoolGVK.Kind {
+					return &meta.NoKindMatchError{
+						GroupKind:        compiler.InferencePoolGVK.GroupKind(),
+						SearchedVersions: []string{compiler.InferencePoolGVK.Version},
+					}
+				}
+				return c.Apply(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &InferenceDeploymentReconciler{
+		Client:             cl,
+		Scheme:             s,
+		Recorder:           events.NewFakeRecorder(16),
+		DefaultEPPEnabled:  true,
+		DefaultGatewayName: "shared",
+		Fingerprints:       NewFingerprintCache(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns-absent", Name: "pool-absent-expose"}}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+
+	// EPP Deployment must be pruned rather than crash-looping against a missing InferencePool CRD.
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ns-absent", Name: compiler.EPPName(svc.Name)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected EPP Deployment to be pruned when InferencePool CRD is absent, err=%v", err)
+	}
+
+	// HTTPRoute must fall back to the main ClusterIP Service (no InferencePool kind).
+	hr := &unstructured.Unstructured{}
+	hr.SetGroupVersionKind(compiler.HTTPRouteGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "ns-absent", Name: "ideploy-route-pool-absent-expose"}, hr); err != nil {
+		t.Fatalf("get fallback HTTPRoute: %v", err)
+	}
+	rules, _, _ := unstructured.NestedSlice(hr.Object, "spec", "rules")
+	if len(rules) == 0 {
+		t.Fatalf("expected HTTPRoute rules")
+	}
+	backends, _, _ := unstructured.NestedSlice(rules[0].(map[string]any), "backendRefs")
+	if len(backends) != 1 {
+		t.Fatalf("expected 1 backendRef, got %+v", backends)
+	}
+	b0 := backends[0].(map[string]any)
+	if b0["name"] != "pool-absent-expose" || b0["kind"] != nil {
+		t.Fatalf("expected Service backendRef fallback, got %+v", b0)
+	}
+
+	var got v1.InferenceDeployment
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatalf("get InferenceDeployment: %v", err)
+	}
+	if got.Status.InferencePoolName != "" || got.Status.EPPServiceEndpoint != "" {
+		t.Fatalf("expected empty pool & EPP endpoints, got pool=%q epp=%q",
+			got.Status.InferencePoolName, got.Status.EPPServiceEndpoint)
+	}
+	poolCond := meta.FindStatusCondition(got.Status.Conditions, condInferencePoolReady)
+	if poolCond == nil || poolCond.Reason != "InferencePoolCRDAbsent" {
+		t.Fatalf("expected InferencePoolCRDAbsent condition, got %+v", poolCond)
+	}
+
+	// Second reconcile (fingerprintHit) must keep EPPServiceEndpoint cleared too.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second Reconcile failed: %v", err)
+	}
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatalf("get InferenceDeployment after hit: %v", err)
+	}
+	if got.Status.InferencePoolName != "" || got.Status.EPPServiceEndpoint != "" {
+		t.Fatalf("fingerprintHit restored stale endpoints: pool=%q epp=%q",
+			got.Status.InferencePoolName, got.Status.EPPServiceEndpoint)
+	}
+}
+
+func TestHardwareFaultNoDoubleCountAndTerminatingPodIgnored(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	faultyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-bad"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				{Type: "GPUProblem", Status: corev1.ConditionTrue, Reason: "XID79"},
+			},
+		},
+	}
+
+	// Worker appears BEFORE Leader in slice, and BOTH are on faultyNode.
+	worker := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "lws-0-1",
+			Namespace: "ai",
+			UID:       "uid-w",
+			Labels: map[string]string{
+				v1.LabelDeployment: "ds",
+				v1.LabelRole:       "decode",
+				v1.LabelLWSNode:    v1.LabelLWSNodeWorker,
+				lwsNameLabel:       "ds-lws",
+				lwsGroupIndexLabel: "0",
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-bad"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	leader := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "lws-0",
+			Namespace: "ai",
+			UID:       "uid-l",
+			Labels: map[string]string{
+				v1.LabelDeployment: "ds",
+				v1.LabelRole:       "decode",
+				v1.LabelLWSNode:    v1.LabelLWSNodeLeader,
+				v1.LabelServing:    v1.LabelServingValue,
+				lwsNameLabel:       "ds-lws",
+				lwsGroupIndexLabel: "0",
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-bad"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	now := metav1.NewTime(time.Now())
+	terminatingIsolated := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "old-evicted",
+			Namespace:         "ai",
+			UID:               "uid-old",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"test/hold"},
+			Labels: map[string]string{
+				v1.LabelDeployment: "ds",
+				v1.LabelRole:       "decode",
+				v1.LabelIsolate:    "true",
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-bad"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds", Namespace: "ai"},
+		Spec: v1.InferenceDeploymentSpec{
+			Availability: &v1.AvailabilitySpec{
+				HardwareFaultHealing: &v1.HardwareFaultHealingSpec{},
+			},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(faultyNode, worker, leader, terminatingIsolated, svc).Build()
+	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s, Recorder: events.NewFakeRecorder(16)}
+
+	pods := []corev1.Pod{*worker, *leader, *terminatingIsolated}
+	isolated, _, err := r.reconcileHardwareFaultHealing(context.Background(), svc, pods)
+	if err != nil {
+		t.Fatalf("reconcileHardwareFaultHealing: %v", err)
+	}
+	if isolated != 2 {
+		t.Fatalf("isolated = %d, want exactly 2 (no double count, terminating ignored)", isolated)
+	}
+	diag := DiagnoseServicePods(pods)
+	if diag.IsolatedPods != 2 {
+		t.Fatalf("DiagnoseServicePods.IsolatedPods = %d, want 2 (terminating pod excluded)", diag.IsolatedPods)
+	}
+}
+
+func TestAutoscaledReplicaPatchTargetEdgeCases(t *testing.T) {
+	zero := int64(0)
+	// Scale-to-zero preserved when SSA drops field ownership and K8s defaults replicas to 1.
+	if target, ok := autoscaledReplicaPatchTarget(1, true, &zero, compiler.RolePlan{MinReplicas: 0, DesiredReplicas: 0}, false); !ok || target != 0 {
+		t.Fatalf("scale-to-zero restore = (%d, %v), want (0, true)", target, ok)
+	}
+	// Resuming suspended deployment with minReplicas=3 when SSA defaults replicas to 1 must patch up to 3.
+	if target, ok := autoscaledReplicaPatchTarget(1, true, &zero, compiler.RolePlan{MinReplicas: 3, DesiredReplicas: 3}, false); !ok || target != 3 {
+		t.Fatalf("resume below minReplicas = (%d, %v), want (3, true)", target, ok)
+	}
+}
+
+func TestStatusHelpersOptimisticLockFloatQtyDeterministicGPUAndTrimRunning(t *testing.T) {
+	// 1. extractLWSResourcesAndGPUType handles float64 quantities.
+	lws := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"leaderWorkerTemplate": map[string]any{
+					"leaderTemplate": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{
+									"name": "engine",
+									"resources": map[string]any{
+										"limits": map[string]any{
+											"cpu":            float64(1.5),
+											"nvidia.com/gpu": int64(4),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	res, _ := extractLWSResourcesAndGPUType(lws)
+	if gotCPU := res[corev1.ResourceCPU]; !gotCPU.Equal(resource.MustParse("1500m")) {
+		t.Fatalf("float64 cpu = %s, want 1500m", gotCPU.String())
+	}
+
+	// 2. extractGPUTypeFromNodeSelector is deterministic across multiple custom suffix keys.
+	sel := map[string]string{
+		"z.example.io/gpu-model": "Z-GPU",
+		"a.example.io/gpu-model": "A-GPU",
+	}
+	for range 20 {
+		if got := extractGPUTypeFromNodeSelector(sel); got != "A-GPU" {
+			t.Fatalf("extractGPUTypeFromNodeSelector = %q, want deterministic A-GPU", got)
+		}
+	}
+
+	// 3. trimContainerStatuses keeps Running && !Ready init/sidecar containers for StartingStep.
+	trimmed := trimContainerStatuses([]corev1.ContainerStatus{
+		{Name: "sidecar-starting", Ready: false, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "sidecar-ready", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	})
+	if len(trimmed) != 1 || trimmed[0].Name != "sidecar-starting" {
+		t.Fatalf("trimContainerStatuses = %+v, want only sidecar-starting", trimmed)
+	}
+
+	// 4. Status patch NotFound cleans up metrics & FingerprintCache rather than leaking them.
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	fa := false
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "deleted-mid-reconcile", Namespace: "ns-leak-check", UID: "uid-del", Generation: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			EPP:   &v1.EPPSpec{Enabled: &fa},
+		},
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(svc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption,
+			) error {
+				return apierrors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "inferencedeployments"}, svc.Name)
+			},
+		}).
+		Build()
+	fc := NewFingerprintCache()
+	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s, Fingerprints: fc}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns-leak-check", Name: svc.Name}}); err != nil {
+		t.Fatalf("Reconcile on mid-flight NotFound: %v", err)
+	}
+	if fc.Len() != 0 {
+		t.Fatalf("FingerprintCache leaked deleted UID, len=%d", fc.Len())
+	}
+	if got := testutil.ToFloat64(metrics.DeploymentsByPhase.WithLabelValues("ns-leak-check", string(v1.DeploymentPhaseStarting))); got != 0 {
+		t.Fatalf("DeploymentsByPhase leaked deleted deployment: %v", got)
+	}
+
+	// 5. observeDeploymentRoleReadiness propagates non-NotFound errors instead of swallowing them.
+	errCl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return fmt.Errorf("apiserver timeout")
+			},
+		}).
+		Build()
+	rErr := &InferenceDeploymentReconciler{Client: errCl, Scheme: s}
+	out := workloadReadiness{}
+	if err := rErr.observeDeploymentRoleReadiness(context.Background(), "default", compiler.RolePlan{WorkloadName: "d1"}, &out); err == nil {
+		t.Fatal("expected observeDeploymentRoleReadiness to propagate non-NotFound Get error")
+	}
+
+	// 6. applyOwnedTyped / applyOwnedLWS must not skip SSA when static replicas drifted offline.
+	wantRep3 := int32(3)
+	gotRep99 := int32(99)
+	if typedReplicasMatch(
+		&appsv1.Deployment{Spec: appsv1.DeploymentSpec{Replicas: &gotRep99}},
+		&appsv1.Deployment{Spec: appsv1.DeploymentSpec{Replicas: &wantRep3}},
+	) {
+		t.Fatal("typedReplicasMatch must return false when Deployment replicas drifted offline")
+	}
+	if lwsReplicasMatch(
+		&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"replicas": int64(99)}}},
+		&compiler.LeaderWorkerSet{Spec: compiler.LeaderWorkerSetSpec{Replicas: &wantRep3}},
+	) {
+		t.Fatal("lwsReplicasMatch must return false when LWS replicas drifted offline")
+	}
+
+	// 7. Reconcile treats 409 Conflict on status patch as a graceful requeue without error spam or premature fingerprint commit.
+	conflictSvc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "conflict-requeue", Namespace: "ns-conflict", UID: "uid-conf", Generation: 1, ResourceVersion: "10"},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			EPP:   &v1.EPPSpec{Enabled: &fa},
+		},
+	}
+	conflictCl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(conflictSvc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(
+				context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption,
+			) error {
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "inferencedeployments"},
+					conflictSvc.Name,
+					fmt.Errorf("stale resourceVersion"),
+				)
+			},
+		}).
+		Build()
+	conflictFC := NewFingerprintCache()
+	rConf := &InferenceDeploymentReconciler{Client: conflictCl, Scheme: s, Fingerprints: conflictFC}
+	confRes, err := rConf.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns-conflict", Name: conflictSvc.Name}})
+	if err != nil {
+		t.Fatalf("expected nil error on status 409 Conflict requeue, got: %v", err)
+	}
+	if confRes.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter on status 409 Conflict, got %+v", confRes)
+	}
+	if conflictFC.Len() != 0 {
+		t.Fatalf("expected FingerprintCache rolled back on status 409 Conflict, len=%d", conflictFC.Len())
 	}
 }
