@@ -210,6 +210,9 @@ func validateGangScheduling(svc *v1.InferenceDeployment) error {
 	if gs.MinMember < 0 {
 		return fmt.Errorf("spec.gangScheduling.minMember must be non-negative")
 	}
+	if strings.ContainsAny(gs.Queue, "\x00\r\n \t") {
+		return fmt.Errorf("spec.gangScheduling.queue %q is invalid", gs.Queue)
+	}
 	if strings.ContainsAny(gs.SchedulerName, "\x00\r\n \t") {
 		return fmt.Errorf("spec.gangScheduling.schedulerName %q is invalid", gs.SchedulerName)
 	}

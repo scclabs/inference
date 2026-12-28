@@ -1245,3 +1245,170 @@ func TestCompileExposeAuthContractAndZeroPodRollout(t *testing.T) {
 		t.Fatal("expected error for empty auth.secretRef.name")
 	}
 }
+
+func TestDeepReviewValidationAndCompilationRegressions(t *testing.T) {
+	tr := true
+
+	t.Run("rejects LWS headless Service collisions", func(t *testing.T) {
+		singleLWS := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				Roles: []v1.RoleSpec{{
+					Name:      "serving",
+					GroupSize: 2,
+					Image:     "vllm/vllm-openai:v0.9.2",
+					Ports:     []v1.ContainerPortSpec{{Name: "lws", ContainerPort: 9090, Expose: true}},
+				}},
+			},
+		}
+		if err := ValidateInferenceDeployment(singleLWS); err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("expected LWS headless Service collision error, got: %v", err)
+		}
+
+		multiRoleLWS := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				Roles: []v1.RoleSpec{
+					{Name: "decode", Ingress: &tr, GroupSize: 2, Image: "vllm/vllm-openai:v0.9.2"},
+					{Name: "decode-lws", GroupSize: 1, Image: "vllm/vllm-openai:v0.9.2"},
+				},
+			},
+		}
+		if err := ValidateInferenceDeployment(multiRoleLWS); err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("expected multi-role LWS headless Service collision error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects duplicate container port names across role and sidecar and disambiguates serving port", func(t *testing.T) {
+		dupName := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "port-dup", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				Sidecars: []v1.SidecarSpec{{
+					AuxContainerSpec: v1.AuxContainerSpec{Name: "proxy", Image: "ghcr.io/example/proxy:v1"},
+					Ports:            []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9091}},
+				}},
+				Roles: []v1.RoleSpec{{
+					Name:  "serving",
+					Image: "vllm/vllm-openai:v0.9.2",
+					Ports: []v1.ContainerPortSpec{{Name: "metrics", ContainerPort: 9090}},
+				}},
+			},
+		}
+		if err := ValidateInferenceDeployment(dupName); err == nil || !strings.Contains(err.Error(), `name "metrics"`) {
+			t.Fatalf("expected duplicate Pod port name rejection, got: %v", err)
+		}
+
+		// Sidecar declaring port name "http" on 8090 must disambiguate engine's auto-added serving port 8000.
+		sidecarHTTP := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "sc-http", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				ServingPorts: []v1.PortNumber{8000},
+				Sidecars: []v1.SidecarSpec{{
+					AuxContainerSpec: v1.AuxContainerSpec{Name: "proxy", Image: "ghcr.io/example/proxy:v1"},
+					Ports:            []v1.ContainerPortSpec{{Name: "http", ContainerPort: 8090}},
+				}},
+				Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			},
+		}
+		if err := ValidateInferenceDeployment(sidecarHTTP); err != nil {
+			t.Fatalf("ValidateInferenceDeployment failed: %v", err)
+		}
+		plan, err := Compile(sidecarHTTP, baseCompileInput())
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		enginePorts := plan.Deployments[0].Spec.Template.Spec.Containers[0].Ports
+		if len(enginePorts) != 1 || enginePorts[0].ContainerPort != 8000 || enginePorts[0].Name == "http" {
+			t.Fatalf("expected engine serving port 8000 to disambiguate away from sidecar 'http', got: %+v", enginePorts)
+		}
+	})
+
+	t.Run("synchronizes inline CSI volume readOnly symmetrically", func(t *testing.T) {
+		svc := &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "csi-ro", Namespace: "default"},
+			Spec: v1.InferenceDeploymentSpec{
+				Volumes: []v1.VolumeSpec{
+					{
+						Name:      "csi-a",
+						MountPath: "/mnt/a",
+						ReadOnly:  true,
+						CSI:       &corev1.CSIVolumeSource{Driver: "juicefs.csi.io"},
+					},
+					{
+						Name:      "csi-b",
+						MountPath: "/mnt/b",
+						CSI:       &corev1.CSIVolumeSource{Driver: "juicefs.csi.io", ReadOnly: &tr},
+					},
+				},
+				Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			},
+		}
+		plan, err := Compile(svc, baseCompileInput())
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		podSpec := plan.Deployments[0].Spec.Template.Spec
+		volByName := map[string]corev1.Volume{}
+		for _, v := range podSpec.Volumes {
+			volByName[v.Name] = v
+		}
+		mountByName := map[string]corev1.VolumeMount{}
+		for _, m := range podSpec.Containers[0].VolumeMounts {
+			mountByName[m.Name] = m
+		}
+		for _, n := range []string{"csi-a", "csi-b"} {
+			if volByName[n].CSI == nil || volByName[n].CSI.ReadOnly == nil || !*volByName[n].CSI.ReadOnly {
+				t.Fatalf("volume %s expected CSI.ReadOnly=true, got %+v", n, volByName[n].CSI)
+			}
+			if !mountByName[n].ReadOnly {
+				t.Fatalf("volume %s expected VolumeMount.ReadOnly=true, got %+v", n, mountByName[n])
+			}
+		}
+	})
+
+	t.Run("rejects leading/trailing whitespace and empty ref names", func(t *testing.T) {
+		badCases := []struct {
+			name   string
+			mutate func(*v1.InferenceDeployment)
+		}{
+			{"role name whitespace", func(s *v1.InferenceDeployment) { s.Spec.Roles[0].Name = " serving " }},
+			{"port name whitespace", func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Ports = []v1.ContainerPortSpec{{Name: " m ", ContainerPort: 9090}}
+			}},
+			{"volume name whitespace", func(s *v1.InferenceDeployment) {
+				s.Spec.Volumes = []v1.VolumeSpec{{Name: " data ", MountPath: "/data", EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+			}},
+			{"envFrom empty configMapRef", func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}
+			}},
+			{"epp empty configMapRef", func(s *v1.InferenceDeployment) {
+				s.Spec.EPP = &v1.EPPSpec{ConfigMapRef: &corev1.LocalObjectReference{Name: ""}}
+			}},
+			{"keda empty authenticationRef", func(s *v1.InferenceDeployment) {
+				s.Spec.Roles[0].Autoscaling = &v1.AutoscalingSpec{
+					MaxReplicas: 2,
+					Triggers: []v1.KEDATriggerSpec{{
+						Type:              "cpu",
+						Metadata:          map[string]string{"value": "80"},
+						AuthenticationRef: &corev1.LocalObjectReference{Name: " "},
+					}},
+				}
+			}},
+			{"gang queue whitespace", func(s *v1.InferenceDeployment) {
+				s.Spec.GangScheduling = &v1.GangSchedulingSpec{Provider: "volcano", Queue: "bad queue"}
+			}},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := &v1.InferenceDeployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "default"},
+					Spec:       v1.InferenceDeploymentSpec{Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}}},
+				}
+				tc.mutate(svc)
+				if err := ValidateInferenceDeployment(svc); err == nil {
+					t.Fatalf("expected validation error for %s, got nil", tc.name)
+				}
+			})
+		}
+	})
+}

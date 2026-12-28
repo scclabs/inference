@@ -264,7 +264,10 @@ func (r *InferenceDeploymentReconciler) isolateSinglePodLabels(
 	}
 	patched.Labels[v1.LabelIsolate] = labelTrue
 	delete(patched.Labels, v1.LabelServing)
-	if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Patch(ctx, patched, client.MergeFrom(pod)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
 		return false, fmt.Errorf("isolate Pod %s: %w", pod.Name, err)
 	}
 	pod.Labels = patched.Labels
@@ -299,7 +302,11 @@ func (r *InferenceDeploymentReconciler) healFaultyPod(
 	}
 	isolated := pod.Labels[v1.LabelIsolate] == labelTrue
 	if autoEvict && pod.DeletionTimestamp.IsZero() {
-		if err := client.IgnoreNotFound(r.Delete(ctx, pod)); err != nil {
+		err := r.Delete(ctx, pod)
+		if apierrors.IsNotFound(err) {
+			return isolated, nil
+		}
+		if err != nil {
 			return isolated, fmt.Errorf("evict faulty Pod %s: %w", pod.Name, err)
 		}
 		log.Info("Evicted workload Pod on unhealthy node",

@@ -18,6 +18,7 @@ package main
 
 import (
 	"flag"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -171,6 +172,16 @@ func TestValidateManagerConfig(t *testing.T) {
 		{
 			name:    "non-positive QPS",
 			mutate:  func(c *managerConfig) { c.KubeAPIQPS = 0 },
+			wantErr: "kube-api-qps",
+		},
+		{
+			name:    "NaN QPS",
+			mutate:  func(c *managerConfig) { c.KubeAPIQPS = math.NaN() },
+			wantErr: "kube-api-qps",
+		},
+		{
+			name:    "Inf QPS",
+			mutate:  func(c *managerConfig) { c.KubeAPIQPS = math.Inf(1) },
 			wantErr: "kube-api-qps",
 		},
 		{

@@ -195,7 +195,7 @@ func validateRoles(svc *v1.InferenceDeployment) (map[string]struct{}, error) {
 	for i := range svc.Spec.Roles {
 		r := &svc.Spec.Roles[i]
 		p := fmt.Sprintf("spec.roles[%d]", i)
-		name := strings.TrimSpace(r.Name)
+		name := r.Name
 		if name == "" || name == roleEPP || strings.ContainsAny(name, "\x00\r\n \t") {
 			return nil, fmt.Errorf("%s.name %q is invalid or reserved", p, r.Name)
 		}
@@ -301,12 +301,31 @@ func validateExecFields(prefix string, cmd, args []string, script string) error 
 	return nil
 }
 
+func validateRequiredRefName(fieldPath, name string) error {
+	if name == "" || strings.ContainsAny(name, "\x00\r\n \t") {
+		return fmt.Errorf("%s %q is invalid", fieldPath, name)
+	}
+	return nil
+}
+
 func validateEnvFrom(prefix string, list []corev1.EnvFromSource) error {
 	for i, ef := range list {
 		hasCM := ef.ConfigMapRef != nil
 		hasSec := ef.SecretRef != nil
 		if hasCM == hasSec {
 			return fmt.Errorf("%s[%d] must specify exactly one of configMapRef or secretRef", prefix, i)
+		}
+		if hasCM {
+			refPath := fmt.Sprintf("%s[%d].configMapRef.name", prefix, i)
+			if err := validateRequiredRefName(refPath, ef.ConfigMapRef.Name); err != nil {
+				return err
+			}
+		}
+		if hasSec {
+			refPath := fmt.Sprintf("%s[%d].secretRef.name", prefix, i)
+			if err := validateRequiredRefName(refPath, ef.SecretRef.Name); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -336,7 +355,7 @@ func validatePortList(prefix string, ports []v1.ContainerPortSpec) error {
 	seenNames := make(map[string]struct{}, len(ports))
 	seenPorts := make(map[string]struct{}, len(ports))
 	for i, p := range ports {
-		name := strings.TrimSpace(p.Name)
+		name := p.Name
 		if name == "" || strings.ContainsAny(name, "\x00\r\n \t") {
 			return fmt.Errorf("%s[%d].name %q is invalid", prefix, i, p.Name)
 		}
@@ -428,7 +447,7 @@ func validateAuxContainerCommon(
 	roleNames map[string]struct{},
 	seen map[string]struct{},
 ) error {
-	trimmedName := strings.TrimSpace(aux.Name)
+	trimmedName := aux.Name
 	if trimmedName == "" || strings.ContainsAny(trimmedName, "\x00\r\n \t") {
 		return fmt.Errorf("%s.name %q is invalid", prefix, aux.Name)
 	}
@@ -493,6 +512,20 @@ func validateDerivedTopologyAndPorts(svc *v1.InferenceDeployment) error {
 		return nil
 	}
 
+	// Reserve LeaderWorkerSet headless Service names first because the upstream
+	// LWS controller always creates a headless Service matching each LWS name.
+	for i := range svc.Spec.Roles {
+		r := &svc.Spec.Roles[i]
+		if r.EffectiveGroupSize() < 2 {
+			continue
+		}
+		wName := roleLeaderWorkerSetName(baseName, r.Name, isSingle)
+		owner := fmt.Sprintf("spec.roles[%d] LeaderWorkerSet headless Service", i)
+		if err := registerSvc(wName, owner); err != nil {
+			return err
+		}
+	}
+
 	for i := range svc.Spec.Roles {
 		r := &svc.Spec.Roles[i]
 		wName := roleDeploymentName(baseName, r.Name, isSingle)
@@ -514,6 +547,21 @@ func validateDerivedTopologyAndPorts(svc *v1.InferenceDeployment) error {
 	return nil
 }
 
+func claimPodPort(
+	ports, names map[string]string,
+	key, portName, owner, roleName, podKind string,
+) error {
+	if prev, dup := ports[key]; dup {
+		return fmt.Errorf("%s (%s) collides on role %q %s with %s", owner, key, roleName, podKind, prev)
+	}
+	if prev, dup := names[portName]; dup {
+		return fmt.Errorf("%s (name %q) collides on role %q %s with %s", owner, portName, roleName, podKind, prev)
+	}
+	ports[key] = owner
+	names[portName] = owner
+	return nil
+}
+
 func validateRoleExposedAndPodPorts(
 	svc *v1.InferenceDeployment,
 	baseName string,
@@ -531,11 +579,15 @@ func validateRoleExposedAndPodPorts(
 
 	podPortsLeader := make(map[string]string, len(r.Ports)+4)
 	podPortsWorker := make(map[string]string, len(r.Ports)+4)
+	podNamesLeader := make(map[string]string, len(r.Ports)+4)
+	podNamesWorker := make(map[string]string, len(r.Ports)+4)
 	for j, p := range r.Ports {
 		owner := fmt.Sprintf("spec.roles[%d].ports[%d]", roleIdx, j)
 		key := portProtoKey(p)
 		podPortsLeader[key] = owner
 		podPortsWorker[key] = owner
+		podNamesLeader[p.Name] = owner
+		podNamesWorker[p.Name] = owner
 		if p.Expose {
 			if err := registerSvc(rawExposedName(p.Name), owner+" exposed Service"); err != nil {
 				return err
@@ -555,16 +607,14 @@ func validateRoleExposedAndPodPorts(
 			owner := fmt.Sprintf("spec.sidecars[%d].ports[%d]", si, pj)
 			key := portProtoKey(p)
 			if matchesLeader {
-				if prev, dup := podPortsLeader[key]; dup {
-					return fmt.Errorf("%s (%s) collides on role %q Pod with %s", owner, key, r.Name, prev)
+				if err := claimPodPort(podPortsLeader, podNamesLeader, key, p.Name, owner, r.Name, "Pod"); err != nil {
+					return err
 				}
-				podPortsLeader[key] = owner
 			}
 			if matchesWorker {
-				if prev, dup := podPortsWorker[key]; dup {
-					return fmt.Errorf("%s (%s) collides on role %q worker Pod with %s", owner, key, r.Name, prev)
+				if err := claimPodPort(podPortsWorker, podNamesWorker, key, p.Name, owner, r.Name, "worker Pod"); err != nil {
+					return err
 				}
-				podPortsWorker[key] = owner
 			}
 			if p.Expose && matchesLeader {
 				if err := registerSvc(rawExposedName(p.Name), owner+" exposed Service"); err != nil {
@@ -601,6 +651,11 @@ func validateEPPSpec(epp *v1.EPPSpec) error {
 	}
 	if epp.Image != "" && strings.ContainsAny(epp.Image, "\x00\r\n \t") {
 		return fmt.Errorf("spec.epp.image contains forbidden whitespace or control characters")
+	}
+	if epp.ConfigMapRef != nil {
+		if err := validateRequiredRefName("spec.epp.configMapRef.name", epp.ConfigMapRef.Name); err != nil {
+			return err
+		}
 	}
 	for i, a := range epp.Args {
 		if strings.ContainsAny(a, "\x00\r\n") || strings.Contains(a, "$(") {
@@ -644,7 +699,7 @@ func validateSingleVolume(
 	seen map[string]struct{},
 	roleNames map[string]struct{},
 ) error {
-	name := strings.TrimSpace(vol.Name)
+	name := vol.Name
 	if name == "" || strings.ContainsAny(name, "\x00\r\n \t") {
 		return fmt.Errorf("spec.volumes[%d].name %q is invalid", i, vol.Name)
 	}
@@ -790,29 +845,41 @@ func validateAutoscalingSpec(as *v1.AutoscalingSpec, fieldPath string) error {
 	}
 	for i, tr := range as.Triggers {
 		tp := fmt.Sprintf("%s.triggers[%d]", fieldPath, i)
-		if strings.TrimSpace(tr.Type) == "" || strings.ContainsAny(tr.Type, "\x00\r\n \t") {
-			return fmt.Errorf("%s.type %q is invalid", tp, tr.Type)
+		if err := validateKEDATrigger(tr, tp); err != nil {
+			return err
 		}
-		if len(tr.Metadata) == 0 {
-			return fmt.Errorf("%s.metadata must not be empty", tp)
+	}
+	return nil
+}
+
+func validateKEDATrigger(tr v1.KEDATriggerSpec, tp string) error {
+	if strings.TrimSpace(tr.Type) == "" || strings.ContainsAny(tr.Type, "\x00\r\n \t") {
+		return fmt.Errorf("%s.type %q is invalid", tp, tr.Type)
+	}
+	if len(tr.Metadata) == 0 {
+		return fmt.Errorf("%s.metadata must not be empty", tp)
+	}
+	if tr.AuthenticationRef != nil {
+		if err := validateRequiredRefName(tp+".authenticationRef.name", tr.AuthenticationRef.Name); err != nil {
+			return err
 		}
+	}
+	for k, v := range tr.Metadata {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\x00\r\n") || strings.ContainsRune(v, '\x00') {
+			return fmt.Errorf("%s.metadata[%q] contains invalid characters", tp, k)
+		}
+	}
+	if isPrometheusTriggerType(tr.Type) {
 		for k, v := range tr.Metadata {
-			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\x00\r\n") || strings.ContainsRune(v, '\x00') {
-				return fmt.Errorf("%s.metadata[%q] contains invalid characters", tp, k)
+			if !isPrometheusServerAddressKey(k) {
+				continue
 			}
-		}
-		if isPrometheusTriggerType(tr.Type) {
-			for k, v := range tr.Metadata {
-				if !isPrometheusServerAddressKey(k) {
-					continue
-				}
-				if k != "serverAddress" {
-					return fmt.Errorf("%s.metadata[%q] must use canonical key name \"serverAddress\"", tp, k)
-				}
-				if addr := strings.TrimSpace(v); addr != "" {
-					if err := ValidateHTTPURLNoSSRF(addr); err != nil {
-						return fmt.Errorf("%s.metadata.serverAddress: %w", tp, err)
-					}
+			if k != "serverAddress" {
+				return fmt.Errorf("%s.metadata[%q] must use canonical key name \"serverAddress\"", tp, k)
+			}
+			if addr := strings.TrimSpace(v); addr != "" {
+				if err := ValidateHTTPURLNoSSRF(addr); err != nil {
+					return fmt.Errorf("%s.metadata.serverAddress: %w", tp, err)
 				}
 			}
 		}

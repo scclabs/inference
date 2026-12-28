@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -304,8 +305,8 @@ func validateManagerConfig(cfg managerConfig) error {
 	default:
 		return fmt.Errorf("invalid --prestop-handler-mode %q: must be sleep or exec", cfg.PreStopHandlerMode)
 	}
-	if cfg.KubeAPIQPS <= 0 {
-		return fmt.Errorf("invalid --kube-api-qps %v: must be > 0", cfg.KubeAPIQPS)
+	if math.IsNaN(cfg.KubeAPIQPS) || math.IsInf(cfg.KubeAPIQPS, 0) || cfg.KubeAPIQPS <= 0 {
+		return fmt.Errorf("invalid --kube-api-qps %v: must be a finite number > 0", cfg.KubeAPIQPS)
 	}
 	if cfg.KubeAPIBurst <= 0 {
 		return fmt.Errorf("invalid --kube-api-burst %d: must be > 0", cfg.KubeAPIBurst)
