@@ -217,7 +217,12 @@ func buildVolumeAndMount(ev v1.VolumeSpec) (corev1.Volume, corev1.VolumeMount) {
 		}
 		vol.VolumeSource = corev1.VolumeSource{Secret: sec}
 	case ev.CSI != nil:
-		vol.VolumeSource = corev1.VolumeSource{CSI: ev.CSI.DeepCopy()}
+		csi := ev.CSI.DeepCopy()
+		if readOnly || (csi.ReadOnly != nil && *csi.ReadOnly) {
+			readOnly = true
+			csi.ReadOnly = new(true)
+		}
+		vol.VolumeSource = corev1.VolumeSource{CSI: csi}
 	}
 	vm := corev1.VolumeMount{
 		Name:      ev.Name,

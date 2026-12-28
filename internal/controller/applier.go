@@ -125,7 +125,7 @@ func (r *InferenceDeploymentReconciler) applyCompiledPlan(
 		return res, err
 	}
 	for _, pdb := range plan.PDBs {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, pdb, forceReapply); err != nil {
+		if err := applyOwnedTyped(ctx, r.Client, r.Client, r.Scheme, svc, pdb, forceReapply); err != nil {
 			return res, err
 		}
 	}
@@ -233,7 +233,7 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 				return err
 			}
 		}
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, dep, forceReapply); err != nil {
+		if err := applyOwnedTyped(ctx, r.Client, r.Client, r.Scheme, svc, dep, forceReapply); err != nil {
 			return err
 		}
 		if dep.Spec.Replicas == nil {
@@ -243,7 +243,7 @@ func (r *InferenceDeploymentReconciler) applyPlanWorkloadsAndServices(
 		}
 	}
 	for _, s := range plan.Services {
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, s, forceReapply); err != nil {
+		if err := applyOwnedTyped(ctx, r.Client, r.Client, r.Scheme, svc, s, forceReapply); err != nil {
 			return err
 		}
 	}
@@ -261,7 +261,15 @@ func (r *InferenceDeploymentReconciler) applyPlanEPPObjects(
 		if !ok {
 			continue
 		}
-		if err := applyOwnedTyped(ctx, r.Client, r.Scheme, svc, clientObj, forceReapply); err != nil {
+		// Use direct APIReader for non-watched RBAC/ServiceAccount objects so we never
+		// lazily start cluster-wide List/Watch informers that hang or leak reflectors
+		// when RBAC forbids dedicated EPP Role/RoleBinding management.
+		var reader client.Reader = r.Client
+		switch clientObj.(type) {
+		case *corev1.ServiceAccount, *rbacv1.Role, *rbacv1.RoleBinding:
+			reader = r.reader()
+		}
+		if err := applyOwnedTyped(ctx, r.Client, reader, r.Scheme, svc, clientObj, forceReapply); err != nil {
 			if apierrors.IsForbidden(err) {
 				return err, nil
 			}

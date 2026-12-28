@@ -116,8 +116,9 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 	if opts.EnableWebhooks {
 		if err := ctrl.NewWebhookManagedBy(mgr, &v1.InferenceDeployment{}).
 			WithValidator(&controller.InferenceDeploymentValidator{
-				Reader:         mgr.GetAPIReader(),
-				SecurityPolicy: opts.SecurityPolicy,
+				Reader:                    mgr.GetAPIReader(),
+				SecurityPolicy:            opts.SecurityPolicy,
+				DisableGatewayIntegration: !opts.EnableGatewayIntegration,
 			}).
 			Complete(); err != nil {
 			return fmt.Errorf("setup inferencedeployment webhook: %w", err)

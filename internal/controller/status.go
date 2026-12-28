@@ -57,6 +57,7 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 	ctx context.Context,
 	svc *v1.InferenceDeployment,
 	plans []compiler.RolePlan,
+	effectiveStopped bool,
 ) (workloadReadiness, error) {
 	out := workloadReadiness{
 		allRolesReady: len(plans) > 0,
@@ -67,12 +68,12 @@ func (r *InferenceDeploymentReconciler) observeWorkloadReadiness(
 			out.hasAutoscaledRole = true
 		}
 		if rp.WorkloadKind == compiler.WorkloadKindLeaderWorkerSet {
-			if err := r.observeLWSRoleReadiness(ctx, svc.Namespace, rp, &out); err != nil {
+			if err := r.observeLWSRoleReadiness(ctx, svc.Namespace, rp, effectiveStopped, &out); err != nil {
 				return out, err
 			}
 			continue
 		}
-		if err := r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, &out); err != nil {
+		if err := r.observeDeploymentRoleReadiness(ctx, svc.Namespace, rp, effectiveStopped, &out); err != nil {
 			return out, err
 		}
 	}
@@ -89,6 +90,7 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 	ctx context.Context,
 	namespace string,
 	rp compiler.RolePlan,
+	effectiveStopped bool,
 	out *workloadReadiness,
 ) error {
 	desiredGroups := rp.DesiredReplicas
@@ -104,7 +106,7 @@ func (r *InferenceDeploymentReconciler) observeLWSRoleReadiness(
 			return err
 		}
 		if err == nil {
-			if rp.Autoscaling != nil {
+			if !effectiveStopped && rp.Autoscaling != nil {
 				if liveRep, found, _ := unstructured.NestedInt64(cur.Object, "spec", "replicas"); found && liveRep >= 0 {
 					desiredGroups = int32(liveRep)
 				}
@@ -163,6 +165,7 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 	ctx context.Context,
 	namespace string,
 	rp compiler.RolePlan,
+	effectiveStopped bool,
 	out *workloadReadiness,
 ) error {
 	desired := rp.DesiredReplicas
@@ -176,7 +179,7 @@ func (r *InferenceDeploymentReconciler) observeDeploymentRoleReadiness(
 		return err
 	}
 	if err == nil {
-		if rp.Autoscaling != nil && cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 0 {
+		if !effectiveStopped && rp.Autoscaling != nil && cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 0 {
 			desired = *cur.Spec.Replicas
 		}
 		depReady = cur.Status.ReadyReplicas
@@ -341,7 +344,7 @@ func (r *InferenceDeploymentReconciler) observePodGroupQueuePending(
 	}
 	phase, _, _ := unstructured.NestedString(pg.Object, "status", "phase")
 	switch phase {
-	case "Pending", "Inqueue":
+	case "Pending", "Inqueue", "PreScheduling":
 		return true, fmt.Sprintf("PodGroup %s is queued (%s)", pg.GetName(), phase)
 	}
 	return false, ""
@@ -513,7 +516,7 @@ func (r *InferenceDeploymentReconciler) updateServiceStatus(
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = lwsCRDAbsentMessage(svc)
 		readyCondReason = v1.ReasonLeaderWorkerSetCRDAbsent
-	case w.readyReplicas == 0 && podHealth.FailureCategory != "":
+	case podHealth.FailureCategory != "" && (w.readyReplicas == 0 || (!w.allRolesReady && !w.rollingOut)):
 		svc.Status.Phase = v1.DeploymentPhaseDegraded
 		svc.Status.Message = podHealth.FailureMessage
 		readyCondReason = podHealth.FailureCategory

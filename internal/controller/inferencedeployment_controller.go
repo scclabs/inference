@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -67,6 +68,13 @@ type secretValidationEntry struct {
 	generation int64
 	expiresAt  time.Time
 }
+
+type secretPolicyError struct {
+	err error
+}
+
+func (e *secretPolicyError) Error() string { return e.err.Error() }
+func (e *secretPolicyError) Unwrap() error { return e.err }
 
 // InferenceDeploymentReconciler compiles InferenceDeployment objects into Deployments,
 // LeaderWorkerSets, gang PodGroups, GAIE InferencePools/EPP, HTTPRoutes, KEDA ScaledObjects,
@@ -155,17 +163,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 	now := r.now()
 
 	if err := r.validateServicePolicy(ctx, &svc, now); err != nil {
-		if isTransientAPIError(err) {
-			return ctrl.Result{}, err
-		}
-		r.markValidationFailed(&svc, err)
-		if patchErr := r.persistFailedStatus(ctx, origObj, &svc); patchErr != nil {
-			if apierrors.IsConflict(patchErr) {
-				return ctrl.Result{RequeueAfter: statusConflictRequeueDelay}, nil
-			}
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{}, nil
+		return r.handleValidationError(ctx, origObj, &svc, origStatus, err)
 	}
 
 	autoStopped, autoStopReason, autoStopMsg, lifecycleRequeue := r.evaluateAutoStop(&svc, now)
@@ -199,7 +197,7 @@ func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.
 		}
 	}
 
-	readiness, err := r.observeWorkloadReadiness(ctx, &svc, rolePlans)
+	readiness, err := r.observeWorkloadReadiness(ctx, &svc, rolePlans, effectiveStopped)
 	if err != nil {
 		rollbackFingerprint()
 		return ctrl.Result{}, err
@@ -409,6 +407,12 @@ func (r *InferenceDeploymentReconciler) installedOptionalCRDMask() uint8 {
 		if r.hasGVKInstalled(compiler.HTTPRouteGVK) {
 			mask |= 1 << 4
 		}
+		if r.hasGVKInstalled(compiler.InferenceObjectiveGVK) {
+			mask |= 1 << 6
+		}
+		if r.hasGVKInstalled(compiler.InferenceModelRewriteGVK) {
+			mask |= 1 << 7
+		}
 	}
 	if !r.DisableKEDAIntegration && r.hasGVKInstalled(compiler.ScaledObjectGVK) {
 		mask |= 1 << 5
@@ -530,7 +534,8 @@ func (r *InferenceDeploymentReconciler) validateServicePolicy(ctx context.Contex
 	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, r.SecurityPolicy); err != nil {
 		return err
 	}
-	needSecretCheck := r.SecurityPolicy.RequireSecretMountLabel || compiler.ExposeAuthSecretName(svc) != ""
+	checkExposeAuth := !r.DisableGatewayIntegration && compiler.ExposeAuthSecretName(svc) != ""
+	needSecretCheck := r.SecurityPolicy.RequireSecretMountLabel || checkExposeAuth
 	if needSecretCheck {
 		if r.isSecretValidationFresh(svc.UID, svc.Generation, now) {
 			return nil
@@ -538,16 +543,40 @@ func (r *InferenceDeploymentReconciler) validateServicePolicy(ctx context.Contex
 		if r.SecurityPolicy.RequireSecretMountLabel {
 			if err := validateReferencedSecretLabels(ctx, r.reader(), svc); err != nil {
 				r.deleteSecretValidation(svc.UID)
-				return err
+				return &secretPolicyError{err: err}
 			}
 		}
-		if _, err := validateExposeAuthSecret(ctx, r.reader(), svc, r.SecurityPolicy.RequireSecretMountLabel); err != nil {
-			r.deleteSecretValidation(svc.UID)
-			return err
+		if checkExposeAuth {
+			if _, err := validateExposeAuthSecret(ctx, r.reader(), svc, r.SecurityPolicy.RequireSecretMountLabel); err != nil {
+				r.deleteSecretValidation(svc.UID)
+				return &secretPolicyError{err: err}
+			}
 		}
 		r.recordSecretValidation(svc.UID, svc.Generation, now)
 	}
 	return nil
+}
+
+func (r *InferenceDeploymentReconciler) handleValidationError(
+	ctx context.Context,
+	origObj, svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
+	err error,
+) (ctrl.Result, error) {
+	if isTransientAPIError(err) {
+		return ctrl.Result{}, err
+	}
+	r.markValidationFailed(svc, origStatus, err)
+	if patchErr := r.persistFailedStatus(ctx, origObj, svc); patchErr != nil {
+		if apierrors.IsConflict(patchErr) {
+			return ctrl.Result{RequeueAfter: statusConflictRequeueDelay}, nil
+		}
+		return ctrl.Result{}, patchErr
+	}
+	if _, ok := errors.AsType[*secretPolicyError](err); ok {
+		return ctrl.Result{RequeueAfter: secretValidationTTL}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *InferenceDeploymentReconciler) persistFailedStatus(
@@ -575,17 +604,28 @@ func (r *InferenceDeploymentReconciler) cleanupDeletedDeployment(svc *v1.Inferen
 	r.deleteSecretValidation(svc.UID)
 }
 
-func (r *InferenceDeploymentReconciler) markValidationFailed(svc *v1.InferenceDeployment, err error) {
+func (r *InferenceDeploymentReconciler) markValidationFailed(
+	svc *v1.InferenceDeployment,
+	origStatus *v1.InferenceDeploymentStatus,
+	err error,
+) {
+	msg := err.Error()
 	svc.Status.Phase = v1.DeploymentPhaseDegraded
 	svc.Status.StartingStep = ""
-	svc.Status.Message = err.Error()
+	svc.Status.Message = msg
 	svc.Status.ObservedGeneration = svc.Generation
+	var prevReady *metav1.Condition
+	if origStatus != nil {
+		prevReady = meta.FindStatusCondition(origStatus.Conditions, condReady)
+	}
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: condReady, Status: metav1.ConditionFalse, Reason: v1.ReasonInvalidSpec,
-		Message: err.Error(), ObservedGeneration: svc.Generation,
+		Message: msg, ObservedGeneration: svc.Generation,
 	})
-	recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", err.Error())
-	metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "InvalidSpec").Inc()
+	if prevReady == nil || prevReady.Reason != v1.ReasonInvalidSpec || prevReady.Message != msg || prevReady.ObservedGeneration != svc.Generation {
+		recordEvent(r.Recorder, svc, corev1.EventTypeWarning, "InvalidSpec", "ValidateSpec", msg)
+		metrics.ReconcileErrors.WithLabelValues("inferencedeployment", "InvalidSpec").Inc()
+	}
 }
 
 func (r *InferenceDeploymentReconciler) markApplyFailed(
@@ -669,6 +709,12 @@ func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 		DefaultEPPImage:       r.DefaultEPPImage,
 		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
 		DefaultModelHeader:    r.DefaultModelHeader,
+		UseExecPreStop:        r.UseExecPreStop,
+		OmitDefaultResources:  r.OmitDefaultResources,
+		DefaultWorkerCPU:      r.DefaultWorkerCPU,
+		DefaultWorkerMemory:   r.DefaultWorkerMemory,
+		DefaultShmSize:        r.DefaultShmSize,
+		RequireNonRoot:        r.SecurityPolicy.RequireNonRoot,
 	})
 }
 
@@ -777,7 +823,8 @@ func (r *InferenceDeploymentReconciler) emitPhaseChangeObservability(
 			prevPhase != v1.DeploymentPhaseUpdating &&
 			prevPhase != v1.DeploymentPhaseDegraded
 		if initialReady && !svc.CreationTimestamp.IsZero() {
-			metrics.ColdStartDuration.WithLabelValues(svc.Namespace).Observe(now.Sub(svc.CreationTimestamp.Time).Seconds())
+			elapsed := max(now.Sub(svc.CreationTimestamp.Time).Seconds(), 0)
+			metrics.ColdStartDuration.WithLabelValues(svc.Namespace).Observe(elapsed)
 		}
 	}
 	metrics.ObserveDeploymentStatus(svc)

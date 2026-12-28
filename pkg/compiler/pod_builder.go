@@ -495,8 +495,8 @@ func buildWorkerPodTemplate(
 	containerRes, podResourceClaims, memQty, hasMem := buildWorkerResources(rp, opts)
 	volumes, mounts, initContainers := buildWorkerVolumesAndInits(svc, rp, memQty, hasMem, mn, opts)
 
-	sidecarPortNums := collectMatchingSidecarPortNums(svc, rp.Role, mn)
-	ports := buildWorkerContainerPorts(svc, rp, mn, sidecarPortNums)
+	sidecarPortNums, sidecarPortNames := collectMatchingSidecarPorts(svc, rp.Role, mn)
+	ports := buildWorkerContainerPorts(svc, rp, mn, sidecarPortNums, sidecarPortNames)
 	env := buildRoleEnv(svc, rp, opts.RequireNonRoot)
 
 	var cmd, args []string
@@ -565,15 +565,16 @@ func buildWorkerPodTemplate(
 	return tmpl
 }
 
-func collectMatchingSidecarPortNums(
+func collectMatchingSidecarPorts(
 	svc *v1.InferenceDeployment,
 	roleName string,
 	mn MultiNodeRole,
-) map[string]struct{} {
+) (portNums, portNames map[string]struct{}) {
 	if svc == nil || len(svc.Spec.Sidecars) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := map[string]struct{}{}
+	portNums = map[string]struct{}{}
+	portNames = map[string]struct{}{}
 	for i := range svc.Spec.Sidecars {
 		sc := &svc.Spec.Sidecars[i]
 		if !auxMatchesRole(sc.Roles, sc.LeaderOnly, roleName, mn) {
@@ -584,10 +585,13 @@ func collectMatchingSidecarPortNums(
 			if proto == "" {
 				proto = corev1.ProtocolTCP
 			}
-			out[fmt.Sprintf("%s:%d", proto, p.ContainerPort)] = struct{}{}
+			portNums[fmt.Sprintf("%s:%d", proto, p.ContainerPort)] = struct{}{}
+			if p.Name != "" {
+				portNames[p.Name] = struct{}{}
+			}
 		}
 	}
-	return out
+	return portNums, portNames
 }
 
 func buildPodSecurityContext(sc *v1.PodSecurityContextSpec, requireNonRoot bool) *corev1.PodSecurityContext {
@@ -672,10 +676,14 @@ func buildWorkerContainerPorts(
 	rp RolePlan,
 	mn MultiNodeRole,
 	sidecarPortNums map[string]struct{},
+	sidecarPortNames map[string]struct{},
 ) []corev1.ContainerPort {
 	explicit := buildContainerPortsFromSpec(rp.Ports)
-	seenNames := make(map[string]struct{}, len(explicit)+2)
+	seenNames := make(map[string]struct{}, len(explicit)+len(sidecarPortNames)+2)
 	seenNums := make(map[string]struct{}, len(explicit)+2)
+	for name := range sidecarPortNames {
+		seenNames[name] = struct{}{}
+	}
 	for _, cp := range explicit {
 		seenNames[cp.Name] = struct{}{}
 		seenNums[fmt.Sprintf("%s:%d", cp.Protocol, cp.ContainerPort)] = struct{}{}

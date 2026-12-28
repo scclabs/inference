@@ -179,6 +179,12 @@ type deploymentFingerprintInput struct {
 	DefaultEPPImage       string
 	DefaultGateway        string
 	DefaultModelHeader    string
+	UseExecPreStop        bool
+	OmitDefaultResources  bool
+	DefaultWorkerCPU      string
+	DefaultWorkerMemory   string
+	DefaultShmSize        string
+	RequireNonRoot        bool
 }
 
 // computeDeploymentFingerprint hashes ONLY inputs that affect rendered child resources.
@@ -212,6 +218,12 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	writeStr(in.DefaultGateway)
 	writeStr(in.DefaultModelHeader)
 	writeBool(in.AutoStopped)
+	writeBool(in.UseExecPreStop)
+	writeBool(in.OmitDefaultResources)
+	writeStr(in.DefaultWorkerCPU)
+	writeStr(in.DefaultWorkerMemory)
+	writeStr(in.DefaultShmSize)
+	writeBool(in.RequireNonRoot)
 
 	writeSortedMap := func(m map[string]string) {
 		if len(m) == 0 {

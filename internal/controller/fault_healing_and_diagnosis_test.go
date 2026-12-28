@@ -895,7 +895,7 @@ func TestStatusHelpersOptimisticLockFloatQtyDeterministicGPUAndTrimRunning(t *te
 		Build()
 	rErr := &InferenceDeploymentReconciler{Client: errCl, Scheme: s}
 	out := workloadReadiness{}
-	if err := rErr.observeDeploymentRoleReadiness(context.Background(), "default", compiler.RolePlan{WorkloadName: "d1"}, &out); err == nil {
+	if err := rErr.observeDeploymentRoleReadiness(context.Background(), "default", compiler.RolePlan{WorkloadName: "d1"}, false, &out); err == nil {
 		t.Fatal("expected observeDeploymentRoleReadiness to propagate non-NotFound Get error")
 	}
 
@@ -950,5 +950,416 @@ func TestStatusHelpersOptimisticLockFloatQtyDeterministicGPUAndTrimRunning(t *te
 	}
 	if conflictFC.Len() != 0 {
 		t.Fatalf("expected FingerprintCache rolled back on status 409 Conflict, len=%d", conflictFC.Len())
+	}
+}
+
+func TestFingerprintSensitiveToRenderOptionsAndOptionalGAIECRDs(t *testing.T) {
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "fp-opts", Namespace: "default", Generation: 1},
+		Spec:       v1.InferenceDeploymentSpec{Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}}},
+	}
+
+	base := func() *InferenceDeploymentReconciler {
+		return &InferenceDeploymentReconciler{
+			DefaultWorkerCPU:    "8",
+			DefaultWorkerMemory: "32Gi",
+			DefaultShmSize:      "8Gi",
+		}
+	}
+	baseFP := base().buildDeploymentFingerprint(svc, false, false, "")
+
+	mutations := []struct {
+		name   string
+		mutate func(*InferenceDeploymentReconciler)
+	}{
+		{"UseExecPreStop", func(r *InferenceDeploymentReconciler) { r.UseExecPreStop = true }},
+		{"OmitDefaultResources", func(r *InferenceDeploymentReconciler) { r.OmitDefaultResources = true }},
+		{"DefaultWorkerCPU", func(r *InferenceDeploymentReconciler) { r.DefaultWorkerCPU = "16" }},
+		{"DefaultWorkerMemory", func(r *InferenceDeploymentReconciler) { r.DefaultWorkerMemory = "64Gi" }},
+		{"DefaultShmSize", func(r *InferenceDeploymentReconciler) { r.DefaultShmSize = "16Gi" }},
+		{"RequireNonRoot", func(r *InferenceDeploymentReconciler) { r.SecurityPolicy.RequireNonRoot = true }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			r := base()
+			tc.mutate(r)
+			if got := r.buildDeploymentFingerprint(svc, false, false, ""); got == baseFP {
+				t.Fatalf("changing %s did not change deployment fingerprint (%s)", tc.name, got.Hex())
+			}
+		})
+	}
+
+	// Verify InferenceObjective and InferenceModelRewrite CRDs set distinct mask bits.
+	mapperWithObj := meta.NewDefaultRESTMapper([]schema.GroupVersion{compiler.InferenceObjectiveGVK.GroupVersion()})
+	mapperWithObj.Add(compiler.InferenceObjectiveGVK, meta.RESTScopeNamespace)
+	rObj := base()
+	rObj.RESTMapper = mapperWithObj
+
+	mapperWithRewrite := meta.NewDefaultRESTMapper([]schema.GroupVersion{compiler.InferenceModelRewriteGVK.GroupVersion()})
+	mapperWithRewrite.Add(compiler.InferenceModelRewriteGVK, meta.RESTScopeNamespace)
+	rRewrite := base()
+	rRewrite.RESTMapper = mapperWithRewrite
+
+	if rObj.installedOptionalCRDMask() == 0 || rRewrite.installedOptionalCRDMask() == 0 ||
+		rObj.installedOptionalCRDMask() == rRewrite.installedOptionalCRDMask() {
+		t.Fatalf("expected distinct non-zero CRD mask bits for InferenceObjective (%d) and InferenceModelRewrite (%d)",
+			rObj.installedOptionalCRDMask(), rRewrite.installedOptionalCRDMask())
+	}
+}
+
+func TestApplyPlanEPPObjectsUsesDirectAPIReaderForRBACAndServiceAccount(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	tr := true
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "epp-direct-read", Namespace: "default", UID: "uid-epp-direct", Generation: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			EPP:   &v1.EPPSpec{Enabled: &tr},
+		},
+	}
+
+	plan, err := compiler.Compile(svc, compiler.CompileInput{
+		DefaultEPPEnabled: true,
+		EnableGateway:     true,
+		IncludeWorkloads:  true,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	var cachedRBACGets int
+	var directRBACGets int
+	cachedCl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(svc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				switch obj.(type) {
+				case *corev1.ServiceAccount, *rbacv1.Role, *rbacv1.RoleBinding:
+					cachedRBACGets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	apiReader := fake.NewClientBuilder().
+		WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				switch obj.(type) {
+				case *corev1.ServiceAccount, *rbacv1.Role, *rbacv1.RoleBinding:
+					directRBACGets++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &InferenceDeploymentReconciler{
+		Client:    cachedCl,
+		APIReader: apiReader,
+		Scheme:    s,
+	}
+	forbidErr, err := r.applyPlanEPPObjects(context.Background(), svc, plan, false)
+	if err != nil || forbidErr != nil {
+		t.Fatalf("applyPlanEPPObjects failed: forbidErr=%v err=%v", forbidErr, err)
+	}
+	if cachedRBACGets != 0 {
+		t.Fatalf("expected 0 cached Client.Get calls for SA/Role/RoleBinding, got %d", cachedRBACGets)
+	}
+	if directRBACGets != 3 {
+		t.Fatalf("expected 3 direct APIReader.Get calls for SA/Role/RoleBinding, got %d", directRBACGets)
+	}
+}
+
+func TestDisableGatewayIntegrationSkipsExposeAuthSecretLookup(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-off", Namespace: "default", UID: "uid-gw-off", Generation: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			Expose: &v1.ExposeSpec{
+				Hostnames: []string{"gw-off.example.com"},
+				Auth: &v1.ExposeAuthSpec{
+					Mode:      v1.ExposeAuthModeBearer,
+					SecretRef: corev1.LocalObjectReference{Name: "some-auth-secret"},
+				},
+			},
+		},
+	}
+
+	forbidSecrets := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(svc).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, key.Name, fmt.Errorf("secrets RBAC trimmed"))
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	v := &InferenceDeploymentValidator{
+		Reader:                    forbidSecrets,
+		DisableGatewayIntegration: true,
+	}
+	if _, err := v.ValidateCreate(context.Background(), svc); err != nil {
+		t.Fatalf("webhook must skip expose auth Secret lookup when gateway integration is disabled, got: %v", err)
+	}
+
+	r := &InferenceDeploymentReconciler{
+		Client:                    forbidSecrets,
+		APIReader:                 forbidSecrets,
+		Scheme:                    s,
+		DisableGatewayIntegration: true,
+		Fingerprints:              NewFingerprintCache(),
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: svc.Name}}); err != nil {
+		t.Fatalf("reconciler must skip expose auth Secret lookup when gateway integration is disabled, got: %v", err)
+	}
+}
+
+func TestSecretPolicyFailureRequeuesAndDeduplicatesEvents(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	fa := false
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "unlabeled-auth", Namespace: "ns-sec-retry"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"tokens": []byte("sk-1\n")},
+	}
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-retry", Namespace: "ns-sec-retry", UID: "uid-sec-retry", Generation: 1},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+			EPP:   &v1.EPPSpec{Enabled: &fa},
+			Expose: &v1.ExposeSpec{
+				GatewayRef: &v1.ObjectRef{Name: "shared", Namespace: "gateway-system"},
+				Hostnames:  []string{"sec-retry.example.com"},
+				Auth: &v1.ExposeAuthSpec{
+					Mode:      v1.ExposeAuthModeBearer,
+					SecretRef: corev1.LocalObjectReference{Name: sec.Name},
+				},
+			},
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(sec, svc).
+		Build()
+	rec := events.NewFakeRecorder(16)
+	r := &InferenceDeploymentReconciler{
+		Client:                    cl,
+		APIReader:                 cl,
+		Scheme:                    s,
+		Recorder:                  rec,
+		DefaultEPPEnabled:         false,
+		DisableGatewayIntegration: false,
+		Fingerprints:              NewFingerprintCache(),
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: sec.Namespace, Name: svc.Name}}
+
+	res1, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first Reconcile err=%v", err)
+	}
+	if res1.RequeueAfter != secretValidationTTL {
+		t.Fatalf("RequeueAfter = %v, want %v for mutable Secret validation failure", res1.RequeueAfter, secretValidationTTL)
+	}
+	if got := len(rec.Events); got != 1 {
+		t.Fatalf("expected 1 Warning Event after first failure, got %d", got)
+	}
+
+	// Second reconcile with identical error must NOT emit a duplicate Warning Event.
+	res2, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second Reconcile err=%v", err)
+	}
+	if res2.RequeueAfter != secretValidationTTL {
+		t.Fatalf("second RequeueAfter = %v, want %v", res2.RequeueAfter, secretValidationTTL)
+	}
+	if got := len(rec.Events); got != 1 {
+		t.Fatalf("expected deduplicated Warning Event count=1, got %d", got)
+	}
+
+	// Label the Secret; next requeued reconcile must recover cleanly.
+	sec.Labels = map[string]string{v1.LabelAuthCredentials: "true"}
+	if err := cl.Update(context.Background(), sec); err != nil {
+		t.Fatalf("label secret: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("recovery Reconcile err=%v", err)
+	}
+	var got v1.InferenceDeployment
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatalf("get InferenceDeployment: %v", err)
+	}
+	if got.Status.Phase == v1.DeploymentPhaseDegraded {
+		t.Fatalf("expected deployment to recover from Degraded after Secret labeled, got %+v", got.Status)
+	}
+}
+
+func TestPartialWorkloadFailureDegradesAndStoppedAutoscaledIgnoresStaleCache(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	// 1. Multi-role partial failure (prefill Ready=1, decode CrashLoopBackOff Ready=0, not rollingOut) -> Degraded.
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "partial-fail", Namespace: "default", Generation: 1},
+		Spec:       v1.InferenceDeploymentSpec{Roles: []v1.RoleSpec{{Name: "prefill", Image: "vllm:v1"}, {Name: "decode", Image: "vllm:v1"}}},
+	}
+	r := &InferenceDeploymentReconciler{}
+	r.updateServiceStatus(
+		svc, &v1.InferenceDeploymentStatus{}, false, false, applyPlanResult{},
+		workloadReadiness{readyReplicas: 1, desiredPods: 2, hasPositiveRole: true, allRolesReady: false, rollingOut: false},
+		2,
+		PodHealthSummary{FailureCategory: DiagnosisCategoryImagePullFailure, FailureMessage: "Pod decode-0 ImagePullBackOff"},
+		"", false, "", "", time.Now(),
+	)
+	if svc.Status.Phase != v1.DeploymentPhaseDegraded {
+		t.Fatalf("partial non-rollout failure Phase = %q, want Degraded", svc.Status.Phase)
+	}
+	if c := meta.FindStatusCondition(svc.Status.Conditions, condReady); c == nil || c.Reason != DiagnosisCategoryImagePullFailure {
+		t.Fatalf("Ready condition = %+v, want Reason=%s", c, DiagnosisCategoryImagePullFailure)
+	}
+
+	// During an active rolling update with readyReplicas > 0, keep Phase=Updating.
+	svcUpdating := svc.DeepCopy()
+	r.updateServiceStatus(
+		svcUpdating, &v1.InferenceDeploymentStatus{}, false, false, applyPlanResult{},
+		workloadReadiness{readyReplicas: 1, desiredPods: 2, hasPositiveRole: true, allRolesReady: false, rollingOut: true},
+		2,
+		PodHealthSummary{FailureCategory: DiagnosisCategoryImagePullFailure, FailureMessage: "new pod pulling bad tag"},
+		"", false, "", "", time.Now(),
+	)
+	if svcUpdating.Status.Phase != v1.DeploymentPhaseUpdating {
+		t.Fatalf("rollingOut with readyReplicas > 0 Phase = %q, want Updating", svcUpdating.Status.Phase)
+	}
+
+	// 2. Autoscaled deployment transitioning to Stopped must ignore stale cached spec.replicas=3.
+	staleRep := int32(3)
+	staleDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "as-stop", Namespace: "default"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &staleRep,
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "engine",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")},
+						},
+					}},
+				},
+			},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(staleDep).Build()
+	rObs := &InferenceDeploymentReconciler{Client: cl, Scheme: s}
+	stoppedSvc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "as-stop", Namespace: "default"},
+		Spec: v1.InferenceDeploymentSpec{
+			Suspend: true,
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm:v1",
+				Autoscaling: &v1.AutoscalingSpec{
+					MaxReplicas: 4,
+					Triggers:    []v1.KEDATriggerSpec{{Type: "cpu", Metadata: map[string]string{"value": "80"}}},
+				},
+			}},
+		},
+	}
+	plans := compiler.BuildRolePlansWithState(stoppedSvc, true)
+	w, err := rObs.observeWorkloadReadiness(context.Background(), stoppedSvc, plans, true)
+	if err != nil {
+		t.Fatalf("observeWorkloadReadiness: %v", err)
+	}
+	if w.desiredPods != 0 || w.resolvedTotalGPUs != 0 || w.roles[0].DesiredReplicas != 0 {
+		t.Fatalf("stopped autoscaled deployment leaked stale replicas/GPUs: desiredPods=%d gpus=%d role=%+v",
+			w.desiredPods, w.resolvedTotalGPUs, w.roles[0])
+	}
+
+	// 3. scheduler-plugins PodGroup phase PreScheduling is recognized as queued.
+	s.AddKnownTypeWithName(compiler.SchedulerPluginsPodGroupGVK, &unstructured.Unstructured{})
+	pg := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": compiler.SchedulerPluginsPodGroupGVK.GroupVersion().String(),
+		"kind":       compiler.SchedulerPluginsPodGroupGVK.Kind,
+		"metadata":   map[string]any{"name": "sp-svc-pg", "namespace": "default"},
+		"status":     map[string]any{"phase": "PreScheduling"},
+	}}
+	pgCl := fake.NewClientBuilder().WithScheme(s).WithObjects(pg).Build()
+	rPG := &InferenceDeploymentReconciler{Client: pgCl, Scheme: s}
+	spSvc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "sp-svc", Namespace: "default"},
+		Spec: v1.InferenceDeploymentSpec{
+			GangScheduling: &v1.GangSchedulingSpec{Provider: compiler.GangProviderSchedulerPlugins},
+		},
+	}
+	if pending, msg := rPG.observePodGroupQueuePending(context.Background(), spSvc); !pending || msg == "" {
+		t.Fatalf("expected scheduler-plugins PreScheduling to be queued, got pending=%v msg=%q", pending, msg)
+	}
+}
+
+func TestFaultHealingNotFoundDoesNotEmitFakeEventsOrMetrics(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	// Client does NOT contain pod (simulating concurrent deletion -> 404 NotFound on Patch & Delete).
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	rec := events.NewFakeRecorder(8)
+	r := &InferenceDeploymentReconciler{Client: cl, Scheme: s, Recorder: rec}
+
+	svc := &v1.InferenceDeployment{ObjectMeta: metav1.ObjectMeta{Name: "gone-svc", Namespace: "ns-notfound"}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gone-pod",
+			Namespace: "ns-notfound",
+			Labels: map[string]string{
+				v1.LabelDeployment: "gone-svc",
+				v1.LabelRole:       "serving",
+				v1.LabelServing:    v1.LabelServingValue,
+			},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node-bad"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	isoBefore := testutil.ToFloat64(metrics.HardwareFaultIsolations.WithLabelValues("ns-notfound", "isolate", "GPUProblem"))
+	evictBefore := testutil.ToFloat64(metrics.HardwareFaultIsolations.WithLabelValues("ns-notfound", "evict", "GPUProblem"))
+
+	isolated, err := r.healFaultyPod(context.Background(), svc, pod, "node-bad", "NodeCondition GPUProblem=True (XID79)", true, true)
+	if err != nil {
+		t.Fatalf("healFaultyPod on NotFound returned error: %v", err)
+	}
+	if isolated {
+		t.Fatal("expected isolated=false when Pod Patch returned NotFound")
+	}
+	if pod.Labels[v1.LabelIsolate] != "" {
+		t.Fatalf("expected pod.Labels untouched on NotFound, got %v", pod.Labels)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("expected 0 Events on NotFound, got %d", len(rec.Events))
+	}
+	if got := testutil.ToFloat64(metrics.HardwareFaultIsolations.WithLabelValues("ns-notfound", "isolate", "GPUProblem")); got != isoBefore {
+		t.Fatalf("isolate metric incremented on NotFound: %v -> %v", isoBefore, got)
+	}
+	if got := testutil.ToFloat64(metrics.HardwareFaultIsolations.WithLabelValues("ns-notfound", "evict", "GPUProblem")); got != evictBefore {
+		t.Fatalf("evict metric incremented on NotFound: %v -> %v", evictBefore, got)
 	}
 }

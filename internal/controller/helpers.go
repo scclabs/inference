@@ -111,6 +111,7 @@ func typedReplicasMatch(existing, desired client.Object) bool {
 func applyOwnedTyped(
 	ctx context.Context,
 	c client.Client,
+	reader client.Reader,
 	scheme *runtime.Scheme,
 	owner, obj client.Object,
 	forceReapply bool,
@@ -121,7 +122,10 @@ func applyOwnedTyped(
 	if !forceReapply {
 		if desiredHash := obj.GetAnnotations()[v1.AnnotationSpecHash]; desiredHash != "" {
 			if existing, ok := newEmptyTypedObject(obj); ok {
-				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
+				if reader == nil {
+					reader = c
+				}
+				if err := reader.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
 					if metav1.IsControlledBy(existing, owner) &&
 						existing.GetAnnotations()[v1.AnnotationSpecHash] == desiredHash &&
 						typedReplicasMatch(existing, obj) {

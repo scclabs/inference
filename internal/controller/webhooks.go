@@ -39,8 +39,9 @@ const kindInferenceDeployment = "InferenceDeployment"
 // InferenceDeploymentValidator rejects invalid InferenceDeployment specs at admission time
 // and enforces the same SecurityPolicy applied in InferenceDeploymentReconciler.
 type InferenceDeploymentValidator struct {
-	Reader         client.Reader
-	SecurityPolicy compiler.SecurityPolicy
+	Reader                    client.Reader
+	SecurityPolicy            compiler.SecurityPolicy
+	DisableGatewayIntegration bool
 }
 
 var _ admission.Validator[*v1.InferenceDeployment] = &InferenceDeploymentValidator{}
@@ -76,16 +77,18 @@ func (v *InferenceDeploymentValidator) validate(ctx context.Context, svc *v1.Inf
 				)
 			}
 		}
-		warn, err := validateExposeAuthSecret(ctx, v.Reader, svc, v.SecurityPolicy.RequireSecretMountLabel)
-		if err != nil {
-			return nil, apierrors.NewInvalid(
-				schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
-				svc.Name,
-				field.ErrorList{field.Forbidden(field.NewPath("spec", "expose"), err.Error())},
-			)
-		}
-		if warn != "" {
-			warnings = append(warnings, warn)
+		if !v.DisableGatewayIntegration {
+			warn, err := validateExposeAuthSecret(ctx, v.Reader, svc, v.SecurityPolicy.RequireSecretMountLabel)
+			if err != nil {
+				return nil, apierrors.NewInvalid(
+					schema.GroupKind{Group: v1.GroupVersion.Group, Kind: kindInferenceDeployment},
+					svc.Name,
+					field.ErrorList{field.Forbidden(field.NewPath("spec", "expose"), err.Error())},
+				)
+			}
+			if warn != "" {
+				warnings = append(warnings, warn)
+			}
 		}
 	}
 	return warnings, nil
