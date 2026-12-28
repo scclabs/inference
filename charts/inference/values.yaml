@@ -39,11 +39,14 @@ epp:
   defaultEnabled: true
   defaultImage: ""
 
-# Default Gateway API parentRef & model header settings for spec.expose HTTPRoutes.
+# Default Gateway API parentRef, auto-hostname domain, public URL format & model header settings for spec.expose HTTPRoutes.
 gateway:
   defaultName: ""
   defaultNamespace: ""
   defaultSectionName: ""
+  defaultBaseDomain: ""
+  publicScheme: "https"
+  publicPort: 0
   defaultModelHeader: "X-Gateway-Model-Name"
 
 # Optional namespace-scoped mode (empty watches cluster-wide). When non-empty,

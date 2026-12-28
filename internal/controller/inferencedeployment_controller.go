@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +86,9 @@ type InferenceDeploymentReconciler struct {
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
+	DefaultGatewayBaseDomain    string
+	DefaultGatewayScheme        string
+	DefaultGatewayPort          int32
 	DefaultModelHeader          string
 	Fingerprints                *FingerprintCache
 	DisableGangIntegration      bool
@@ -336,6 +340,9 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultGatewayName:          r.DefaultGatewayName,
 		DefaultGatewayNamespace:     r.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:   r.DefaultGatewaySectionName,
+		DefaultGatewayBaseDomain:    r.DefaultGatewayBaseDomain,
+		DefaultGatewayScheme:        r.DefaultGatewayScheme,
+		DefaultGatewayPort:          r.DefaultGatewayPort,
 		DefaultModelHeader:          r.DefaultModelHeader,
 		DefaultPrometheusAddress:    r.DefaultPrometheusAddress,
 		PlanFingerprint:             planFP,
@@ -654,8 +661,9 @@ func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 		AutoStopped:           autoStopped,
 		DefaultPromAddr:       r.DefaultPrometheusAddress,
 		DefaultEPPImage:       r.DefaultEPPImage,
-		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
-		DefaultModelHeader:    r.DefaultModelHeader,
+		DefaultGateway: r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName +
+			"@" + r.DefaultGatewayBaseDomain + "|" + r.DefaultGatewayScheme + ":" + strconv.Itoa(int(r.DefaultGatewayPort)),
+		DefaultModelHeader: r.DefaultModelHeader,
 	})
 }
 
@@ -697,6 +705,7 @@ func (r *InferenceDeploymentReconciler) preserveFingerprintHitStatus(
 	}
 	if svc.Spec.Expose == nil || effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
+		svc.Status.URL = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
 	}
 	if effectiveStopped || svc.Spec.Suspend {

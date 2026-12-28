@@ -269,8 +269,9 @@ func TestE2E_FullStateMachineColdStartStepsAndDiagnosisMatrix(t *testing.T) {
 		if cur.Status.WorkerSummary == nil || cur.Status.WorkerSummary.Total != 1 || cur.Status.WorkerSummary.Ready != 1 {
 			return fmt.Errorf("workerSummary=%+v, want total=1 ready=1", cur.Status.WorkerSummary)
 		}
-		if len(cur.Status.Endpoints) == 0 || cur.Status.HTTPRouteName != "ideploy-route-"+svc.Name {
-			return fmt.Errorf("endpoints=%+v httpRoute=%q", cur.Status.Endpoints, cur.Status.HTTPRouteName)
+		if len(cur.Status.Endpoints) == 0 || cur.Status.HTTPRouteName != "ideploy-route-"+svc.Name ||
+			cur.Status.URL != "https://fsm-llm.example.com:2233/v1" {
+			return fmt.Errorf("endpoints=%+v httpRoute=%q url=%q", cur.Status.Endpoints, cur.Status.HTTPRouteName, cur.Status.URL)
 		}
 		cnt, ok := sharedSuite.metricValue(t, "inference_cold_start_duration_seconds_count", map[string]string{"namespace": ns})
 		if !ok || cnt < 1 {
@@ -431,8 +432,8 @@ func TestE2E_FullStateMachineColdStartStepsAndDiagnosisMatrix(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		if cur.Status.Phase != v1.DeploymentPhaseStopped || len(cur.Status.Endpoints) != 0 || cur.Status.HTTPRouteName != "" {
-			return fmt.Errorf("phase=%q endpoints=%d route=%q", cur.Status.Phase, len(cur.Status.Endpoints), cur.Status.HTTPRouteName)
+		if cur.Status.Phase != v1.DeploymentPhaseStopped || len(cur.Status.Endpoints) != 0 || cur.Status.HTTPRouteName != "" || cur.Status.URL != "" {
+			return fmt.Errorf("phase=%q endpoints=%d route=%q url=%q", cur.Status.Phase, len(cur.Status.Endpoints), cur.Status.HTTPRouteName, cur.Status.URL)
 		}
 		return mustBeUnstructuredNotFound(ctx, sharedSuite.cl, compiler.HTTPRouteGVK, ns, "ideploy-route-"+svc.Name)
 	})
@@ -461,8 +462,9 @@ func TestE2E_FullStateMachineColdStartStepsAndDiagnosisMatrix(t *testing.T) {
 		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
 			return err
 		}
-		if cur.Status.Phase != v1.DeploymentPhaseReady || cur.Status.HTTPRouteName != "ideploy-route-"+svc.Name {
-			return fmt.Errorf("phase=%q route=%q", cur.Status.Phase, cur.Status.HTTPRouteName)
+		if cur.Status.Phase != v1.DeploymentPhaseReady || cur.Status.HTTPRouteName != "ideploy-route-"+svc.Name ||
+			cur.Status.URL != "https://fsm-llm.example.com:2233/v1" {
+			return fmt.Errorf("phase=%q route=%q url=%q", cur.Status.Phase, cur.Status.HTTPRouteName, cur.Status.URL)
 		}
 		_, err := getUnstructured(ctx, sharedSuite.cl, compiler.HTTPRouteGVK, ns, "ideploy-route-"+svc.Name)
 		return err

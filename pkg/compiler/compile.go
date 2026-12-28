@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"slices"
+	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -41,6 +42,9 @@ type CompileInput struct {
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
+	DefaultGatewayBaseDomain    string
+	DefaultGatewayScheme        string
+	DefaultGatewayPort          int32
 	DefaultModelHeader          string
 	DefaultPrometheusAddress    string
 	PlanFingerprint             string
@@ -65,8 +69,9 @@ type UnstructuredTarget struct {
 // separating typed resources, optional CRD unstructured resources, endpoints,
 // keep-sets for dynamic role pruning, and explicit prune candidates.
 type CompiledPlan struct {
-	RolePlans []RolePlan
-	Endpoints []v1.ServiceEndpoint
+	RolePlans   []RolePlan
+	Endpoints   []v1.ServiceEndpoint
+	ExternalURL string
 
 	// Typed Kubernetes resources (each stamped with deterministic AnnotationSpecHash).
 	Deployments      []*appsv1.Deployment
@@ -271,6 +276,7 @@ func compileServiceExposure(svc *v1.InferenceDeployment, eppEnabled bool, in Com
 		DefaultGatewayName:        in.DefaultGatewayName,
 		DefaultGatewayNamespace:   in.DefaultGatewayNamespace,
 		DefaultGatewaySectionName: in.DefaultGatewaySectionName,
+		DefaultGatewayBaseDomain:  in.DefaultGatewayBaseDomain,
 		DefaultModelHeader:        in.DefaultModelHeader,
 	}, in.EffectiveStopped)
 	if hr == nil {
@@ -282,6 +288,39 @@ func compileServiceExposure(svc *v1.InferenceDeployment, eppEnabled bool, in Com
 		return
 	}
 	plan.HTTPRoute = hr
+	hosts := EffectiveServiceExposeHostnames(svc, in.DefaultGatewayBaseDomain)
+	if len(hosts) > 0 {
+		scheme := EffectiveGatewayScheme(in.DefaultGatewayScheme)
+		epPort := in.DefaultGatewayPort
+		if epPort <= 0 {
+			if scheme == portNameHTTP {
+				epPort = 80
+			} else {
+				epPort = 443
+			}
+		}
+		pathPrefix := EffectiveExposePathPrefix(svc.Spec.Expose.Match)
+		for i, host := range hosts {
+			published := PublishedExposeURL(host, pathPrefix, scheme, in.DefaultGatewayPort)
+			if published == "" {
+				continue
+			}
+			if plan.ExternalURL == "" {
+				plan.ExternalURL = published
+			}
+			epName := "external"
+			if i > 0 {
+				epName = fmt.Sprintf("external-%d", i)
+			}
+			plan.Endpoints = append(plan.Endpoints, v1.ServiceEndpoint{
+				Name:        epName,
+				Port:        epPort,
+				Protocol:    corev1.ProtocolTCP,
+				AppProtocol: scheme,
+				URL:         published,
+			})
+		}
+	}
 	emitRewrite := svc.Spec.Expose.Match != nil && svc.Spec.Expose.Match.EmitInferenceModelRewrite && eppEnabled
 	if emitRewrite {
 		plan.InferenceModelRewrite = RenderInferenceModelRewrite(
@@ -365,7 +404,8 @@ func computeFallbackPlanHash(svc *v1.InferenceDeployment, rev string, in Compile
 	hw.flag(svc.Spec.HeadlessService)
 	hw.flag(in.EffectiveStopped)
 	hw.flag(!in.ForceDisableEPP && EffectiveEPPEnabled(svc, in.DefaultEPPEnabled))
-	hw.pipe(in.DefaultGatewayName + "/" + in.DefaultGatewayNamespace + "#" + in.DefaultGatewaySectionName)
+	hw.pipe(in.DefaultGatewayName + "/" + in.DefaultGatewayNamespace + "#" + in.DefaultGatewaySectionName +
+		"@" + in.DefaultGatewayBaseDomain + "|" + in.DefaultGatewayScheme + ":" + strconv.Itoa(int(in.DefaultGatewayPort)))
 	hw.pipe(in.DefaultModelHeader)
 	hw.pipe(in.DefaultPrometheusAddress)
 	hashRenderOptions(&hw, in.RenderOptions)

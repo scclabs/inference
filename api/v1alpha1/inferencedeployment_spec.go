@@ -636,7 +636,9 @@ type ExposeSpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	ModelNames []string `json:"modelNames,omitempty"`
-	// Hostnames restricts the HTTPRoute to these hostnames.
+	// Hostnames restricts the HTTPRoute to these hostnames. When omitted and the
+	// operator is configured with --default-gateway-base-domain, a collision-free
+	// single-level hostname "<label>--<namespace>.<baseDomain>" is generated automatically.
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Hostnames []string `json:"hostnames,omitempty"`
