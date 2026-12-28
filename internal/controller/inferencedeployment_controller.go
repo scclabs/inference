@@ -104,6 +104,7 @@ type InferenceDeploymentReconciler struct {
 	DetectedGangProvider        string
 
 	gangMu          sync.RWMutex
+	fingerprintMu   sync.Mutex
 	secretMu        sync.Mutex
 	secretValidated map[types.UID]secretValidationEntry
 }
@@ -135,6 +136,7 @@ func (r *InferenceDeploymentReconciler) reader() client.Reader {
 
 func (r *InferenceDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	r.ensureFingerprintCache()
 
 	var svc v1.InferenceDeployment
 	if err := r.Get(ctx, req.NamespacedName, &svc); err != nil {
@@ -269,6 +271,7 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	rev string,
 	autoStopped, effectiveStopped, eppEnabled bool,
 ) (applyPlanResult, Fingerprint, bool, bool, error) {
+	r.ensureFingerprintCache()
 	detectedGang := r.detectGangProvider()
 	effectiveGangProvider := ""
 	if !r.DisableGangIntegration && !effectiveStopped && compiler.IsGangSchedulingEnabled(svc) {
@@ -306,6 +309,16 @@ func (r *InferenceDeploymentReconciler) syncCompiledPlan(
 	svc.Status.Endpoints = applyRes.endpoints
 	r.updateExposeStatus(svc, effectiveStopped, applyRes)
 	return applyRes, fp, false, drifted, nil
+}
+
+// ensureFingerprintCache keeps the reconciler safe for direct or embedded use
+// where SetupWithManager has not initialized optional runtime state yet.
+func (r *InferenceDeploymentReconciler) ensureFingerprintCache() {
+	r.fingerprintMu.Lock()
+	defer r.fingerprintMu.Unlock()
+	if r.Fingerprints == nil {
+		r.Fingerprints = NewFingerprintCache()
+	}
 }
 
 func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
