@@ -553,6 +553,7 @@ func newE2EScheme() *runtime.Scheme {
 		compiler.InferenceModelRewriteGVK,
 		compiler.HTTPRouteGVK,
 		compiler.VolcanoPodGroupGVK,
+		compiler.SchedulerPluginsPodGroupGVK,
 		compiler.ScaledObjectGVK,
 	} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
