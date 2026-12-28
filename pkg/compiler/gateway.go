@@ -45,7 +45,18 @@ const (
 	fieldGroup  = "group"
 	fieldValue  = "value"
 	fieldWeight = "weight"
+
+	authModeLowerBearer = "bearer"
+	authModeLowerBasic  = "basic"
+	boolStringTrue      = "true"
+	boolStringFalse     = "false"
 )
+
+var managedExposeAuthAnnotations = []string{
+	v1.AnnotationAuthMode,
+	v1.AnnotationAuthSecret,
+	v1.AnnotationAuthStripAuthorization,
+}
 
 var (
 	// HTTPRouteGVK identifies Gateway API v1 HTTPRoute resources.
@@ -127,6 +138,80 @@ func validateRouteAnnotations(fieldPath string, ann map[string]string) error {
 	return nil
 }
 
+// ExposeAuthSecretName returns the same-namespace Secret name referenced for gateway
+// ext_authz authentication on svc's HTTPRoute, checking both spec.expose.auth.secretRef
+// and manual spec.expose.routeAnnotations["auth.scclabs.dev/secret"].
+func ExposeAuthSecretName(svc *v1.InferenceDeployment) string {
+	if svc == nil || svc.Spec.Expose == nil {
+		return ""
+	}
+	if auth := svc.Spec.Expose.Auth; auth != nil {
+		if name := strings.TrimSpace(auth.SecretRef.Name); name != "" {
+			return name
+		}
+	}
+	if ann := svc.Spec.Expose.RouteAnnotations; len(ann) > 0 {
+		if name := strings.TrimSpace(ann[v1.AnnotationAuthSecret]); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func validateExposeAuthSpec(auth *v1.ExposeAuthSpec, routeAnn map[string]string) error {
+	if auth == nil {
+		return nil
+	}
+	switch auth.Mode {
+	case v1.ExposeAuthModeBearer, v1.ExposeAuthModeBasic:
+	default:
+		return fmt.Errorf("spec.expose.auth.mode %q must be Bearer or Basic", auth.Mode)
+	}
+	secName := strings.TrimSpace(auth.SecretRef.Name)
+	if secName == "" {
+		return fmt.Errorf("spec.expose.auth.secretRef.name is required")
+	}
+	if len(secName) > 253 || strings.ContainsAny(secName, " \t/\x00\r\n") {
+		return fmt.Errorf("spec.expose.auth.secretRef.name %q is invalid", auth.SecretRef.Name)
+	}
+	for _, key := range managedExposeAuthAnnotations {
+		if _, exists := routeAnn[key]; exists {
+			return fmt.Errorf("spec.expose.routeAnnotations[%q] cannot be set when spec.expose.auth is configured", key)
+		}
+	}
+	return nil
+}
+
+func buildExposeRouteAnnotations(expose *v1.ExposeSpec) map[string]string {
+	if expose == nil {
+		return nil
+	}
+	annotations := maps.Clone(expose.RouteAnnotations)
+	if expose.Auth == nil {
+		return annotations
+	}
+	if annotations == nil {
+		annotations = make(map[string]string, 3)
+	}
+	modeVal := authModeLowerBasic
+	strip := false
+	if expose.Auth.Mode == v1.ExposeAuthModeBearer {
+		modeVal = authModeLowerBearer
+		strip = true
+	}
+	if expose.Auth.StripAuthorization != nil {
+		strip = *expose.Auth.StripAuthorization
+	}
+	annotations[v1.AnnotationAuthMode] = modeVal
+	annotations[v1.AnnotationAuthSecret] = strings.TrimSpace(expose.Auth.SecretRef.Name)
+	if strip {
+		annotations[v1.AnnotationAuthStripAuthorization] = boolStringTrue
+	} else {
+		annotations[v1.AnnotationAuthStripAuthorization] = boolStringFalse
+	}
+	return annotations
+}
+
 func validateServiceExposeSpec(expose *v1.ExposeSpec) error {
 	if expose == nil {
 		return nil
@@ -148,6 +233,9 @@ func validateServiceExposeSpec(expose *v1.ExposeSpec) error {
 		return err
 	}
 	if err := validateRouteAnnotations("spec.expose.routeAnnotations", expose.RouteAnnotations); err != nil {
+		return err
+	}
+	if err := validateExposeAuthSpec(expose.Auth, expose.RouteAnnotations); err != nil {
 		return err
 	}
 	return validateRouteMatchSpec("spec.expose.match", expose.Match)
@@ -248,7 +336,7 @@ func renderServiceHTTPRoute(
 			v1.LabelAppName:    svc.Name,
 			v1.LabelDeployment: svc.Name,
 		},
-		maps.Clone(expose.RouteAnnotations),
+		buildExposeRouteAnnotations(expose),
 		parentRef,
 		expose.Hostnames,
 		EffectiveServiceExposeModelNames(svc),

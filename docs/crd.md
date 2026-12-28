@@ -106,10 +106,16 @@ spec:
     gatewayRef:
       name: ai-gateway
       namespace: gateway-system
+    hostnames: ["qwen3-32b.default.example.com"]
     modelNames: ["Qwen/Qwen3-32B"]
     match:
       pathPrefix: /v1
       modelHeaderName: X-Gateway-Model-Name   # 设为 "-" 禁用 Header 匹配
+    auth:                                     # 可选：声明网关 ext_authz 认证（如 scclabs/gateway-authz）
+      mode: Bearer                            # Bearer (Authorization: Bearer / X-Api-Key) | Basic
+      secretRef:
+        name: qwen3-32b-auth                  # 同命名空间 Opaque Secret，须携带 auth.scclabs.dev/credentials=true
+      stripAuthorization: true                # Bearer 默认 true，Basic 默认 false
 
   headlessService: false                      # true 时生成 <name>-workers Headless Service 选择全部工作负载 Pod
 

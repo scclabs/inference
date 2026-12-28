@@ -95,7 +95,7 @@ control-plane: controller-manager
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "watch"{{ if .Values.features.hardwareFaultHealing.enabled }}, "patch", "delete"{{ end }}]
-{{- if .Values.security.requireSecretMountLabel }}
+{{- if or .Values.security.requireSecretMountLabel (eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true") }}
 - apiGroups: [""]
   resources: ["secrets"]
   verbs: ["get"]

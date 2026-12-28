@@ -24,8 +24,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/inference/api/v1alpha1"
+	"github.com/scclabs/inference/pkg/compiler"
 )
 
 // TestE2E_AdmissionCELAndWebhookRejections exercises every CEL XValidation rule and
@@ -48,6 +51,30 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 	}
 	if err := sharedSuite.cl.Create(ctx, labeledSecret); err != nil {
 		t.Fatalf("create labeled secret: %v", err)
+	}
+	authSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gateway-auth-sec",
+			Namespace: ns,
+			Labels:    map[string]string{v1.LabelAuthCredentials: "true"},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"tokens": []byte("app1:sk-e2e-test-key\n")},
+	}
+	if err := sharedSuite.cl.Create(ctx, authSecret); err != nil {
+		t.Fatalf("create auth secret: %v", err)
+	}
+	tlsAuthSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "tls-auth-sec",
+			Namespace: ns,
+			Labels:    map[string]string{v1.LabelAuthCredentials: "true"},
+		},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{"tls.crt": []byte("cert"), "tls.key": []byte("key")},
+	}
+	if err := sharedSuite.cl.Create(ctx, tlsAuthSecret); err != nil {
+		t.Fatalf("create tls auth secret: %v", err)
 	}
 
 	fa := false
@@ -341,6 +368,69 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "CEL: expose.auth and conflicting auth.scclabs.dev/* routeAnnotations rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Expose = &v1.ExposeSpec{
+					Hostnames: []string{"conflict.example.com"},
+					Auth: &v1.ExposeAuthSpec{
+						Mode:      v1.ExposeAuthModeBearer,
+						SecretRef: corev1.LocalObjectReference{Name: authSecret.Name},
+					},
+					RouteAnnotations: map[string]string{
+						v1.AnnotationAuthMode: "basic",
+					},
+				}
+			},
+		},
+		{
+			name: "SEC: expose.auth referencing unlabeled Secret rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Expose = &v1.ExposeSpec{
+					Hostnames: []string{"unlabeled-auth.example.com"},
+					Auth: &v1.ExposeAuthSpec{
+						Mode:      v1.ExposeAuthModeBearer,
+						SecretRef: corev1.LocalObjectReference{Name: unlabeledSecret.Name},
+					},
+				}
+			},
+		},
+		{
+			name: "SEC: expose.auth referencing non-Opaque Secret rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Expose = &v1.ExposeSpec{
+					Hostnames: []string{"tls-auth.example.com"},
+					Auth: &v1.ExposeAuthSpec{
+						Mode:      v1.ExposeAuthModeBearer,
+						SecretRef: corev1.LocalObjectReference{Name: tlsAuthSecret.Name},
+					},
+				}
+			},
+		},
+		{
+			name: "SEC: manual routeAnnotations auth.scclabs.dev/secret referencing unlabeled Secret rejected",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Expose = &v1.ExposeSpec{
+					Hostnames: []string{"manual-auth.example.com"},
+					RouteAnnotations: map[string]string{
+						v1.AnnotationAuthMode:   "bearer",
+						v1.AnnotationAuthSecret: unlabeledSecret.Name,
+					},
+				}
+			},
+		},
+		{
+			name: "SEC: expose.auth referencing nonexistent Secret rejected under strict secret policy",
+			mutate: func(s *v1.InferenceDeployment) {
+				s.Spec.Expose = &v1.ExposeSpec{
+					Hostnames: []string{"missing-auth.example.com"},
+					Auth: &v1.ExposeAuthSpec{
+						Mode:      v1.ExposeAuthModeBearer,
+						SecretRef: corev1.LocalObjectReference{Name: "does-not-exist"},
+					},
+				}
+			},
+		},
 	}
 
 	for idx, tc := range rejectCases {
@@ -354,7 +444,7 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 		})
 	}
 
-	// Positive verification: labeled Secret + approved CSI driver + allowed KEDA trigger succeeds!
+	// Positive verification: labeled Secret + approved CSI driver + labeled Opaque expose auth Secret succeeds!
 	valid := base("valid-sec-pass")
 	valid.Spec.Volumes = []v1.VolumeSpec{
 		{
@@ -369,7 +459,30 @@ func TestE2E_AdmissionCELAndWebhookRejections(t *testing.T) {
 			CSI:       &corev1.CSIVolumeSource{Driver: "juicefs.csi.io"},
 		},
 	}
-	if err := sharedSuite.cl.Create(ctx, valid); err != nil {
-		t.Fatalf("expected compliant deployment with labeled Secret & allowed CSI driver to pass admission, got: %v", err)
+	valid.Spec.Expose = &v1.ExposeSpec{
+		Hostnames: []string{"valid-auth.example.com"},
+		Auth: &v1.ExposeAuthSpec{
+			Mode:      v1.ExposeAuthModeBearer,
+			SecretRef: corev1.LocalObjectReference{Name: authSecret.Name},
+		},
 	}
+	if err := sharedSuite.cl.Create(ctx, valid); err != nil {
+		t.Fatalf("expected compliant deployment with labeled Secret, allowed CSI driver & expose.auth to pass admission, got: %v", err)
+	}
+
+	// Verify the live manager reconciles the HTTPRoute with auth.scclabs.dev/* annotations.
+	eventually(t, defaultE2ETimeout, "HTTPRoute synced with auth.scclabs.dev/* annotations", func() error {
+		hr := &unstructured.Unstructured{}
+		hr.SetGroupVersionKind(compiler.HTTPRouteGVK)
+		if err := sharedSuite.cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: "ideploy-route-valid-sec-pass"}, hr); err != nil {
+			return err
+		}
+		ann := hr.GetAnnotations()
+		if ann[v1.AnnotationAuthMode] != "bearer" ||
+			ann[v1.AnnotationAuthSecret] != authSecret.Name ||
+			ann[v1.AnnotationAuthStripAuthorization] != "true" {
+			return fmt.Errorf("unexpected HTTPRoute auth annotations: %v", ann)
+		}
+		return nil
+	})
 }
