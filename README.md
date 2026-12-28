@@ -64,6 +64,7 @@ make manifests generate fmt vet && make check-consistency && make test-race && m
 | [`docs/operations.md`](docs/operations.md) | 观测命令、Prometheus 指标与常见状态排查 |
 | [`docs/development.md`](docs/development.md) | 目录结构、开发红线、本地校验命令与 CI/CD 发布 |
 | [`docs/api-simplification-plan.md`](docs/api-simplification-plan.md) | `v0.9.0` 单一 CRD 极简重构与生产增强实施方案 |
+| [`docs/gateway-authz-integration-plan.md`](docs/gateway-authz-integration-plan.md) | `inference` × `gateway-authz` OpenAI API Key 认证与访问控制落地方案 |
 
 ## 许可
 

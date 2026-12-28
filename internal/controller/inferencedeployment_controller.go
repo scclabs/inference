@@ -517,11 +517,18 @@ func (r *InferenceDeploymentReconciler) validateServicePolicy(ctx context.Contex
 	if err := compiler.ValidateInferenceDeploymentWithOptions(svc, r.SecurityPolicy); err != nil {
 		return err
 	}
-	if r.SecurityPolicy.RequireSecretMountLabel {
+	needSecretCheck := r.SecurityPolicy.RequireSecretMountLabel || compiler.ExposeAuthSecretName(svc) != ""
+	if needSecretCheck {
 		if r.isSecretValidationFresh(svc.UID, svc.Generation, now) {
 			return nil
 		}
-		if err := validateReferencedSecretLabels(ctx, r.reader(), svc); err != nil {
+		if r.SecurityPolicy.RequireSecretMountLabel {
+			if err := validateReferencedSecretLabels(ctx, r.reader(), svc); err != nil {
+				r.deleteSecretValidation(svc.UID)
+				return err
+			}
+		}
+		if _, err := validateExposeAuthSecret(ctx, r.reader(), svc, r.SecurityPolicy.RequireSecretMountLabel); err != nil {
 			r.deleteSecretValidation(svc.UID)
 			return err
 		}

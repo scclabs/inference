@@ -197,4 +197,81 @@ var _ = Describe("InferenceDeployment Controller & Validating Webhook", func() {
 		Expect(notFound).To(BeFalse())
 		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected 409 Conflict on stale status patch, got: %v", err)
 	})
+
+	It("enforces Opaque + auth.scclabs.dev/credentials=true on spec.expose.auth and renders HTTPRoute annotations", func() {
+		fa := false
+
+		unlabeledSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "expose-auth-unlabeled", Namespace: "default"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"token": []byte("sk-unlabeled")},
+		}
+		Expect(k8sClient.Create(ctx, unlabeledSec)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, unlabeledSec) })
+
+		nonOpaqueSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "expose-auth-nonopaque",
+				Namespace: "default",
+				Labels:    map[string]string{v1.LabelAuthCredentials: "true"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{"tls.crt": []byte("cert"), "tls.key": []byte("key")},
+		}
+		Expect(k8sClient.Create(ctx, nonOpaqueSec)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, nonOpaqueSec) })
+
+		validSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "expose-auth-valid",
+				Namespace: "default",
+				Labels:    map[string]string{v1.LabelAuthCredentials: "true"},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{"tokens": []byte("app1:sk-valid-token\n")},
+		}
+		Expect(k8sClient.Create(ctx, validSec)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, validSec) })
+
+		makeSvc := func(name, secretName string) *v1.InferenceDeployment {
+			return &v1.InferenceDeployment{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: v1.InferenceDeploymentSpec{
+					Roles: []v1.RoleSpec{{Name: "serving", Image: "vllm/vllm-openai:v0.9.2"}},
+					EPP:   &v1.EPPSpec{Enabled: &fa},
+					Expose: &v1.ExposeSpec{
+						GatewayRef: &v1.ObjectRef{Name: "shared", Namespace: "gateway-system"},
+						Hostnames:  []string{name + ".default.example.com"},
+						Auth: &v1.ExposeAuthSpec{
+							Mode:      v1.ExposeAuthModeBearer,
+							SecretRef: corev1.LocalObjectReference{Name: secretName},
+						},
+					},
+				},
+			}
+		}
+
+		// 1. Unlabeled Secret rejected by Validating Webhook.
+		err := k8sClient.Create(ctx, makeSvc("expose-auth-bad-label", unlabeledSec.Name))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(v1.LabelAuthCredentials))
+
+		// 2. Non-Opaque Secret rejected by Validating Webhook even when labeled.
+		err = k8sClient.Create(ctx, makeSvc("expose-auth-bad-type", nonOpaqueSec.Name))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("only Opaque Secrets are allowed"))
+
+		// 3. Valid Opaque labeled Secret passes admission and reconciles Deployment cleanly.
+		good := makeSvc("expose-auth-good", validSec.Name)
+		Expect(k8sClient.Create(ctx, good)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, good) })
+
+		Eventually(func(g Gomega) {
+			var dep appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "expose-auth-good"}, &dep)).To(Succeed())
+			var got v1.InferenceDeployment
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "expose-auth-good"}, &got)).To(Succeed())
+			g.Expect(got.Status.ObservedGeneration).To(Equal(got.Generation))
+		}, 15*time.Second, 100*time.Millisecond).Should(Succeed())
+	})
 })

@@ -57,6 +57,16 @@ const (
 	// LabelAllowSecretMount opts a Secret into being mounted by InferenceDeployment
 	// when strict secret mount labels are enforced.
 	LabelAllowSecretMount = "inference.scclabs.dev/allow-mount"
+	// LabelAuthCredentials opts an Opaque Secret into gateway ext_authz credential watching
+	// (e.g. gateway-authz --secret-label-selector=auth.scclabs.dev/credentials=true).
+	LabelAuthCredentials = "auth.scclabs.dev/credentials"
+
+	// AnnotationAuthMode selects the gateway ext_authz authentication mode ("bearer" or "basic") on an HTTPRoute.
+	AnnotationAuthMode = "auth.scclabs.dev/mode"
+	// AnnotationAuthSecret names the same-namespace Secret referenced by gateway ext_authz.
+	AnnotationAuthSecret = "auth.scclabs.dev/secret"
+	// AnnotationAuthStripAuthorization controls upstream removal of Authorization / X-Api-Key headers.
+	AnnotationAuthStripAuthorization = "auth.scclabs.dev/strip-authorization"
 
 	// AnnotationSpecHash records a deterministic content hash on managed resources so controllers
 	// can skip redundant APIServer applies in steady state.
@@ -78,6 +88,18 @@ type ObjectRef struct {
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 }
+
+// ExposeAuthMode selects the gateway ext_authz authentication scheme rendered onto
+// the generated HTTPRoute via auth.scclabs.dev/* annotations.
+// +kubebuilder:validation:Enum=Bearer;Basic
+type ExposeAuthMode string
+
+const (
+	// ExposeAuthModeBearer enables Bearer token / X-Api-Key authentication (OpenAI compatible).
+	ExposeAuthModeBearer ExposeAuthMode = "Bearer"
+	// ExposeAuthModeBasic enables HTTP Basic authentication.
+	ExposeAuthModeBasic ExposeAuthMode = "Basic"
+)
 
 // RouteMatchSpec configures Gateway API HTTPRoute path/header matching and optional
 // GAIE InferenceModelRewrite generation for InferenceDeployment.spec.expose.

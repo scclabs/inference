@@ -601,8 +601,28 @@ type EPPSpec struct {
 	Resources map[corev1.ResourceName]resource.Quantity `json:"resources,omitempty"`
 }
 
+// ExposeAuthSpec configures gateway-level ext_authz authentication on the generated
+// HTTPRoute using the standard auth.scclabs.dev/* annotation contract (e.g. gateway-authz).
+// The operator never creates or mutates the referenced Secret; it validates that existing
+// Secrets are Opaque and labeled auth.scclabs.dev/credentials=true while preserving
+// read-only Secret RBAC.
+type ExposeAuthSpec struct {
+	// Mode selects the authentication mode ("Bearer" for Authorization: Bearer / X-Api-Key,
+	// or "Basic" for HTTP Basic Auth).
+	Mode ExposeAuthMode `json:"mode"`
+	// SecretRef references an existing same-namespace Opaque Secret labeled
+	// auth.scclabs.dev/credentials=true containing credentials for gateway ext_authz.
+	// +kubebuilder:validation:XValidation:rule="has(self.name) && size(self.name) > 0",message="spec.expose.auth.secretRef.name is required"
+	SecretRef corev1.LocalObjectReference `json:"secretRef"`
+	// StripAuthorization controls whether the gateway removes Authorization / X-Api-Key headers
+	// before forwarding upstream. Defaults to true for Bearer and false for Basic when omitted.
+	// +optional
+	StripAuthorization *bool `json:"stripAuthorization,omitempty"`
+}
+
 // ExposeSpec exposes this InferenceDeployment directly over a same-namespace Gateway API
 // HTTPRoute (ideploy-route-<name>) when non-nil.
+// +kubebuilder:validation:XValidation:rule="!has(self.auth) || !has(self.routeAnnotations) || !['auth.scclabs.dev/mode', 'auth.scclabs.dev/secret', 'auth.scclabs.dev/strip-authorization'].exists(k, k in self.routeAnnotations)",message="spec.expose.routeAnnotations must not override auth.scclabs.dev/* keys when spec.expose.auth is set"
 type ExposeSpec struct {
 	// GatewayRef targets the parent Gateway; inherits --default-gateway-name /
 	// --default-gateway-namespace when omitted.
@@ -623,6 +643,10 @@ type ExposeSpec struct {
 	// Match customizes path prefix, model header key, and optional InferenceModelRewrite output.
 	// +optional
 	Match *RouteMatchSpec `json:"match,omitempty"`
+	// Auth configures gateway-level Bearer (OpenAI API Key) or Basic authentication
+	// on the generated HTTPRoute via auth.scclabs.dev/* annotations.
+	// +optional
+	Auth *ExposeAuthSpec `json:"auth,omitempty"`
 	// RequestTimeoutSeconds sets Gateway API HTTPRoute timeouts.request (default 300s).
 	// +kubebuilder:validation:Minimum=0
 	// +optional

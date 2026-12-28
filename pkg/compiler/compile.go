@@ -437,4 +437,23 @@ func hashNonTemplateSpec(hw *revisionHasher, svc *v1.InferenceDeployment, autosc
 			hw.pipe("pdb:" + pdb.MinAvailable + ":" + pdb.MaxUnavailable)
 		}
 	}
+	if ex := svc.Spec.Expose; ex != nil {
+		hw.pipe("expose")
+		if ex.GatewayRef != nil {
+			hw.pipe(ex.GatewayRef.Namespace + "/" + ex.GatewayRef.Name)
+		}
+		hw.pipe(ex.GatewaySectionName)
+		hw.strList(ex.ModelNames)
+		hw.strList(ex.Hostnames)
+		if ex.Match != nil {
+			hw.pipe(ex.Match.PathPrefix + ":" + ex.Match.ModelHeaderName)
+			hw.flag(ex.Match.EmitInferenceModelRewrite)
+		}
+		if ex.Auth != nil {
+			hw.pipe("auth:" + string(ex.Auth.Mode) + ":" + ex.Auth.SecretRef.Name)
+			hw.optBool(ex.Auth.StripAuthorization)
+		}
+		hw.int(int64(ex.RequestTimeoutSeconds))
+		hw.strMap(ex.RouteAnnotations)
+	}
 }

@@ -1122,3 +1122,126 @@ func TestValidationEdgeCasesPortDisambiguationAndLifecycleOverflow(t *testing.T)
 		}
 	})
 }
+
+func TestCompileExposeAuthContractAndZeroPodRollout(t *testing.T) {
+	baseSvc := func() *v1.InferenceDeployment {
+		return &v1.InferenceDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-a-llm", Namespace: "team-a"},
+			Spec: v1.InferenceDeploymentSpec{
+				Roles: []v1.RoleSpec{{
+					Name:  "serving",
+					Image: "vllm/vllm-openai:v0.9.2",
+				}},
+				Expose: &v1.ExposeSpec{
+					Hostnames:  []string{"llm.team-a.example.com"},
+					ModelNames: []string{"team-a/demo-llm"},
+					Match:      &v1.RouteMatchSpec{PathPrefix: "/v1", ModelHeaderName: "-"},
+					RouteAnnotations: map[string]string{
+						"example.com/custom": "keep-me",
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Bearer mode defaults strip-authorization=true and preserves custom routeAnnotations.
+	bearerSvc := baseSvc()
+	bearerSvc.Spec.Expose.Auth = &v1.ExposeAuthSpec{
+		Mode:      v1.ExposeAuthModeBearer,
+		SecretRef: corev1.LocalObjectReference{Name: "team-a-llm-auth"},
+	}
+	if err := ValidateInferenceDeployment(bearerSvc); err != nil {
+		t.Fatalf("ValidateInferenceDeployment(Bearer): %v", err)
+	}
+	in := baseCompileInput()
+	in.PlanFingerprint = ""
+	planWithoutAuth, err := Compile(baseSvc(), in)
+	if err != nil {
+		t.Fatalf("Compile(no auth): %v", err)
+	}
+	planBearer, err := Compile(bearerSvc, in)
+	if err != nil {
+		t.Fatalf("Compile(Bearer): %v", err)
+	}
+	if planBearer.HTTPRoute == nil {
+		t.Fatal("expected HTTPRoute")
+	}
+	ann := planBearer.HTTPRoute.GetAnnotations()
+	if ann[v1.AnnotationAuthMode] != "bearer" ||
+		ann[v1.AnnotationAuthSecret] != "team-a-llm-auth" ||
+		ann[v1.AnnotationAuthStripAuthorization] != "true" ||
+		ann["example.com/custom"] != "keep-me" {
+		t.Fatalf("unexpected Bearer HTTPRoute annotations: %v", ann)
+	}
+
+	// RevisionHash must remain identical so enabling/rotating auth never restarts GPU Pods,
+	// while standalone Compile AnnotationSpecHash updates.
+	if RevisionHash(baseSvc()) != RevisionHash(bearerSvc) {
+		t.Fatalf("RevisionHash changed when toggling spec.expose.auth: %s vs %s", RevisionHash(baseSvc()), RevisionHash(bearerSvc))
+	}
+	if planWithoutAuth.Deployments[0].Annotations[v1.AnnotationSpecHash] == planBearer.Deployments[0].Annotations[v1.AnnotationSpecHash] {
+		t.Fatal("expected standalone Compile fallback plan hash to change when spec.expose.auth changed")
+	}
+
+	// 2. Basic mode defaults strip-authorization=false, and explicit stripAuthorization=true overrides it.
+	basicSvc := baseSvc()
+	basicSvc.Spec.Expose.Auth = &v1.ExposeAuthSpec{
+		Mode:      v1.ExposeAuthModeBasic,
+		SecretRef: corev1.LocalObjectReference{Name: "team-a-basic"},
+	}
+	planBasic, err := Compile(basicSvc, baseCompileInput())
+	if err != nil {
+		t.Fatalf("Compile(Basic): %v", err)
+	}
+	if got := planBasic.HTTPRoute.GetAnnotations()[v1.AnnotationAuthStripAuthorization]; got != "false" {
+		t.Fatalf("Basic default strip-authorization = %q, want false", got)
+	}
+	tr := true
+	basicSvc.Spec.Expose.Auth.StripAuthorization = &tr
+	planBasicStrip, err := Compile(basicSvc, baseCompileInput())
+	if err != nil {
+		t.Fatalf("Compile(Basic strip=true): %v", err)
+	}
+	if got := planBasicStrip.HTTPRoute.GetAnnotations()[v1.AnnotationAuthStripAuthorization]; got != "true" {
+		t.Fatalf("Basic explicit strip-authorization = %q, want true", got)
+	}
+
+	// 3. ExposeAuthSecretName covers both structured auth and manual routeAnnotations.
+	if got := ExposeAuthSecretName(bearerSvc); got != "team-a-llm-auth" {
+		t.Fatalf("ExposeAuthSecretName(structured) = %q, want team-a-llm-auth", got)
+	}
+	manualSvc := baseSvc()
+	manualSvc.Spec.Expose.RouteAnnotations[v1.AnnotationAuthSecret] = "manual-sec"
+	if got := ExposeAuthSecretName(manualSvc); got != "manual-sec" {
+		t.Fatalf("ExposeAuthSecretName(manual) = %q, want manual-sec", got)
+	}
+
+	// 4. Validation rejects conflicting routeAnnotations, invalid mode, and empty/invalid secretRef.
+	conflictSvc := baseSvc()
+	conflictSvc.Spec.Expose.Auth = &v1.ExposeAuthSpec{
+		Mode:      v1.ExposeAuthModeBearer,
+		SecretRef: corev1.LocalObjectReference{Name: "team-a-llm-auth"},
+	}
+	conflictSvc.Spec.Expose.RouteAnnotations[v1.AnnotationAuthMode] = "basic"
+	if err := ValidateInferenceDeployment(conflictSvc); err == nil {
+		t.Fatal("expected error when routeAnnotations overrides auth.scclabs.dev/mode")
+	}
+
+	badModeSvc := baseSvc()
+	badModeSvc.Spec.Expose.Auth = &v1.ExposeAuthSpec{
+		Mode:      "Digest",
+		SecretRef: corev1.LocalObjectReference{Name: "team-a-llm-auth"},
+	}
+	if err := ValidateInferenceDeployment(badModeSvc); err == nil {
+		t.Fatal("expected error for unsupported auth.mode")
+	}
+
+	emptySecSvc := baseSvc()
+	emptySecSvc.Spec.Expose.Auth = &v1.ExposeAuthSpec{
+		Mode:      v1.ExposeAuthModeBearer,
+		SecretRef: corev1.LocalObjectReference{Name: "   "},
+	}
+	if err := ValidateInferenceDeployment(emptySecSvc); err == nil {
+		t.Fatal("expected error for empty auth.secretRef.name")
+	}
+}

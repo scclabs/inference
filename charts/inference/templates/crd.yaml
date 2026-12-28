@@ -382,6 +382,47 @@ spec:
                 description: Expose renders a same-namespace 1:1 Gateway API HTTPRoute
                   (ideploy-route-<name>) when non-nil.
                 properties:
+                  auth:
+                    description: |-
+                      Auth configures gateway-level Bearer (OpenAI API Key) or Basic authentication
+                      on the generated HTTPRoute via auth.scclabs.dev/* annotations.
+                    properties:
+                      mode:
+                        description: |-
+                          Mode selects the authentication mode ("Bearer" for Authorization: Bearer / X-Api-Key,
+                          or "Basic" for HTTP Basic Auth).
+                        enum:
+                        - Bearer
+                        - Basic
+                        type: string
+                      secretRef:
+                        description: |-
+                          SecretRef references an existing same-namespace Opaque Secret labeled
+                          auth.scclabs.dev/credentials=true containing credentials for gateway ext_authz.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                        x-kubernetes-validations:
+                        - message: spec.expose.auth.secretRef.name is required
+                          rule: has(self.name) && size(self.name) > 0
+                      stripAuthorization:
+                        description: |-
+                          StripAuthorization controls whether the gateway removes Authorization / X-Api-Key headers
+                          before forwarding upstream. Defaults to true for Bearer and false for Basic when omitted.
+                        type: boolean
+                    required:
+                    - mode
+                    - secretRef
+                    type: object
                   gatewayRef:
                     description: |-
                       GatewayRef targets the parent Gateway; inherits --default-gateway-name /
@@ -455,6 +496,12 @@ spec:
                     maxProperties: 32
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: spec.expose.routeAnnotations must not override auth.scclabs.dev/*
+                    keys when spec.expose.auth is set
+                  rule: '!has(self.auth) || !has(self.routeAnnotations) || ![''auth.scclabs.dev/mode'',
+                    ''auth.scclabs.dev/secret'', ''auth.scclabs.dev/strip-authorization''].exists(k,
+                    k in self.routeAnnotations)'
               gangScheduling:
                 description: GangScheduling enables co-scheduling across all roles
                   via Volcano or scheduler-plugins PodGroups when non-nil.
