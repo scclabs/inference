@@ -57,6 +57,8 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 | `epp.defaultEnabled` | `defaultEPPEnabled` / `--default-epp-enabled` | `true` | `spec.epp.enabled` 省略时是否默认创建 `InferencePool` 与 Dedicated EPP（单实例仍可通过 `spec.epp.enabled` 显式覆盖） |
 | `epp.defaultImage` | `defaultEPPImage` / `--default-epp-image` | `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0` | `spec.epp.image` 省略时的默认 Dedicated EPP 镜像（适用于私有镜像仓库代理环境） |
 | `gateway.default{Name,Namespace,SectionName}` | `defaultGateway{Name,Namespace,SectionName}` | `""` | `spec.expose` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
+| `gateway.defaultBaseDomain` | `defaultGatewayBaseDomain` / `--default-gateway-base-domain` | `""` | `spec.expose.hostnames` 省略时自动生成单级租户域名 `<label>--<namespace>.<baseDomain>`（天然匹配单级泛域名 TLS 证书 `*.<baseDomain>` 与命名空间域名准入策略） |
+| `gateway.publicScheme` / `gateway.publicPort` | `defaultGatewayScheme` / `defaultGatewayPort` | `"https"` / `0` | 构造 `status.url`（及 `kubectl get ideploy` `URL` 列）和外部 `status.endpoints[]` 所用的对外协议与端口（`0` 或默认端口 `80`/`443` 时省略端口后缀） |
 | `gateway.defaultModelHeader` | `defaultModelHeader` / `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `watchNamespaces` | `watchNamespaces` / `--watch-namespaces` | `[]` | 非空时创建每命名空间 `Role` + `RoleBinding` |
 | `integrations.{gang,lws,gateway,keda}.enabled` | `enable{Gang,LWS,Gateway,KEDA}Integration` | `true` | 同时控制 Helm RBAC 与 Manager 运行时集成开关（`gateway.enabled=false` 时自动裁剪 GAIE/`HTTPRoute` 及 EPP `roles`/`rolebindings`/`serviceaccounts` RBAC） |

@@ -1245,3 +1245,157 @@ func TestCompileExposeAuthContractAndZeroPodRollout(t *testing.T) {
 		t.Fatal("expected error for empty auth.secretRef.name")
 	}
 }
+
+func TestDefaultExposeHostnameAndPublishedURL(t *testing.T) {
+	// 1. Standard single-level hostname matching *.baseDomain wildcard TLS certs.
+	if got := DefaultExposeHostname("team-a-llm", "team-a", "apps.example.com"); got != "team-a-llm--team-a.apps.example.com" {
+		t.Fatalf("DefaultExposeHostname(standard) = %q, want team-a-llm--team-a.apps.example.com", got)
+	}
+	if got := DefaultExposeHostname("Team-A-LLM", "Team-A", "APPS.EXAMPLE.COM."); got != "team-a-llm--team-a.apps.example.com" {
+		t.Fatalf("DefaultExposeHostname(normalize) = %q, want team-a-llm--team-a.apps.example.com", got)
+	}
+	if got := DefaultExposeHostname("a", "team-a", "apps.example.com"); got != "a--team-a.apps.example.com" {
+		t.Fatalf("DefaultExposeHostname(1-char) = %q, want a--team-a.apps.example.com", got)
+	}
+
+	// 2. Two-char names avoid RFC 5891 R-LDH ("xx--") and never collide with literal "s-<name>".
+	twoChar := DefaultExposeHostname("ai", "team-a", "apps.example.com")
+	if !strings.HasPrefix(twoChar, "s-ai-") || !strings.HasSuffix(twoChar, "--team-a.apps.example.com") {
+		t.Fatalf("DefaultExposeHostname(2-char) = %q, want s-ai-<hash>--team-a.apps.example.com", twoChar)
+	}
+	if twoChar == DefaultExposeHostname("s-ai", "team-a", "apps.example.com") {
+		t.Fatalf("2-char sanitized hostname collided with literal s-ai: %q", twoChar)
+	}
+
+	// 3. Double-hyphen service names sanitize "--" and stay collision-free against single-hyphen sibling.
+	dbl := DefaultExposeHostname("foo--bar", "team-a", "apps.example.com")
+	single := DefaultExposeHostname("foo-bar", "team-a", "apps.example.com")
+	if dbl == single {
+		t.Fatalf("foo--bar collided with foo-bar: %q", dbl)
+	}
+	prefix := strings.TrimSuffix(dbl, "--team-a.apps.example.com")
+	if strings.Contains(prefix, "--") {
+		t.Fatalf("sanitized prefix %q still contains '--'", prefix)
+	}
+
+	// 4. Long service name truncates + hashes to keep total single DNS label <= 63 chars.
+	longName := strings.Repeat("model-", 10) + "v1"
+	longHost := DefaultExposeHostname(longName, "team-a", "apps.example.com")
+	singleLabel, _, _ := strings.Cut(longHost, ".")
+	if len(singleLabel) > 63 || !strings.HasSuffix(singleLabel, "--team-a") {
+		t.Fatalf("long single label = %q (len=%d), want <= 63 ending with --team-a", singleLabel, len(singleLabel))
+	}
+
+	// 5. Ultra-long namespace (>53 chars) falls back to two-level "<label>.<ns>.<baseDomain>".
+	ultraNS := strings.Repeat("n", 58)
+	fallback := DefaultExposeHostname("my-model", ultraNS, "apps.example.com")
+	if fallback != "my-model."+ultraNS+".apps.example.com" {
+		t.Fatalf("ultra-long ns fallback = %q", fallback)
+	}
+
+	// 6. Empty inputs return "".
+	if got := DefaultExposeHostname("team-a-llm", "team-a", ""); got != "" {
+		t.Fatalf("empty baseDomain = %q, want empty", got)
+	}
+
+	// 7. PublishedExposeURL omits standard scheme ports (80/443) and <=0, includes custom ports.
+	urlCases := []struct {
+		host, path, scheme string
+		port               int32
+		want               string
+	}{
+		{"a--team-a.example.com", "/v1", "https", 0, "https://a--team-a.example.com/v1"},
+		{"a--team-a.example.com", "/v1", "https", 443, "https://a--team-a.example.com/v1"},
+		{"a--team-a.example.com", "/v1", "https", 2233, "https://a--team-a.example.com:2233/v1"},
+		{"a--team-a.example.com", "/v1", "http", 80, "http://a--team-a.example.com/v1"},
+		{"a--team-a.example.com", "/openai", "http", 8080, "http://a--team-a.example.com:8080/openai"},
+		{"", "/v1", "https", 2233, ""},
+	}
+	for _, tc := range urlCases {
+		if got := PublishedExposeURL(tc.host, tc.path, tc.scheme, tc.port); got != tc.want {
+			t.Errorf("PublishedExposeURL(%q,%q,%q,%d) = %q, want %q", tc.host, tc.path, tc.scheme, tc.port, got, tc.want)
+		}
+	}
+}
+
+func TestCompileExposeAutoHostnameAndExternalEndpoints(t *testing.T) {
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a-llm", Namespace: "team-a"},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+			Expose: &v1.ExposeSpec{
+				ModelNames: []string{"demo-llm"},
+			},
+		},
+	}
+
+	in := baseCompileInput()
+	in.PlanFingerprint = ""
+	in.DefaultGatewayBaseDomain = "apps.example.com"
+	in.DefaultGatewayScheme = "https"
+	in.DefaultGatewayPort = 2233
+
+	plan, err := Compile(svc, in)
+	if err != nil {
+		t.Fatalf("Compile(auto-host): %v", err)
+	}
+	if plan.HTTPRoute == nil {
+		t.Fatal("expected HTTPRoute")
+	}
+	hosts, _, _ := unstructured.NestedStringSlice(plan.HTTPRoute.Object, "spec", "hostnames")
+	wantHost := "team-a-llm--team-a.apps.example.com"
+	if !slices.Equal(hosts, []string{wantHost}) {
+		t.Fatalf("HTTPRoute hostnames = %v, want [%s]", hosts, wantHost)
+	}
+	wantURL := "https://team-a-llm--team-a.apps.example.com:2233/v1"
+	if plan.ExternalURL != wantURL {
+		t.Fatalf("plan.ExternalURL = %q, want %q", plan.ExternalURL, wantURL)
+	}
+	foundExternal := false
+	for _, ep := range plan.Endpoints {
+		if ep.Name == "external" && ep.URL == wantURL && ep.Port == 2233 && ep.AppProtocol == "https" {
+			foundExternal = true
+		}
+	}
+	if !foundExternal {
+		t.Fatalf("expected external endpoint %q in plan.Endpoints=%+v", wantURL, plan.Endpoints)
+	}
+
+	// Explicit hostnames take precedence over defaultBaseDomain and emit external + external-1 endpoints.
+	explicitSvc := svc.DeepCopy()
+	explicitSvc.Spec.Expose.Hostnames = []string{"custom1.team-a.apps.example.com", "custom2.team-a.apps.example.com"}
+	explicitSvc.Spec.Expose.Match = &v1.RouteMatchSpec{PathPrefix: "/openai/v1"}
+	planExplicit, err := Compile(explicitSvc, in)
+	if err != nil {
+		t.Fatalf("Compile(explicit): %v", err)
+	}
+	if planExplicit.ExternalURL != "https://custom1.team-a.apps.example.com:2233/openai/v1" {
+		t.Fatalf("explicit ExternalURL = %q", planExplicit.ExternalURL)
+	}
+	var extNames []string
+	for _, ep := range planExplicit.Endpoints {
+		if ep.Name == "external" || strings.HasPrefix(ep.Name, "external-") {
+			extNames = append(extNames, ep.Name)
+		}
+	}
+	if !slices.Equal(extNames, []string{"external", "external-1"}) {
+		t.Fatalf("external endpoint names = %v, want [external external-1]", extNames)
+	}
+
+	// Changing DefaultGatewayPort updates standalone fallback hash without changing RevisionHash.
+	in2 := in
+	in2.DefaultGatewayPort = 443
+	plan2, err := Compile(svc, in2)
+	if err != nil {
+		t.Fatalf("Compile(port 443): %v", err)
+	}
+	if plan2.ExternalURL != "https://team-a-llm--team-a.apps.example.com/v1" {
+		t.Fatalf("port 443 ExternalURL = %q", plan2.ExternalURL)
+	}
+	if plan.Deployments[0].Annotations[v1.AnnotationSpecHash] == plan2.Deployments[0].Annotations[v1.AnnotationSpecHash] {
+		t.Fatal("expected fallback plan hash to change when DefaultGatewayPort changes")
+	}
+}

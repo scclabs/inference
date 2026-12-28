@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -109,6 +110,9 @@ type managerConfig struct {
 	DefaultGatewayName          string     `json:"defaultGatewayName"`
 	DefaultGatewayNamespace     string     `json:"defaultGatewayNamespace"`
 	DefaultGatewaySectionName   string     `json:"defaultGatewaySectionName"`
+	DefaultGatewayBaseDomain    string     `json:"defaultGatewayBaseDomain"`
+	DefaultGatewayScheme        string     `json:"defaultGatewayScheme"`
+	DefaultGatewayPort          int        `json:"defaultGatewayPort"`
 	DefaultModelHeader          string     `json:"defaultModelHeader"`
 	WatchNamespaces             stringList `json:"watchNamespaces"`
 	EnableGangIntegration       bool       `json:"enableGangIntegration"`
@@ -152,6 +156,7 @@ func defaultManagerConfig() managerConfig {
 		PrometheusAddress:           compiler.DefaultPrometheusAddress,
 		DefaultEPPEnabled:           true,
 		DefaultEPPImage:             compiler.DefaultEPPImage,
+		DefaultGatewayScheme:        compiler.DefaultGatewayScheme,
 		DefaultModelHeader:          compiler.DefaultModelHeaderName,
 		EnableGangIntegration:       true,
 		EnableLWSIntegration:        true,
@@ -215,6 +220,12 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Default Gateway namespace for HTTPRoutes when spec.expose.gatewayRef is omitted.")
 	fs.StringVar(&cfg.DefaultGatewaySectionName, "default-gateway-section-name", cfg.DefaultGatewaySectionName,
 		"Default parentRefs[0].sectionName for HTTPRoutes when gatewaySectionName is omitted.")
+	fs.StringVar(&cfg.DefaultGatewayBaseDomain, "default-gateway-base-domain", cfg.DefaultGatewayBaseDomain,
+		"Base domain for auto-generating single-level HTTPRoute hostnames (<label>--<ns>.<domain>).")
+	fs.StringVar(&cfg.DefaultGatewayScheme, "default-gateway-scheme", cfg.DefaultGatewayScheme,
+		"Public URL scheme ('https' or 'http') used when formatting status.url and external status.endpoints[].")
+	fs.IntVar(&cfg.DefaultGatewayPort, "default-gateway-port", cfg.DefaultGatewayPort,
+		"Optional public gateway port used when formatting status.url (0 or default scheme port omits the port suffix).")
 	fs.StringVar(&cfg.DefaultModelHeader, "default-model-header", cfg.DefaultModelHeader,
 		"Default HTTP header key used to match logical model names in HTTPRoutes (use '-' to disable).")
 	fs.Var(&cfg.WatchNamespaces, "watch-namespaces",
@@ -337,5 +348,24 @@ func validateManagerConfig(cfg managerConfig) error {
 			return fmt.Errorf("invalid --prometheus-address %q: must be a valid http or https URL", cfg.PrometheusAddress)
 		}
 	}
+	switch strings.ToLower(strings.TrimSpace(cfg.DefaultGatewayScheme)) {
+	case "", "http", "https":
+	default:
+		return fmt.Errorf("invalid --default-gateway-scheme %q: must be http or https", cfg.DefaultGatewayScheme)
+	}
+	if cfg.DefaultGatewayPort < 0 || cfg.DefaultGatewayPort > 65535 {
+		return fmt.Errorf("invalid --default-gateway-port %d: must be between 0 and 65535", cfg.DefaultGatewayPort)
+	}
+	if baseDomain := strings.TrimSpace(cfg.DefaultGatewayBaseDomain); baseDomain != "" {
+		normalized := strings.TrimSuffix(strings.ToLower(baseDomain), ".")
+		if len(normalized) == 0 || len(normalized) > 200 || !validGatewayBaseDomainRe.MatchString(normalized) {
+			return fmt.Errorf(
+				"invalid --default-gateway-base-domain %q: must be a DNS domain without scheme, port, wildcard, or path",
+				cfg.DefaultGatewayBaseDomain,
+			)
+		}
+	}
 	return nil
 }
+
+var validGatewayBaseDomainRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)

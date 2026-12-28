@@ -426,12 +426,14 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 ) {
 	if svc.Spec.Expose == nil || effectiveStopped || svc.Spec.Suspend || r.DisableGatewayIntegration {
 		svc.Status.HTTPRouteName = ""
+		svc.Status.URL = ""
 		meta.RemoveStatusCondition(&svc.Status.Conditions, condExposeReady)
 		return
 	}
 	if res.exposeGatewayMissing {
 		msg := "Gateway reference is required for spec.expose: set spec.expose.gatewayRef.name or --default-gateway-name"
 		svc.Status.HTTPRouteName = ""
+		svc.Status.URL = ""
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condExposeReady, Status: metav1.ConditionFalse,
 			Reason: condReasonGatewayRefRequired, Message: msg,
@@ -442,6 +444,7 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 	}
 	svc.Status.HTTPRouteName = res.exposeRouteName
 	if !res.exposeRouteApplied {
+		svc.Status.URL = ""
 		meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 			Type: condExposeReady, Status: metav1.ConditionFalse,
 			Reason: "GatewayAPIAbsent", Message: "Gateway API HTTPRoute CRD absent",
@@ -449,6 +452,7 @@ func (r *InferenceDeploymentReconciler) updateExposeStatus(
 		})
 		return
 	}
+	svc.Status.URL = res.exposeExternalURL
 	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
 		Type: condExposeReady, Status: metav1.ConditionTrue,
 		Reason: "HTTPRouteSynced", Message: "Single-service HTTPRoute synchronized",
@@ -638,6 +642,7 @@ func equalServiceStatus(a, b *v1.InferenceDeploymentStatus) bool {
 		a.InferencePoolName != b.InferencePoolName ||
 		a.EPPServiceEndpoint != b.EPPServiceEndpoint ||
 		a.HTTPRouteName != b.HTTPRouteName ||
+		a.URL != b.URL ||
 		a.ReadyReplicas != b.ReadyReplicas ||
 		a.DesiredReplicas != b.DesiredReplicas ||
 		a.ResolvedTotalGPUs != b.ResolvedTotalGPUs ||

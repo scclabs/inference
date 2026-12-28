@@ -185,6 +185,9 @@ func setupE2ESuite() (*e2eSuite, error) {
 defaultGatewayName: ai-gateway
 defaultGatewayNamespace: gateway-system
 defaultGatewaySectionName: https
+defaultGatewayBaseDomain: apps.example.com
+defaultGatewayScheme: https
+defaultGatewayPort: 2233
 prometheusAddress: http://prometheus-operated.monitoring.svc:9090
 enablePerDeploymentMetrics: false
 allowTenantHostNetwork: false

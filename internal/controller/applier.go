@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +45,7 @@ type applyPlanResult struct {
 	exposeGatewayMissing bool
 	exposeRouteApplied   bool
 	exposeRouteName      string
+	exposeExternalURL    string
 	endpoints            []v1.ServiceEndpoint
 }
 
@@ -499,6 +501,18 @@ func (r *InferenceDeploymentReconciler) applyPlanExposure(
 	}
 	res.exposeRouteApplied = applied
 	res.exposeRouteName = plan.HTTPRoute.GetName()
+	if applied {
+		res.exposeExternalURL = plan.ExternalURL
+	} else if len(res.endpoints) > 0 {
+		filtered := make([]v1.ServiceEndpoint, 0, len(res.endpoints))
+		for _, ep := range res.endpoints {
+			if ep.ServiceName == "" && (ep.Name == "external" || strings.HasPrefix(ep.Name, "external-")) {
+				continue
+			}
+			filtered = append(filtered, ep)
+		}
+		res.endpoints = filtered
+	}
 
 	if plan.InferenceModelRewrite != nil {
 		if _, err := serverSideApplyOwned(ctx, r.Client, r.Scheme, svc, plan.InferenceModelRewrite); err != nil {

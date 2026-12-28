@@ -109,11 +109,13 @@ type InferenceDeploymentStatus struct {
 	InferencePoolName  string          `json:"inferencePoolName,omitempty"`
 	EPPServiceEndpoint string          `json:"eppServiceEndpoint,omitempty"`
 	HTTPRouteName      string          `json:"httpRouteName,omitempty"`
-	ReadyReplicas      int32           `json:"readyReplicas,omitempty"`
-	DesiredReplicas    int32           `json:"desiredReplicas,omitempty"`
-	ResolvedTotalGPUs  int32           `json:"resolvedTotalGPUs,omitempty"`
-	IsolatedPods       int32           `json:"isolatedPods,omitempty"`
-	WorkerSummary      *WorkerSummary  `json:"workerSummary,omitempty"`
+	// URL is the primary external access URL exposed via the generated HTTPRoute (empty when not exposed or no hostname is configured).
+	URL               string         `json:"url,omitempty"`
+	ReadyReplicas     int32          `json:"readyReplicas,omitempty"`
+	DesiredReplicas   int32          `json:"desiredReplicas,omitempty"`
+	ResolvedTotalGPUs int32          `json:"resolvedTotalGPUs,omitempty"`
+	IsolatedPods      int32          `json:"isolatedPods,omitempty"`
+	WorkerSummary     *WorkerSummary `json:"workerSummary,omitempty"`
 	// +listType=atomic
 	Endpoints []ServiceEndpoint `json:"endpoints,omitempty"`
 	// +listType=map

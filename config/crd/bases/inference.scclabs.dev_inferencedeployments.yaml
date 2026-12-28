@@ -31,6 +31,9 @@ spec:
     - jsonPath: .status.resolvedTotalGPUs
       name: GPUs
       type: integer
+    - jsonPath: .status.url
+      name: URL
+      type: string
     - jsonPath: .status.eppServiceEndpoint
       name: EPP
       priority: 1
@@ -442,7 +445,10 @@ spec:
                     maxLength: 253
                     type: string
                   hostnames:
-                    description: Hostnames restricts the HTTPRoute to these hostnames.
+                    description: |-
+                      Hostnames restricts the HTTPRoute to these hostnames. When omitted and the
+                      operator is configured with --default-gateway-base-domain, a collision-free
+                      single-level hostname "<label>--<namespace>.<baseDomain>" is generated automatically.
                     items:
                       type: string
                     maxItems: 16
@@ -2950,6 +2956,10 @@ spec:
                 - name
                 x-kubernetes-list-type: map
               startingStep:
+                type: string
+              url:
+                description: URL is the primary external access URL exposed via the
+                  generated HTTPRoute (empty when not exposed or no hostname is configured).
                 type: string
               workerSummary:
                 description: WorkerSummary provides a compact count summary of workload

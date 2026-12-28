@@ -105,6 +105,9 @@ defaultEPPEnabled: true
 defaultGatewayName: "shared"
 defaultGatewayNamespace: "gateway-system"
 defaultGatewaySectionName: "https"
+defaultGatewayBaseDomain: "apps.example.com"
+defaultGatewayScheme: "https"
+defaultGatewayPort: 2233
 defaultModelHeader: "X-Gateway-Model-Name"
 watchNamespaces: []
 enableGangIntegration: true
@@ -187,6 +190,36 @@ func TestValidateManagerConfig(t *testing.T) {
 			name:    "invalid prometheus-address URL",
 			mutate:  func(c *managerConfig) { c.PrometheusAddress = "ftp://bad" },
 			wantErr: "prometheus-address",
+		},
+		{
+			name:    "invalid default-gateway-scheme",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayScheme = "grpc" },
+			wantErr: "default-gateway-scheme",
+		},
+		{
+			name:    "negative default-gateway-port",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayPort = -1 },
+			wantErr: "default-gateway-port",
+		},
+		{
+			name:    "out-of-range default-gateway-port",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayPort = 70000 },
+			wantErr: "default-gateway-port",
+		},
+		{
+			name:    "default-gateway-base-domain with scheme",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayBaseDomain = "https://apps.example.com" },
+			wantErr: "default-gateway-base-domain",
+		},
+		{
+			name:    "default-gateway-base-domain with wildcard",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayBaseDomain = "*.apps.example.com" },
+			wantErr: "default-gateway-base-domain",
+		},
+		{
+			name:    "default-gateway-base-domain with port",
+			mutate:  func(c *managerConfig) { c.DefaultGatewayBaseDomain = "apps.example.com:2233" },
+			wantErr: "default-gateway-base-domain",
 		},
 	}
 

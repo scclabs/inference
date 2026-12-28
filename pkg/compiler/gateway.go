@@ -17,6 +17,8 @@ limitations under the License.
 package compiler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -37,6 +39,8 @@ const (
 	DefaultModelHeaderName = "X-Gateway-Model-Name"
 	// DefaultRoutePathPrefix is the default OpenAI-compatible API path prefix.
 	DefaultRoutePathPrefix = "/v1"
+	// DefaultGatewayScheme is the default URL scheme reported for exposed HTTPRoutes.
+	DefaultGatewayScheme = "https"
 	// ModelHeaderDisabled disables header-based model matching when configured as modelHeaderName.
 	ModelHeaderDisabled = "-"
 	// InferenceExtensionGroup is the GAIE experimental API group (InferenceObjective / InferenceModelRewrite).
@@ -97,6 +101,150 @@ func EffectiveServiceExposeModelNames(svc *v1.InferenceDeployment) []string {
 		return []string{svc.Name}
 	}
 	return out
+}
+
+// EffectiveExposePathPrefix returns the effective HTTPRoute path prefix, defaulting to "/v1".
+func EffectiveExposePathPrefix(match *v1.RouteMatchSpec) string {
+	if match != nil {
+		if p := strings.TrimSpace(match.PathPrefix); p != "" {
+			return p
+		}
+	}
+	return DefaultRoutePathPrefix
+}
+
+// EffectiveGatewayScheme normalizes scheme to "http" or "https" (defaulting to "https").
+func EffectiveGatewayScheme(scheme string) string {
+	if strings.EqualFold(strings.TrimSpace(scheme), portNameHTTP) {
+		return portNameHTTP
+	}
+	return DefaultGatewayScheme
+}
+
+// PublishedExposeURL formats a user-facing external endpoint URL from host, pathPrefix,
+// scheme ("http" / "https"), and optional public port (standard ports 80/443 or <=0 are omitted).
+func PublishedExposeURL(host, pathPrefix, scheme string, port int32) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return ""
+	}
+	s := EffectiveGatewayScheme(scheme)
+	p := strings.TrimSpace(pathPrefix)
+	if p == "" {
+		p = DefaultRoutePathPrefix
+	} else if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	omitPort := port <= 0 || (s == DefaultGatewayScheme && port == 443) || (s == portNameHTTP && port == 80)
+	if omitPort {
+		return fmt.Sprintf("%s://%s%s", s, h, p)
+	}
+	return fmt.Sprintf("%s://%s:%d%s", s, h, port, p)
+}
+
+// DefaultExposeHostname derives a collision-free single-level DNS hostname
+// "<label>--<namespace>.<baseDomain>" compatible with single-level wildcard TLS
+// certificates ("*.<baseDomain>") and namespace-scoped HTTPRoute admission policies.
+//
+// The normalized <label> is guaranteed to be a valid RFC 1123 label containing no "--",
+// and avoids the 2-char RFC 5891 R-LDH prefix ("xx--"). When namespace length leaves no
+// room for a single 63-char DNS label, it falls back to "<label>.<namespace>.<baseDomain>".
+func DefaultExposeHostname(svcName, namespace, baseDomain string) string {
+	base := strings.Trim(strings.ToLower(strings.TrimSpace(baseDomain)), ".")
+	ns := strings.Trim(strings.ToLower(strings.TrimSpace(namespace)), ".")
+	rawName := strings.ToLower(strings.TrimSpace(svcName))
+	if base == "" || ns == "" || rawName == "" {
+		return ""
+	}
+
+	label, mutated := sanitizeSingleLabelPrefix(rawName)
+	shortHash := shortExposeLabelHash(rawName)
+
+	needsHash := mutated
+	if len(label) == 2 {
+		// Avoid RFC 5891 R-LDH ("xx--") where "--" sits at indices 2..3.
+		label = "s-" + label
+		needsHash = true
+	}
+
+	const maxDNSLabelLen = 63
+	maxSinglePrefixLen := maxDNSLabelLen - 2 - len(ns)
+	if maxSinglePrefixLen >= 1 {
+		if !needsHash && len(label) <= maxSinglePrefixLen {
+			return label + "--" + ns + "." + base
+		}
+		if maxSinglePrefixLen >= len(shortHash)+2 {
+			label = appendHashToExposeLabel(label, shortHash, maxSinglePrefixLen)
+			return label + "--" + ns + "." + base
+		}
+	}
+
+	if needsHash || len(label) > maxDNSLabelLen {
+		label = appendHashToExposeLabel(label, shortHash, maxDNSLabelLen)
+	}
+	return label + "." + ns + "." + base
+}
+
+func sanitizeSingleLabelPrefix(raw string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevHyphen := false
+	for i := range len(raw) {
+		ch := raw[i]
+		isAlnum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if isAlnum {
+			b.WriteByte(ch)
+			prevHyphen = false
+			continue
+		}
+		if !prevHyphen && b.Len() > 0 {
+			b.WriteByte('-')
+			prevHyphen = true
+		}
+	}
+	cleaned := strings.Trim(b.String(), "-")
+	if cleaned == "" {
+		return "svc", true
+	}
+	return cleaned, cleaned != raw
+}
+
+func shortExposeLabelHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:3])
+}
+
+func appendHashToExposeLabel(label, shortHash string, maxLen int) string {
+	prefixMax := maxLen - len(shortHash) - 1
+	prefix := label
+	if len(prefix) > prefixMax {
+		prefix = strings.TrimRight(prefix[:prefixMax], "-")
+	}
+	if prefix == "" {
+		prefix = "s"
+	}
+	return prefix + "-" + shortHash
+}
+
+// EffectiveServiceExposeHostnames returns the explicit trimmed spec.expose.hostnames when set,
+// or derives a single default hostname via DefaultExposeHostname when defaultBaseDomain is non-empty.
+func EffectiveServiceExposeHostnames(svc *v1.InferenceDeployment, defaultBaseDomain string) []string {
+	if svc == nil || svc.Spec.Expose == nil {
+		return nil
+	}
+	if len(svc.Spec.Expose.Hostnames) > 0 {
+		out := make([]string, 0, len(svc.Spec.Expose.Hostnames))
+		for _, h := range svc.Spec.Expose.Hostnames {
+			if trimmed := strings.TrimSpace(h); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	if host := DefaultExposeHostname(svc.Name, svc.Namespace, defaultBaseDomain); host != "" {
+		return []string{host}
+	}
+	return nil
 }
 
 func validateRouteMatchSpec(path string, m *v1.RouteMatchSpec) error {
@@ -246,6 +394,7 @@ type serviceExposeOptions struct {
 	DefaultGatewayName        string
 	DefaultGatewayNamespace   string
 	DefaultGatewaySectionName string
+	DefaultGatewayBaseDomain  string
 	DefaultModelHeader        string
 }
 
@@ -338,7 +487,7 @@ func renderServiceHTTPRoute(
 		},
 		buildExposeRouteAnnotations(expose),
 		parentRef,
-		expose.Hostnames,
+		EffectiveServiceExposeHostnames(svc, opts.DefaultGatewayBaseDomain),
 		EffectiveServiceExposeModelNames(svc),
 		expose.Match,
 		opts.DefaultModelHeader,

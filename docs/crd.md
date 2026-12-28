@@ -106,7 +106,8 @@ spec:
     gatewayRef:
       name: ai-gateway
       namespace: gateway-system
-    hostnames: ["qwen3-32b.default.example.com"]
+    # hostnames 省略且 Manager 配置 --default-gateway-base-domain 时自动生成单级域名 <label>--<namespace>.<baseDomain>
+    hostnames: ["qwen3-32b--default.example.com"]
     modelNames: ["Qwen/Qwen3-32B"]
     match:
       pathPrefix: /v1
@@ -143,7 +144,8 @@ spec:
 - `workerSummary`：全拓扑工作负载 Pod 聚合计数（`total` / `pending` / `running` / `ready` / `failed`）
 - `resolvedTotalGPUs`：从实际 `Deployment` / `LeaderWorkerSet` 模板回读聚合的总加速卡数（自动反映外部 Mutating Webhook 注入资源）
 - `roles[]`：分角色状态（`name`、`ingress`、`groupSize`、`workloadKind`、`workloadName`、`gpuType`、`gpus`、`resources`、`desiredReplicas`、`readyReplicas`、`updatedReplicas`）
-- `endpoints[]`：统一服务端点列表（主服务、多角色内部服务、`<name>-workers`、EPP 与 `ports[].expose` 服务）
+- `endpoints[]`：统一服务端点列表（主服务、多角色内部服务、`<name>-workers`、EPP、`ports[].expose` 服务与外部网关 URL）
+- `url`：对外暴露的主访问地址（如 `https://<name>--<ns>.<baseDomain>[:<port>]/v1`，默认显示在 `kubectl get ideploy` 的 `URL` 列）
 - `inferencePoolName`、`eppServiceEndpoint`、`httpRouteName`
 - `failureDiagnosis`、`isolatedPods`、`readySince`、`currentRevision`、`conditions[]`
 

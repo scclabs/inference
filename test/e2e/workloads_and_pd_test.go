@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -268,6 +269,33 @@ func TestE2E_SinglePoolFullStackKEDAGatewayAndMetrics(t *testing.T) {
 	if promMeta["serverAddress"] != "http://prometheus-operated.monitoring.svc:9090" {
 		t.Errorf("expected default serverAddress injected, got %+v", promMeta)
 	}
+
+	// Verify auto-generated single-level HTTPRoute hostname (<name>--<ns>.apps.example.com) and status.url.
+	wantHost := compiler.DefaultExposeHostname(svc.Name, ns, "apps.example.com")
+	wantURL := "https://" + wantHost + ":2233/v1"
+	hr, err := getUnstructured(ctx, sharedSuite.cl, compiler.HTTPRouteGVK, ns, "ideploy-route-"+svc.Name)
+	if err != nil {
+		t.Fatalf("get HTTPRoute: %v", err)
+	}
+	routeHosts, _, _ := unstructured.NestedStringSlice(hr.Object, "spec", "hostnames")
+	if !slices.Equal(routeHosts, []string{wantHost}) {
+		t.Errorf("HTTPRoute hostnames = %v, want [%s]", routeHosts, wantHost)
+	}
+	eventually(t, defaultE2ETimeout, "status.url populated from auto-generated single-level hostname", func() error {
+		var cur v1.InferenceDeployment
+		if err := sharedSuite.cl.Get(ctx, key, &cur); err != nil {
+			return err
+		}
+		if cur.Status.URL != wantURL {
+			return fmt.Errorf("status.url=%q, want %q", cur.Status.URL, wantURL)
+		}
+		for _, ep := range cur.Status.Endpoints {
+			if ep.Name == "external" && ep.URL == wantURL {
+				return nil
+			}
+		}
+		return fmt.Errorf("external endpoint %q not found in %+v", wantURL, cur.Status.Endpoints)
+	})
 	gotStab, _, _ := unstructured.NestedInt64(so.Object, "spec", "advanced", "horizontalPodAutoscalerConfig", "behavior", "scaleDown", "stabilizationWindowSeconds")
 	if gotStab != 240 {
 		t.Errorf("expected stabilizationWindowSeconds=240, got %d", gotStab)

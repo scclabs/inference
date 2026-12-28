@@ -57,6 +57,9 @@ type Options struct {
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
+	DefaultGatewayBaseDomain    string
+	DefaultGatewayScheme        string
+	DefaultGatewayPort          int32
 	DefaultModelHeader          string
 	EnableWebhooks              bool
 	EnableGangIntegration       bool
@@ -93,6 +96,9 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultGatewayName:          opts.DefaultGatewayName,
 		DefaultGatewayNamespace:     opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:   opts.DefaultGatewaySectionName,
+		DefaultGatewayBaseDomain:    opts.DefaultGatewayBaseDomain,
+		DefaultGatewayScheme:        opts.DefaultGatewayScheme,
+		DefaultGatewayPort:          opts.DefaultGatewayPort,
 		DefaultModelHeader:          opts.DefaultModelHeader,
 		Fingerprints:                controller.NewFingerprintCache(),
 		DisableGangIntegration:      !opts.EnableGangIntegration,

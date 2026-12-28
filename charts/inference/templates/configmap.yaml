@@ -28,6 +28,9 @@ data:
     defaultGatewayName: {{ .Values.gateway.defaultName | quote }}
     defaultGatewayNamespace: {{ .Values.gateway.defaultNamespace | quote }}
     defaultGatewaySectionName: {{ .Values.gateway.defaultSectionName | quote }}
+    defaultGatewayBaseDomain: {{ .Values.gateway.defaultBaseDomain | default "" | quote }}
+    defaultGatewayScheme: {{ .Values.gateway.publicScheme | default "https" | quote }}
+    defaultGatewayPort: {{ .Values.gateway.publicPort | default 0 }}
     defaultModelHeader: {{ .Values.gateway.defaultModelHeader | quote }}
     watchNamespaces: {{ toJson (.Values.watchNamespaces | default list) }}
     enableGangIntegration: {{ include "inference.integrationEnabled" (dict "root" . "name" "gang" "default" "true") }}
