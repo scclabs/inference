@@ -51,6 +51,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/etc/inference/config.yaml
+            {{- if and .Values.epp .Values.epp.serviceAccountName }}
+            - --epp-service-account={{ .Values.epp.serviceAccountName }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -110,6 +110,10 @@ type RenderOptions struct {
 	DefaultShmSize string
 	// DefaultEPPImage optionally overrides DefaultEPPImage when spec.epp.image is omitted.
 	DefaultEPPImage string
+	// EPPServiceAccountName optionally names a pre-existing namespace ServiceAccount
+	// assigned to Dedicated EPP Pods instead of rendering per-deployment
+	// ServiceAccount, Role, and RoleBinding resources.
+	EPPServiceAccountName string
 	// RequireNonRoot enforces PodSecurityContext.RunAsNonRoot=true on workload Pods
 	// when cluster security policy mandates non-root execution.
 	RequireNonRoot bool

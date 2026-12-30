@@ -20,8 +20,10 @@ package manager
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
@@ -54,6 +56,7 @@ type Options struct {
 	DefaultPrometheusAddress    string
 	DefaultEPPEnabled           bool
 	DefaultEPPImage             string
+	EPPServiceAccountName       string
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
@@ -78,6 +81,12 @@ type Options struct {
 // RegisterControllers attaches the InferenceDeployment controller (and optional validating webhook)
 // to mgr using opts.
 func RegisterControllers(mgr ctrl.Manager, opts Options) error {
+	if opts.EPPServiceAccountName != "" {
+		if errs := validation.IsDNS1123Subdomain(opts.EPPServiceAccountName); len(errs) > 0 {
+			return fmt.Errorf("invalid EPPServiceAccountName %q: %s",
+				opts.EPPServiceAccountName, strings.Join(errs, "; "))
+		}
+	}
 	recorder := mgr.GetEventRecorder("inference")
 
 	if err := (&controller.InferenceDeploymentReconciler{
@@ -90,6 +99,7 @@ func RegisterControllers(mgr ctrl.Manager, opts Options) error {
 		DefaultPrometheusAddress:    opts.DefaultPrometheusAddress,
 		DefaultEPPEnabled:           opts.DefaultEPPEnabled,
 		DefaultEPPImage:             opts.DefaultEPPImage,
+		EPPServiceAccountName:       opts.EPPServiceAccountName,
 		DefaultGatewayName:          opts.DefaultGatewayName,
 		DefaultGatewayNamespace:     opts.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:   opts.DefaultGatewaySectionName,

@@ -1363,3 +1363,253 @@ func TestFaultHealingNotFoundDoesNotEmitFakeEventsOrMetrics(t *testing.T) {
 		t.Fatalf("evict metric incremented on NotFound: %v -> %v", evictBefore, got)
 	}
 }
+
+func TestExternalEPPServiceAccountDeploysCleanlyWithoutRBACPermissions(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	for _, gvk := range []schema.GroupVersionKind{
+		compiler.InferencePoolGVK,
+		compiler.HTTPRouteGVK,
+	} {
+		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		s.AddKnownTypeWithName(
+			schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"},
+			&unstructured.UnstructuredList{},
+		)
+	}
+
+	tr := true
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "ext-epp-sa",
+			Namespace:  "tenant-a",
+			UID:        "uid-ext-epp-sa",
+			Generation: 1,
+		},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+			EPP:    &v1.EPPSpec{Enabled: &tr},
+			Expose: &v1.ExposeSpec{ModelNames: []string{"ext-epp-sa"}},
+		},
+	}
+
+	isRBACOrSAObj := func(obj any) (schema.GroupResource, bool) {
+		switch obj.(type) {
+		case *corev1.ServiceAccount:
+			return schema.GroupResource{Group: "", Resource: "serviceaccounts"}, true
+		case *rbacv1.Role:
+			return schema.GroupResource{Group: rbacv1.GroupName, Resource: "roles"}, true
+		case *rbacv1.RoleBinding:
+			return schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, true
+		default:
+			if u, ok := obj.(interface{ GetKind() string }); ok {
+				switch u.GetKind() {
+				case "ServiceAccount":
+					return schema.GroupResource{Group: "", Resource: "serviceaccounts"}, true
+				case "Role":
+					return schema.GroupResource{Group: rbacv1.GroupName, Resource: "roles"}, true
+				case "RoleBinding":
+					return schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, true
+				}
+			}
+			return schema.GroupResource{}, false
+		}
+	}
+
+	var writeAttempts int
+	var directRBACReads int
+	forbidRBAC := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if gr, match := isRBACOrSAObj(obj); match {
+				return apierrors.NewForbidden(gr, key.Name, fmt.Errorf("operator RBAC omits %s", gr.Resource))
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if gr, match := isRBACOrSAObj(obj); match {
+				writeAttempts++
+				return apierrors.NewForbidden(gr, obj.GetName(), fmt.Errorf("operator RBAC omits %s", gr.Resource))
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			if gr, match := isRBACOrSAObj(obj); match {
+				writeAttempts++
+				return apierrors.NewForbidden(gr, "", fmt.Errorf("operator RBAC omits %s", gr.Resource))
+			}
+			return c.Apply(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if gr, match := isRBACOrSAObj(obj); match {
+				writeAttempts++
+				return apierrors.NewForbidden(gr, obj.GetName(), fmt.Errorf("operator RBAC omits %s", gr.Resource))
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(svc).
+		WithInterceptorFuncs(forbidRBAC).
+		Build()
+	apiReader := fake.NewClientBuilder().
+		WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if gr, match := isRBACOrSAObj(obj); match {
+					directRBACReads++
+					return apierrors.NewForbidden(gr, key.Name, fmt.Errorf("operator RBAC omits %s", gr.Resource))
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &InferenceDeploymentReconciler{
+		Client:                cl,
+		APIReader:             apiReader,
+		Scheme:                s,
+		Recorder:              events.NewFakeRecorder(16),
+		DefaultEPPEnabled:     true,
+		EPPServiceAccountName: "custom-epp-viewer",
+		DefaultGatewayName:    "shared",
+		Fingerprints:          NewFingerprintCache(),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "ext-epp-sa"}}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile with external EPP ServiceAccount failed: %v", err)
+	}
+	if writeAttempts != 0 {
+		t.Fatalf("expected 0 SA/Role/RoleBinding write attempts, got %d", writeAttempts)
+	}
+	if directRBACReads != 3 {
+		t.Fatalf("expected 3 direct APIReader prune probes (RB/Role/SA tolerating 403), got %d", directRBACReads)
+	}
+
+	var eppDep appsv1.Deployment
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: compiler.EPPName(svc.Name)}, &eppDep); err != nil {
+		t.Fatalf("expected EPP Deployment to be created: %v", err)
+	}
+	if got := eppDep.Spec.Template.Spec.ServiceAccountName; got != "custom-epp-viewer" {
+		t.Fatalf("EPP Deployment ServiceAccountName = %q, want custom-epp-viewer", got)
+	}
+
+	var eppSvc corev1.Service
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: compiler.EPPName(svc.Name)}, &eppSvc); err != nil {
+		t.Fatalf("expected EPP Service to be created: %v", err)
+	}
+
+	pool := &unstructured.Unstructured{}
+	pool.SetGroupVersionKind(compiler.InferencePoolGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "tenant-a", Name: compiler.InferencePoolName(svc.Name)}, pool); err != nil {
+		t.Fatalf("expected InferencePool to be created: %v", err)
+	}
+
+	var got v1.InferenceDeployment
+	if err := cl.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatalf("get InferenceDeployment: %v", err)
+	}
+	if got.Status.InferencePoolName != compiler.InferencePoolName(svc.Name) {
+		t.Fatalf("status.InferencePoolName = %q, want %q", got.Status.InferencePoolName, compiler.InferencePoolName(svc.Name))
+	}
+	if got.Status.EPPServiceEndpoint != compiler.EPPServiceEndpoint(&got, true) {
+		t.Fatalf("status.EPPServiceEndpoint = %q, want %q", got.Status.EPPServiceEndpoint, compiler.EPPServiceEndpoint(&got, true))
+	}
+	poolCond := meta.FindStatusCondition(got.Status.Conditions, condInferencePoolReady)
+	if poolCond == nil || poolCond.Status != metav1.ConditionTrue || poolCond.Reason != "InferencePoolSynced" {
+		t.Fatalf("expected InferencePoolReady=True/InferencePoolSynced, got %+v", poolCond)
+	}
+}
+
+func TestSwitchingToExternalEPPServiceAccountReconcilesAndPrunesOwnedRBAC(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	s.AddKnownTypeWithName(compiler.InferencePoolGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: compiler.InferencePoolGVK.Group, Version: compiler.InferencePoolGVK.Version, Kind: "InferencePoolList"},
+		&unstructured.UnstructuredList{},
+	)
+
+	tr := true
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "switch-epp-sa",
+			Namespace:  "tenant-b",
+			UID:        "uid-switch-epp-sa",
+			Generation: 1,
+		},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+			EPP: &v1.EPPSpec{Enabled: &tr},
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.InferenceDeployment{}).
+		WithObjects(svc).
+		Build()
+
+	r := &InferenceDeploymentReconciler{
+		Client:            cl,
+		APIReader:         cl,
+		Scheme:            s,
+		Recorder:          events.NewFakeRecorder(16),
+		DefaultEPPEnabled: true,
+		Fingerprints:      NewFingerprintCache(),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-b", Name: "switch-epp-sa"}}
+	eppKey := types.NamespacedName{Namespace: "tenant-b", Name: compiler.EPPName(svc.Name)}
+
+	// Phase 1: default mode creates per-deployment SA, Role, RoleBinding, Deployment, and Service.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("default Reconcile failed: %v", err)
+	}
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := cl.Get(context.Background(), eppKey, obj); err != nil {
+			t.Fatalf("expected default EPP %T to exist: %v", obj, err)
+		}
+	}
+	var eppDep appsv1.Deployment
+	if err := cl.Get(context.Background(), eppKey, &eppDep); err != nil {
+		t.Fatalf("get default EPP Deployment: %v", err)
+	}
+	if eppDep.Spec.Template.Spec.ServiceAccountName != eppKey.Name {
+		t.Fatalf("default EPP SA = %q, want %q", eppDep.Spec.Template.Spec.ServiceAccountName, eppKey.Name)
+	}
+	fpBefore := r.buildDeploymentFingerprint(svc, false, true, "")
+
+	// Phase 2: switch to external pre-existing SA with the SAME warm FingerprintCache.
+	r.EPPServiceAccountName = "custom-epp-viewer"
+	fpAfter := r.buildDeploymentFingerprint(svc, false, true, "")
+	if fpBefore == fpAfter {
+		t.Fatal("expected deployment fingerprint to change when EPPServiceAccountName changes")
+	}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("external SA Reconcile failed: %v", err)
+	}
+	if err := cl.Get(context.Background(), eppKey, &eppDep); err != nil {
+		t.Fatalf("get updated EPP Deployment: %v", err)
+	}
+	if eppDep.Spec.Template.Spec.ServiceAccountName != "custom-epp-viewer" {
+		t.Fatalf("updated EPP SA = %q, want custom-epp-viewer", eppDep.Spec.Template.Spec.ServiceAccountName)
+	}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{}} {
+		if err := cl.Get(context.Background(), eppKey, obj); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected previously owned EPP %T to be pruned, err=%v", obj, err)
+		}
+	}
+}

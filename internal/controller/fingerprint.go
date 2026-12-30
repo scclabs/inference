@@ -177,6 +177,7 @@ type deploymentFingerprintInput struct {
 	AutoStopped           bool
 	DefaultPromAddr       string
 	DefaultEPPImage       string
+	EPPServiceAccountName string
 	DefaultGateway        string
 	DefaultModelHeader    string
 	UseExecPreStop        bool
@@ -215,6 +216,7 @@ func computeDeploymentFingerprint(in deploymentFingerprintInput) Fingerprint {
 	writeInt(int64(in.CRDPresenceMask))
 	writeStr(in.DefaultPromAddr)
 	writeStr(in.DefaultEPPImage)
+	writeStr(in.EPPServiceAccountName)
 	writeStr(in.DefaultGateway)
 	writeStr(in.DefaultModelHeader)
 	writeBool(in.AutoStopped)

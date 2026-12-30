@@ -28,7 +28,7 @@ InferenceDeployment ──► InferenceDeploymentReconciler（无 I/O 纯函数 
 
 ## GAIE / `llm-d`、KEDA 直通弹性与多版本网关路由
 
-- **生产级 EPP 与多端口 DP**：`servingPorts`（默认 `[8000]`）同步写入主 Service 与 `InferencePool.spec.targetPorts[]`；`spec.epp` 支持多副本高可用（`replicas`）、`failureMode`（`FailOpen` / `FailClose`）、`priority`（`InferenceObjective`）以及挂载自定义 `EndpointPickerConfig` 的 `configMapRef` / `args` / `env`。当 Worker 因 KEDA `minReplicas: 0` 缩零时，EPP Deployment 保持常驻以支撑唤醒观测；仅在 `spec.suspend: true` 或 `ttlSecondsAfterReady` 到期时随工作负载一并缩容至 0。
+- **生产级 EPP 与多端口 DP**：`servingPorts`（默认 `[8000]`）同步写入主 Service 与 `InferencePool.spec.targetPorts[]`；`spec.epp` 支持多副本高可用（`replicas`）、`failureMode`（`FailOpen` / `FailClose`）、`priority`（`InferenceObjective`）以及挂载自定义 `EndpointPickerConfig` 的 `configMapRef` / `args` / `env`。默认按部署创建隔离的 `<name>-epp` `ServiceAccount`/`Role`/`RoleBinding`，亦可通过 `--epp-service-account`（`epp.serviceAccountName`）复用命名空间预置只读 `ServiceAccount` 以实现最小权限算子部署。当 Worker 因 KEDA `minReplicas: 0` 缩零时，EPP Deployment 保持常驻以支撑唤醒观测；仅在 `spec.suspend: true` 或 `ttlSecondsAfterReady` 到期时随工作负载一并缩容至 0。
 - **1:1 快捷暴露与 1:N 原生 `HTTPRoute`**：单实例组配置 `spec.expose` 直接生成同命名空间 `ideploy-route-<name>` `HTTPRoute`（支持通过 `spec.expose.auth` 声明式下发 `auth.scclabs.dev/{mode,secret,strip-authorization}` 对接 `gateway-authz` 执行 OpenAI 兼容 API Key `Bearer` / `Basic` 认证，且仅只读校验同命名空间 `Opaque` + `auth.scclabs.dev/credentials=true` Secret，变更鉴权不触发工作负载 Pod 重启）；多实例组权重灰度与影子镜像直接使用上游标准 Gateway API `HTTPRoute` 绑定多个 `ipool-<name>`。
 - **KEDA 原生 Trigger 直通与 HPA 缩容防抖**：`roles[].autoscaling` 自动绑定对应角色的 `Deployment` 或 `LeaderWorkerSet` 并退让 SSA `spec.replicas` 所有权；`triggers[]` 原生直通 KEDA（支持本地 IANA 时区 `cron` 与自动注入集群默认地址的 `prometheus`），并将 `scaleDownStabilizationSeconds` / `maxScaleDownPods` 编译至底层 HPA `behavior.scaleDown`。
 

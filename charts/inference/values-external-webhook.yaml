@@ -1,8 +1,15 @@
-# External Mutating Webhook overlay:
-# Disables default CPU/memory injection when roles leave resources empty so an external
-# cluster Mutating Webhook can expand custom podLabels cleanly while inference reads back
-# final effective resources & GPU models into status.roles[] and status.resolvedTotalGPUs.
+# External Mutating Webhook / multi-tenant platform overlay:
+# - Disables default CPU/memory injection when roles leave resources empty so an external
+#   cluster Mutating Webhook can expand custom podLabels cleanly while inference reads back
+#   final effective resources & GPU models into status.roles[] and status.resolvedTotalGPUs.
+# - Multi-tenant platforms that pre-provision a read-only namespace ServiceAccount (with
+#   get/list/watch on pods, inferencepools, inferenceobjectives, inferencemodelrewrites)
+#   can set epp.serviceAccountName below to reuse it for Dedicated EPP Pods and omit
+#   ServiceAccount/Role/RoleBinding write permissions from the operator's ClusterRole/Role.
 omitDefaultResources: true
 defaultShmSize: "8Gi"
 features:
   preStopMode: "exec"
+epp:
+  # Optional pre-existing read-only namespace ServiceAccount name for Dedicated EPP Pods.
+  serviceAccountName: ""

@@ -30,6 +30,7 @@ func TestLoadConfigFileWithFlagOverrides_ArraysAndPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	yamlBody := `defaultEPPEnabled: false
+eppServiceAccountName: "from-file-sa"
 maxConcurrentReconciles: 16
 kubeAPIQPS: 150
 watchNamespaces: ["ns-a", "ns-b"]
@@ -54,6 +55,7 @@ allowedKEDATriggerTypes: ["prometheus", "cron"]
 	if err := fs.Parse([]string{
 		"--config=" + cfgPath,
 		"--max-concurrent-reconciles=24",
+		"--epp-service-account=from-cli-sa",
 		"--synthetic-zap=debug",
 	}); err != nil {
 		t.Fatalf("parse flags: %v", err)
@@ -71,6 +73,9 @@ allowedKEDATriggerTypes: ["prometheus", "cron"]
 	}
 	if loaded.DefaultEPPEnabled {
 		t.Fatalf("defaultEPPEnabled = true, want false")
+	}
+	if loaded.EPPServiceAccountName != "from-cli-sa" {
+		t.Fatalf("eppServiceAccountName = %q, want CLI override from-cli-sa", loaded.EPPServiceAccountName)
 	}
 	if loaded.MaxConcurrentReconciles != 24 {
 		t.Fatalf("maxConcurrentReconciles = %d, want CLI override 24", loaded.MaxConcurrentReconciles)
@@ -103,6 +108,7 @@ kubeAPIBurst: 200
 maxConcurrentReconciles: 8
 prometheusAddress: "http://prometheus-operated.monitoring.svc:9090"
 defaultEPPEnabled: true
+eppServiceAccountName: "custom-epp-viewer"
 defaultGatewayName: "shared"
 defaultGatewayNamespace: "gateway-system"
 defaultGatewaySectionName: "https"
@@ -153,6 +159,13 @@ func TestValidateManagerConfig(t *testing.T) {
 	if err := validateManagerConfig(base); err != nil {
 		t.Fatalf("default config failed: err=%v", err)
 	}
+	for _, validSA := range []string{"custom-epp-viewer", "epp.viewer.v1", "sa0"} {
+		c := defaultManagerConfig()
+		c.EPPServiceAccountName = validSA
+		if err := validateManagerConfig(c); err != nil {
+			t.Fatalf("valid --epp-service-account %q failed: %v", validSA, err)
+		}
+	}
 
 	cases := []struct {
 		name    string
@@ -198,6 +211,31 @@ func TestValidateManagerConfig(t *testing.T) {
 			name:    "invalid prometheus-address URL",
 			mutate:  func(c *managerConfig) { c.PrometheusAddress = "ftp://bad" },
 			wantErr: "prometheus-address",
+		},
+		{
+			name:    "invalid epp-service-account uppercase",
+			mutate:  func(c *managerConfig) { c.EPPServiceAccountName = "Bad-SA" },
+			wantErr: "epp-service-account",
+		},
+		{
+			name:    "invalid epp-service-account underscore",
+			mutate:  func(c *managerConfig) { c.EPPServiceAccountName = "bad_sa" },
+			wantErr: "epp-service-account",
+		},
+		{
+			name:    "invalid epp-service-account whitespace",
+			mutate:  func(c *managerConfig) { c.EPPServiceAccountName = "   " },
+			wantErr: "epp-service-account",
+		},
+		{
+			name:    "invalid epp-service-account leading hyphen",
+			mutate:  func(c *managerConfig) { c.EPPServiceAccountName = "-bad" },
+			wantErr: "epp-service-account",
+		},
+		{
+			name:    "invalid epp-service-account too long",
+			mutate:  func(c *managerConfig) { c.EPPServiceAccountName = strings.Repeat("a", 254) },
+			wantErr: "epp-service-account",
 		},
 	}
 

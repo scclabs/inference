@@ -131,6 +131,7 @@ func main() {
 		DefaultPrometheusAddress:   cfg.PrometheusAddress,
 		DefaultEPPEnabled:          cfg.DefaultEPPEnabled,
 		DefaultEPPImage:            cfg.DefaultEPPImage,
+		EPPServiceAccountName:      cfg.EPPServiceAccountName,
 		DefaultGatewayName:         cfg.DefaultGatewayName,
 		DefaultGatewayNamespace:    cfg.DefaultGatewayNamespace,
 		DefaultGatewaySectionName:  cfg.DefaultGatewaySectionName,

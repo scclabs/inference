@@ -72,8 +72,10 @@ type CompiledPlan struct {
 	Deployments      []*appsv1.Deployment
 	LeaderWorkerSets []*LeaderWorkerSet
 	Services         []*corev1.Service
-	EPPObjects       []metav1.Object // ServiceAccount, Role, RoleBinding, Deployment, Service (when EPP enabled)
-	PDBs             []*policyv1.PodDisruptionBudget
+	// EPPObjects holds Dedicated EPP Deployment/Service plus ServiceAccount/Role/RoleBinding
+	// (the RBAC/SA objects are omitted when RenderOptions.EPPServiceAccountName is set).
+	EPPObjects []metav1.Object
+	PDBs       []*policyv1.PodDisruptionBudget
 
 	// Optional CRD unstructured resources.
 	PodGroup              *unstructured.Unstructured
@@ -93,6 +95,7 @@ type CompiledPlan struct {
 
 	// Explicit prune targets for fixed-name singleton/optional objects.
 	PruneEPP          bool
+	PruneEPPRBAC      bool
 	PruneUnstructured []UnstructuredTarget
 }
 
@@ -198,16 +201,25 @@ func Compile(svc *v1.InferenceDeployment, in CompileInput) (*CompiledPlan, error
 
 	eppEnabled := !in.ForceDisableEPP && in.EnableGateway && EffectiveEPPEnabled(svc, in.DefaultEPPEnabled)
 	if eppEnabled {
-		for _, item := range []struct {
+		type eppItem struct {
 			kind string
 			obj  metav1.Object
-		}{
-			{"ServiceAccount", renderEPPServiceAccount(svc, rev, in.RenderOptions)},
-			{"Role", renderEPPRole(svc, rev, in.RenderOptions)},
-			{"RoleBinding", renderEPPRoleBinding(svc, rev, in.RenderOptions)},
-			{"Deployment", renderEPPDeployment(svc, rev, in.RenderOptions, in.EffectiveStopped)},
-			{"Service", renderEPPService(svc, rev, in.RenderOptions)},
-		} {
+		}
+		items := make([]eppItem, 0, 5)
+		if externalEPPServiceAccount(in.RenderOptions) == "" {
+			items = append(items,
+				eppItem{"ServiceAccount", renderEPPServiceAccount(svc, rev, in.RenderOptions)},
+				eppItem{"Role", renderEPPRole(svc, rev, in.RenderOptions)},
+				eppItem{"RoleBinding", renderEPPRoleBinding(svc, rev, in.RenderOptions)},
+			)
+		} else {
+			plan.PruneEPPRBAC = true
+		}
+		items = append(items,
+			eppItem{"Deployment", renderEPPDeployment(svc, rev, in.RenderOptions, in.EffectiveStopped)},
+			eppItem{"Service", renderEPPService(svc, rev, in.RenderOptions)},
+		)
+		for _, item := range items {
 			stamp(item.obj, item.kind)
 			plan.EPPObjects = append(plan.EPPObjects, item.obj)
 		}
@@ -386,6 +398,7 @@ func hashRenderOptions(hw *revisionHasher, opts RenderOptions) {
 	hw.flag(opts.RequireNonRoot)
 	hw.pipe(opts.DefaultWorkerCPU + ":" + opts.DefaultWorkerMemory + ":" + opts.DefaultShmSize)
 	hw.pipe(opts.DefaultEPPImage)
+	hw.pipe(externalEPPServiceAccount(opts))
 }
 
 func hashNonTemplateSpec(hw *revisionHasher, svc *v1.InferenceDeployment, autoscaled map[string]bool) {
