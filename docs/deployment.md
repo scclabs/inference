@@ -45,6 +45,14 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
   --set 'watchNamespaces={ai-team-a,ai-team-b}'
 ```
 
+多租户最小权限 EPP 部署（复用每个租户命名空间已预置的只读 `ServiceAccount`，该 SA 需具备对 `pods`、`inferencepools`、`inferenceobjectives`、`inferencemodelrewrites` 的 `get`/`list`/`watch` 权限；设置后算子不再为每个部署创建 `ServiceAccount`/`Role`/`RoleBinding`，且 Helm Chart 自动从算子 `ClusterRole`/`Role` 中移除 `serviceaccounts`/`roles`/`rolebindings` 写权限）：
+
+```bash
+helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
+  --namespace inference-system --create-namespace \
+  --set epp.serviceAccountName=epp-viewer
+```
+
 ## Chart 与 Manager 核心参数
 
 [`charts/inference/values.yaml`](../charts/inference/values.yaml) 与 [`cmd/config.go`](../cmd/config.go) 核心参数：
@@ -56,6 +64,7 @@ helm upgrade --install inference oci://ghcr.io/scclabs/charts/inference \
 | `kubeAPI.qps` / `kubeAPI.burst` | `kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | Kubernetes API Server 客户端速率限制 |
 | `epp.defaultEnabled` | `defaultEPPEnabled` / `--default-epp-enabled` | `true` | `spec.epp.enabled` 省略时是否默认创建 `InferencePool` 与 Dedicated EPP（单实例仍可通过 `spec.epp.enabled` 显式覆盖） |
 | `epp.defaultImage` | `defaultEPPImage` / `--default-epp-image` | `registry.k8s.io/gateway-api-inference-extension/epp:v1.5.0` | `spec.epp.image` 省略时的默认 Dedicated EPP 镜像（适用于私有镜像仓库代理环境） |
+| `epp.serviceAccountName` | `eppServiceAccountName` / `--epp-service-account` | `""` | 可选的租户命名空间预置只读 `ServiceAccount` 名称（需对 `pods`、`inferencepools`、`inferenceobjectives`、`inferencemodelrewrites` 具备 `get`/`list`/`watch` 权限）；设置后跳过单部署 EPP `ServiceAccount`/`Role`/`RoleBinding` 创建并裁剪算子 RBAC/SA 写权限（从默认切换至预置 SA 时自动回收算子此前创建的 `<name>-epp` RBAC/SA，遇到 `403 Forbidden` 优雅忽略） |
 | `gateway.default{Name,Namespace,SectionName}` | `defaultGateway{Name,Namespace,SectionName}` | `""` | `spec.expose` 省略 `gatewayRef` 时的默认 Gateway；两者皆空时上报 `GatewayRefRequired` |
 | `gateway.defaultModelHeader` | `defaultModelHeader` / `--default-model-header` | `X-Gateway-Model-Name` | `HTTPRoute` 匹配逻辑模型名的默认 HTTP Header（设为 `"-"` 禁用） |
 | `watchNamespaces` | `watchNamespaces` / `--watch-namespaces` | `[]` | 非空时创建每命名空间 `Role` + `RoleBinding` |

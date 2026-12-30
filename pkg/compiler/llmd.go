@@ -49,6 +49,10 @@ func EPPName(svcName string) string {
 	return svcName + "-epp"
 }
 
+func externalEPPServiceAccount(opts RenderOptions) string {
+	return strings.TrimSpace(opts.EPPServiceAccountName)
+}
+
 // EffectiveEPPEnabled resolves whether InferencePool and Dedicated EPP are active for svc.
 func EffectiveEPPEnabled(svc *v1.InferenceDeployment, defaultEnabled bool) bool {
 	if svc != nil && svc.Spec.EPP != nil && svc.Spec.EPP.Enabled != nil {
@@ -576,6 +580,11 @@ func renderEPPDeployment(
 	)
 	args = append(args, extraArgs...)
 
+	saName := EPPName(svc.Name)
+	if extSA := externalEPPServiceAccount(opts); extSA != "" {
+		saName = extSA
+	}
+
 	labels := workloadLabelsWithOptions(svc, roleEPP, rev, opts)
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -594,7 +603,7 @@ func renderEPPDeployment(
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
-					ServiceAccountName: EPPName(svc.Name),
+					ServiceAccountName: saName,
 					ImagePullSecrets:   slices.Clone(svc.Spec.ImagePullSecrets),
 					Volumes:            volumes,
 					SecurityContext: &corev1.PodSecurityContext{

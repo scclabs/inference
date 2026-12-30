@@ -86,6 +86,22 @@ if command -v helm >/dev/null 2>&1; then
     echo "ERROR: ClusterRole still grants namespaced inferencedeployments when watchNamespaces is set" >&2
     exit 1
   fi
+
+  # Verify epp.serviceAccountName omits EPP serviceaccounts/roles/rolebindings RBAC and passes CLI flag.
+  EXT_EPP_RBAC=$(helm template inference charts/inference --namespace inference-system \
+    --set epp.serviceAccountName=custom-epp-viewer \
+    -s templates/rbac.yaml)
+  if grep -Eq '"(serviceaccounts|roles|rolebindings)"' <<<"$EXT_EPP_RBAC"; then
+    echo "ERROR: Helm RBAC still grants serviceaccounts/roles/rolebindings when epp.serviceAccountName is set" >&2
+    exit 1
+  fi
+  EXT_EPP_DEPLOY=$(helm template inference charts/inference --namespace inference-system \
+    --set epp.serviceAccountName=custom-epp-viewer \
+    -s templates/deployment.yaml)
+  if ! grep -q -- "--epp-service-account=custom-epp-viewer" <<<"$EXT_EPP_DEPLOY"; then
+    echo "ERROR: Helm Deployment missing --epp-service-account flag when epp.serviceAccountName is set" >&2
+    exit 1
+  fi
 fi
 
 # 3. Verify Helm CRD template is byte-for-byte synced with hack/sync-helm-crd.sh output.

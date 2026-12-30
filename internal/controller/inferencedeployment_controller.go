@@ -90,6 +90,7 @@ type InferenceDeploymentReconciler struct {
 	DefaultPrometheusAddress    string
 	DefaultEPPEnabled           bool
 	DefaultEPPImage             string
+	EPPServiceAccountName       string
 	DefaultGatewayName          string
 	DefaultGatewayNamespace     string
 	DefaultGatewaySectionName   string
@@ -338,6 +339,7 @@ func (r *InferenceDeploymentReconciler) compileAndApplyPlan(
 		DefaultWorkerMemory:         r.DefaultWorkerMemory,
 		DefaultShmSize:              r.DefaultShmSize,
 		DefaultEPPImage:             r.DefaultEPPImage,
+		EPPServiceAccountName:       r.EPPServiceAccountName,
 		RequireNonRoot:              r.SecurityPolicy.RequireNonRoot,
 	}
 
@@ -707,6 +709,7 @@ func (r *InferenceDeploymentReconciler) buildDeploymentFingerprint(
 		AutoStopped:           autoStopped,
 		DefaultPromAddr:       r.DefaultPrometheusAddress,
 		DefaultEPPImage:       r.DefaultEPPImage,
+		EPPServiceAccountName: strings.TrimSpace(r.EPPServiceAccountName),
 		DefaultGateway:        r.DefaultGatewayNamespace + "/" + r.DefaultGatewayName + "#" + r.DefaultGatewaySectionName,
 		DefaultModelHeader:    r.DefaultModelHeader,
 		UseExecPreStop:        r.UseExecPreStop,

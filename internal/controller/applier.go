@@ -625,6 +625,10 @@ func (r *InferenceDeploymentReconciler) prunePlanOrphans(
 		if err := r.pruneDedicatedEPP(ctx, svc); err != nil {
 			return err
 		}
+	} else if plan.PruneEPPRBAC {
+		if err := r.pruneDedicatedEPPRBAC(ctx, svc); err != nil {
+			return err
+		}
 	}
 	for _, target := range plan.PruneUnstructured {
 		u := &unstructured.Unstructured{}
@@ -679,6 +683,11 @@ func (r *InferenceDeploymentReconciler) pruneDedicatedEPP(ctx context.Context, s
 			return err
 		}
 	}
+	return r.pruneDedicatedEPPRBAC(ctx, svc)
+}
+
+func (r *InferenceDeploymentReconciler) pruneDedicatedEPPRBAC(ctx context.Context, svc *v1.InferenceDeployment) error {
+	eppName := compiler.EPPName(svc.Name)
 	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{}} {
 		err := r.deleteOwned(ctx, r.reader(), svc, obj, eppName)
 		if err != nil && !apierrors.IsForbidden(err) {

@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 
 	"github.com/scclabs/inference/pkg/compiler"
@@ -107,6 +108,7 @@ type managerConfig struct {
 	PrometheusAddress           string     `json:"prometheusAddress"`
 	DefaultEPPEnabled           bool       `json:"defaultEPPEnabled"`
 	DefaultEPPImage             string     `json:"defaultEPPImage"`
+	EPPServiceAccountName       string     `json:"eppServiceAccountName"`
 	DefaultGatewayName          string     `json:"defaultGatewayName"`
 	DefaultGatewayNamespace     string     `json:"defaultGatewayNamespace"`
 	DefaultGatewaySectionName   string     `json:"defaultGatewaySectionName"`
@@ -210,6 +212,8 @@ func bindFlags(fs *flag.FlagSet, cfg *managerConfig, configPath *string) {
 		"Enable InferencePool and Dedicated EPP by default when spec.epp.enabled is omitted.")
 	fs.StringVar(&cfg.DefaultEPPImage, "default-epp-image", cfg.DefaultEPPImage,
 		"Default Endpoint Picker container image used when spec.epp.image is omitted.")
+	fs.StringVar(&cfg.EPPServiceAccountName, "epp-service-account", cfg.EPPServiceAccountName,
+		"Pre-existing namespace ServiceAccount for Dedicated EPP Pods (skips per-deployment SA/Role/RoleBinding).")
 	fs.StringVar(&cfg.DefaultGatewayName, "default-gateway-name", cfg.DefaultGatewayName,
 		"Default Gateway name for HTTPRoutes when spec.expose.gatewayRef.name is omitted.")
 	fs.StringVar(&cfg.DefaultGatewayNamespace, "default-gateway-namespace", cfg.DefaultGatewayNamespace,
@@ -336,6 +340,12 @@ func validateManagerConfig(cfg managerConfig) error {
 		u, err := url.Parse(addr)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("invalid --prometheus-address %q: must be a valid http or https URL", cfg.PrometheusAddress)
+		}
+	}
+	if cfg.EPPServiceAccountName != "" {
+		if errs := validation.IsDNS1123Subdomain(cfg.EPPServiceAccountName); len(errs) > 0 {
+			return fmt.Errorf("invalid --epp-service-account %q: %s",
+				cfg.EPPServiceAccountName, strings.Join(errs, "; "))
 		}
 	}
 	return nil

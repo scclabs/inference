@@ -25,6 +25,9 @@ data:
     {{- if .Values.epp.defaultImage }}
     defaultEPPImage: {{ .Values.epp.defaultImage | quote }}
     {{- end }}
+    {{- if .Values.epp.serviceAccountName }}
+    eppServiceAccountName: {{ .Values.epp.serviceAccountName | quote }}
+    {{- end }}
     defaultGatewayName: {{ .Values.gateway.defaultName | quote }}
     defaultGatewayNamespace: {{ .Values.gateway.defaultNamespace | quote }}
     defaultGatewaySectionName: {{ .Values.gateway.defaultSectionName | quote }}

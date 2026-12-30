@@ -23,7 +23,9 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1411,4 +1413,122 @@ func TestDeepReviewValidationAndCompilationRegressions(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestCompileEPPServiceAccountNameRenderingAndFingerprint(t *testing.T) {
+	svc := &v1.InferenceDeployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "qwen3-epp-sa", Namespace: "tenant-a"},
+		Spec: v1.InferenceDeploymentSpec{
+			Roles: []v1.RoleSpec{{
+				Name:  "serving",
+				Image: "vllm/vllm-openai:v0.9.2",
+			}},
+		},
+	}
+
+	// 1. Default behavior (EPPServiceAccountName == ""): renders SA/Role/RoleBinding/Deployment/Service.
+	defaultIn := baseCompileInput()
+	defaultPlan, err := Compile(svc, defaultIn)
+	if err != nil {
+		t.Fatalf("Compile(default): %v", err)
+	}
+	if defaultPlan.PruneEPPRBAC || defaultPlan.PruneEPP {
+		t.Fatalf("default plan prune flags = (PruneEPP=%v, PruneEPPRBAC=%v), want (false, false)",
+			defaultPlan.PruneEPP, defaultPlan.PruneEPPRBAC)
+	}
+	var (
+		defaultSA          *corev1.ServiceAccount
+		defaultRole        *rbacv1.Role
+		defaultRoleBinding *rbacv1.RoleBinding
+		defaultEPPDep      *appsv1.Deployment
+		defaultEPPSvc      *corev1.Service
+	)
+	for _, obj := range defaultPlan.EPPObjects {
+		switch o := obj.(type) {
+		case *corev1.ServiceAccount:
+			defaultSA = o
+		case *rbacv1.Role:
+			defaultRole = o
+		case *rbacv1.RoleBinding:
+			defaultRoleBinding = o
+		case *appsv1.Deployment:
+			defaultEPPDep = o
+		case *corev1.Service:
+			defaultEPPSvc = o
+		}
+	}
+	if defaultSA == nil || defaultRole == nil || defaultRoleBinding == nil || defaultEPPDep == nil || defaultEPPSvc == nil {
+		t.Fatalf("default EPPObjects missing expected resources: got %d items", len(defaultPlan.EPPObjects))
+	}
+	if want := EPPName(svc.Name); defaultEPPDep.Spec.Template.Spec.ServiceAccountName != want {
+		t.Fatalf("default EPP ServiceAccountName = %q, want %q",
+			defaultEPPDep.Spec.Template.Spec.ServiceAccountName, want)
+	}
+
+	// 2. External SA (EPPServiceAccountName == "custom-epp-viewer"):
+	//    skips SA/Role/RoleBinding, assigns external SA to EPP Deployment, requests RBAC prune, and updates spec-hash.
+	extIn := baseCompileInput()
+	extIn.RenderOptions.EPPServiceAccountName = "custom-epp-viewer"
+	extPlan, err := Compile(svc, extIn)
+	if err != nil {
+		t.Fatalf("Compile(external SA): %v", err)
+	}
+	if extPlan.PruneEPP || !extPlan.PruneEPPRBAC {
+		t.Fatalf("external SA plan prune flags = (PruneEPP=%v, PruneEPPRBAC=%v), want (false, true)",
+			extPlan.PruneEPP, extPlan.PruneEPPRBAC)
+	}
+	if len(extPlan.EPPObjects) != 2 {
+		t.Fatalf("external SA EPPObjects len = %d, want 2 (Deployment + Service only)", len(extPlan.EPPObjects))
+	}
+	var extEPPDep *appsv1.Deployment
+	var extEPPSvc *corev1.Service
+	for _, obj := range extPlan.EPPObjects {
+		switch o := obj.(type) {
+		case *corev1.ServiceAccount, *rbacv1.Role, *rbacv1.RoleBinding:
+			t.Fatalf("unexpected RBAC/ServiceAccount object rendered when EPPServiceAccountName is set: %T", o)
+		case *appsv1.Deployment:
+			extEPPDep = o
+		case *corev1.Service:
+			extEPPSvc = o
+		}
+	}
+	if extEPPDep == nil || extEPPSvc == nil {
+		t.Fatalf("expected EPP Deployment and Service in external SA plan, got dep=%v svc=%v", extEPPDep, extEPPSvc)
+	}
+	if got := extEPPDep.Spec.Template.Spec.ServiceAccountName; got != "custom-epp-viewer" {
+		t.Fatalf("external EPP ServiceAccountName = %q, want custom-epp-viewer", got)
+	}
+	if extPlan.InferencePool == nil {
+		t.Fatal("expected InferencePool to remain rendered when using external EPP ServiceAccount")
+	}
+	if _, keep := extPlan.KeepDeployments[EPPName(svc.Name)]; !keep {
+		t.Fatal("expected EPP Deployment in KeepDeployments")
+	}
+	if _, keep := extPlan.KeepServices[EPPName(svc.Name)]; !keep {
+		t.Fatal("expected EPP Service in KeepServices")
+	}
+
+	// 3. Fallback plan hash / AnnotationSpecHash must change when EPPServiceAccountName changes.
+	defaultHash := defaultEPPDep.Annotations[v1.AnnotationSpecHash]
+	extHash := extEPPDep.Annotations[v1.AnnotationSpecHash]
+	if defaultHash == "" || extHash == "" || defaultHash == extHash {
+		t.Fatalf("expected EPP Deployment AnnotationSpecHash to change: default=%q ext=%q", defaultHash, extHash)
+	}
+
+	otherIn := baseCompileInput()
+	otherIn.RenderOptions.EPPServiceAccountName = "other-epp-viewer"
+	otherPlan, err := Compile(svc, otherIn)
+	if err != nil {
+		t.Fatalf("Compile(other external SA): %v", err)
+	}
+	var otherEPPDep *appsv1.Deployment
+	for _, obj := range otherPlan.EPPObjects {
+		if d, ok := obj.(*appsv1.Deployment); ok {
+			otherEPPDep = d
+		}
+	}
+	if otherEPPDep == nil || otherEPPDep.Annotations[v1.AnnotationSpecHash] == extHash {
+		t.Fatalf("expected AnnotationSpecHash to change between different EPPServiceAccountName values: %q vs %q",
+			extHash, otherEPPDep.Annotations[v1.AnnotationSpecHash])
+	}
 }

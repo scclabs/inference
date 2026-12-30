@@ -51,6 +51,11 @@ control-plane: controller-manager
 {{- if eq (include "inference.integrationEnabled" (dict "root" . "name" "gateway" "default" "true")) "true" }}true{{- else }}false{{- end }}
 {{- end }}
 
+{{- define "inference.manageEPPRBAC" -}}
+{{- $epp := .Values.epp | default dict -}}
+{{- if and (eq (include "inference.dedicatedEPPEnabled" .) "true") (not ($epp.serviceAccountName | default "")) }}true{{- else }}false{{- end }}
+{{- end }}
+
 {{/* Safely read .Values.integrations.<name>.enabled with an explicit default ("true" or "false"). */}}
 {{- define "inference.integrationEnabled" -}}
 {{- $integrations := .root.Values.integrations | default dict -}}
@@ -76,7 +81,7 @@ control-plane: controller-manager
   resources: ["deployments"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 - apiGroups: [""]
-  resources: ["services"{{ if eq (include "inference.dedicatedEPPEnabled" .) "true" }}, "serviceaccounts"{{ end }}]
+  resources: ["services"{{ if eq (include "inference.manageEPPRBAC" .) "true" }}, "serviceaccounts"{{ end }}]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
 - apiGroups: [""]
   resources: ["events"]
@@ -87,7 +92,7 @@ control-plane: controller-manager
 - apiGroups: ["policy"]
   resources: ["poddisruptionbudgets"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
-{{- if eq (include "inference.dedicatedEPPEnabled" .) "true" }}
+{{- if eq (include "inference.manageEPPRBAC" .) "true" }}
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]

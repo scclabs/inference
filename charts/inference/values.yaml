@@ -34,10 +34,16 @@ webhook:
   timeoutSeconds: 10
 
 # Endpoint Picker (EPP) default behavior when spec.epp.enabled is omitted.
-# Disabling integrations.gateway.enabled omits Dedicated EPP roles/rolebindings/serviceaccounts RBAC.
+# Disabling integrations.gateway.enabled or setting epp.serviceAccountName omits Dedicated EPP
+# roles/rolebindings/serviceaccounts RBAC from the operator's ClusterRole/Role.
 epp:
   defaultEnabled: true
   defaultImage: ""
+  # Optional pre-existing read-only namespace ServiceAccount name for Dedicated EPP Pods
+  # (must grant get/list/watch on pods, inferencepools, inferenceobjectives, inferencemodelrewrites).
+  # When non-empty, skips per-deployment EPP ServiceAccount/Role/RoleBinding creation and omits
+  # RBAC/ServiceAccount write permissions from the operator's ClusterRole/Role.
+  serviceAccountName: ""
 
 # Default Gateway API parentRef & model header settings for spec.expose HTTPRoutes.
 gateway:
